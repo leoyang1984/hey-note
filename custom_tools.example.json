@@ -1,0 +1,28 @@
+{
+  "tools": [
+    {
+      "name": "show_disk_usage",
+      "description": "查看系统盘根目录的可用空间（示例只读工具，按需启用）",
+      "capability_summary": "查看 Mac 系统盘剩余可用空间",
+      "risk_level": "read",
+      "timeout_seconds": 5,
+      "command": ["df", "-h", "/"],
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      },
+      "enabled": false
+    }
+  ],
+  "mcp_servers": [
+    {
+      "name": "example_server",
+      "enabled": false,
+      "command": ["python3", "path/to/your_mcp_server.py"],
+      "env": {},
+      "allow_tools": [],
+      "read_only_tools": [],
+      "default_risk_level": "confirm"
+    }
+  ]
+}

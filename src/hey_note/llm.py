@@ -151,6 +151,16 @@ class DeepSeekBrain:
     def clear_memory(self) -> None:
         self._history.clear()
 
+    def update_tools(
+        self,
+        tools_schema: list[dict[str, Any]],
+        capabilities_text: str,
+        domain_vocab: str = "",
+    ) -> None:
+        """Hot-reload tool schemas and dynamic capability boundaries."""
+        self._tools_schema = list(tools_schema)
+        self._system_prompt = build_system_prompt(domain_vocab, capabilities_text)
+
     def _trim_history(self) -> None:
         """Trim oldest messages while never leaving orphaned 'tool' or 'assistant' messages at index 0."""
         max_msgs = self._max_turns * 3

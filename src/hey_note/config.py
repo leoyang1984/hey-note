@@ -93,6 +93,7 @@ class Settings:
     vad_threshold: float = 0.55
     vad_min_silence_sec: float = 0.85
     enable_hardware_aec: bool = True
+    enable_bilingual_wake_fallback: bool = True
     barge_in_vad_threshold: float = 0.65
     barge_in_min_rms: float = 0.012
     followup_seconds: float = 8.0
@@ -118,6 +119,7 @@ class Settings:
     obsidian_inbox_path: str = ""
     obsidian_quick_note_polish: bool = True
     obsidian_note_format: str = "bullet"
+    custom_tools_path: Path | None = None
 
     # Extensible app launch aliases: canonical app name -> spoken aliases
     app_aliases: dict[str, tuple[str, ...]] = field(
@@ -161,6 +163,8 @@ class Settings:
 
         raw_vocab_path = os.environ.get("VOCABULARY_PATH", "").strip()
         vocab_path = Path(raw_vocab_path).expanduser() if raw_vocab_path else None
+        raw_custom_tools_path = os.environ.get("CUSTOM_TOOLS_PATH", "").strip()
+        custom_tools_path = Path(raw_custom_tools_path).expanduser() if raw_custom_tools_path else None
 
         raw_note_fmt = os.environ.get("OBSIDIAN_NOTE_FORMAT", "bullet").strip().lower()
         note_fmt = raw_note_fmt if raw_note_fmt in ("bullet", "heading") else "bullet"
@@ -169,6 +173,7 @@ class Settings:
             vad_threshold=_env_float("VAD_THRESHOLD", 0.55),
             vad_min_silence_sec=_env_float("VAD_MIN_SILENCE_SEC", 0.85),
             enable_hardware_aec=_env_bool("ENABLE_HARDWARE_AEC", True),
+            enable_bilingual_wake_fallback=_env_bool("ENABLE_BILINGUAL_WAKE_FALLBACK", True),
             barge_in_vad_threshold=_env_float("BARGE_IN_VAD_THRESHOLD", 0.65),
             barge_in_min_rms=_env_float("BARGE_IN_MIN_RMS", 0.012),
             doubao_api_key=os.environ.get("DOUBAO_SPEECH_API_KEY", "").strip(),
@@ -204,4 +209,5 @@ class Settings:
             obsidian_inbox_path=os.environ.get("OBSIDIAN_INBOX_PATH", "").strip(),
             obsidian_quick_note_polish=_env_bool("OBSIDIAN_QUICK_NOTE_POLISH", True),
             obsidian_note_format=note_fmt,
+            custom_tools_path=custom_tools_path,
         )

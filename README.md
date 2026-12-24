@@ -70,7 +70,9 @@ hey-note/
    - `DICTATION_POLISH_ENABLED` (`true` by default) and `DICTATION_POLISH_MIN_CHARS` (`8` by default)
    - `VOCABULARY_PATH` (optional path to a Hex v6 `vocabulary.json`; defaults to local `vocabulary.json` → `vocabulary.example.json`)
    - `OBSIDIAN_INBOX_PATH` (optional path to an Obsidian Markdown file, supporting `{date}` for daily notes; defaults safely to `~/Documents/HeyNote-Inbox.md`)
-   - `OBSIDIAN_QUICK_NOTE_POLISH` (`false` by default for zero-latency local appending)
+   - `OBSIDIAN_QUICK_NOTE_POLISH` (`true` by default) and `OBSIDIAN_NOTE_FORMAT` (`bullet` or `heading`)
+   - `ENABLE_BILINGUAL_WAKE_FALLBACK` (`true` by default: 5-variant KWS + local bilingual SenseVoice wake fallback)
+   - `CUSTOM_TOOLS_PATH` (optional path to `custom_tools.json` for local `shell=False` tools and stdio MCP servers; see `custom_tools.example.json`)
 4. **Run offline self-test** (zero API cost):
    ```zsh
    uv run python scripts/self_test.py
@@ -101,7 +103,15 @@ hey-note/
 | `⌥ Space` (global hotkey) | Wake/listen, interrupt current reply, or cancel active listening |
 | `⌥ D` (global hotkey) | Start long voice dictation into the focused input immediately |
 
-Menu bar toggles also include **显示悬浮小胶囊** (floating capsule HUD), **免唤醒直插话（硬件 AEC）**, **语音输入自动润色（DeepSeek）**, **语音速记到 Obsidian**, **打开速记文件**, and **开机自动启动** (macOS LaunchAgent with external-drive mount wait).
+Menu bar toggles also include **显示悬浮小胶囊** (floating capsule HUD), **免唤醒直插话（硬件 AEC）**, **语音输入自动润色（DeepSeek）**, **语音速记到 Obsidian**, **打开速记文件**, **重载工具配置（custom_tools.json）**, and **开机自动启动** (macOS LaunchAgent with external-drive mount wait).
+
+## Extensions & MCP (Step 3)
+
+Copy `custom_tools.example.json` to `custom_tools.json` (gitignored) to add:
+- **Local CLI tools** (`tools` array, `shell=False`, `{param}` substitution, `read / write / confirm` risk level).
+- **Stdio MCP servers** (`mcp_servers` array, pure stdlib JSON-RPC 2.0 client, `allow_tools` whitelist, `read_only_tools`, and `default_risk_level: "confirm"`).
+
+Tools marked `risk_level: "confirm"` are enforced by the runtime gate: Hey Note pauses and asks for explicit voice confirmation (`"确认"` / `"取消"`) before running. Use **重载工具配置（custom_tools.json）** in the menu bar to hot-reload without restarting.
 
 ## Roadmap
 

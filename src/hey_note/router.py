@@ -12,8 +12,14 @@ import sys
 from .config import DEFAULT_APP_ALIASES
 
 _WAKE_PREFIX_RE = re.compile(
-    r"^\s*(?:hey\s*,?\s*note|hi\s*,?\s*note|heynote|嘿\s*note|嗨\s*note|嘿诺特|嘿糯特)"
+    r"^\s*(?:hey\s*,?\s*note(?:ote)?|hi\s*,?\s*note(?:ote)?|heynote|hey\s*,?\s*not|hey\s*,?\s*node|hay\s*,?\s*note|re\s*,?\s*note|ha\s*,?\s*note(?:ote)?|は\s*,?\s*note(?:ote)?|嘿\s*note|嗨\s*note|黑\s*note|嘿诺特|黑诺特|嘿糯特|黑糯特|海诺特|嘿诺|黑诺)"
     r"[\s,，。.!！?？:：、]*",
+    re.IGNORECASE,
+)
+
+# Guarded "hey no" pattern: only matches standalone or followed by punctuation/CJK (never "hey no way")
+_WAKE_HEY_NO_RE = re.compile(
+    r"^\s*hey\s*,?\s*no(?:[\s,，。.!！?？:：、]+(?=$|[\u4e00-\u9fff])|$)",
     re.IGNORECASE,
 )
 
@@ -196,6 +202,22 @@ def strip_wake_prefix(text: str) -> str:
     """Strip a leading 'hey note' phrase if user spoke wake word + command in one breath."""
     cleaned = text.strip()
     return _WAKE_PREFIX_RE.sub("", cleaned).strip()
+
+
+def match_wake_phrase(text: str) -> tuple[bool, str]:
+    """Check if SenseVoice recognized a bilingual wake phrase. Returns (matched, remainder)."""
+    cleaned = strip_leading_fillers(text.strip())
+    if not cleaned:
+        return False, ""
+    m = _WAKE_PREFIX_RE.match(cleaned)
+    if m:
+        rem = cleaned[m.end() :].strip(" \t\r\n,，。.!！?？:：、")
+        return True, rem
+    m2 = _WAKE_HEY_NO_RE.match(cleaned)
+    if m2:
+        rem = cleaned[m2.end() :].strip(" \t\r\n,，。.!！?？:：、")
+        return True, rem
+    return False, ""
 
 
 def strip_leading_fillers(text: str) -> str:

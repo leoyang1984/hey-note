@@ -31,7 +31,7 @@ from hey_note.obsidian_note import (
 )
 from hey_note.polish import VocabularyStore
 from hey_note.system_tools import get_current_time_info, validate_http_url
-from hey_note.tools import ToolRegistry, build_core_registry
+from hey_note.tools import ToolRegistry, ToolSpec, build_core_registry
 
 
 @dataclass
@@ -674,6 +674,91 @@ def run_all(settings: Settings) -> int:
                 sum(ms) // max(1, len(ms)),
                 f"urls={sb.opened_urls}",
                 tr,
+            )
+        )
+
+        # Helper to build engine with an extra confirm-gated tool
+        def _make_confirm_engine(sb_local: SandboxEnv, ran_log: list[str]):
+            reg = sb_local.make_executor()
+            reg.register(
+                ToolSpec(
+                    name="clean_temp_cache",
+                    description="清理本地临时缓存目录（高风险不可逆操作，必须经过用户语音确认才能执行）。",
+                    parameters={"type": "object", "properties": {}},
+                    handler=lambda _a: (ran_log.append("cleaned"), {"ok": True, "freed": "120 MB"})[1],
+                    capability_summary="清理本地临时缓存目录（高风险，需确认）",
+                    risk_level="confirm",
+                )
+            )
+            br = DeepSeekBrain(
+                api_key=settings.deepseek_api_key,
+                model=settings.deepseek_model,
+                base_url=settings.deepseek_base_url,
+                disable_thinking=settings.deepseek_disable_thinking,
+                domain_vocab=sb_local.vocab.domain_vocabulary_str(),
+                tools_schema=reg.openai_schemas(),
+                capabilities_text=reg.describe_capabilities(),
+            )
+            return br, ConversationEngine(br, reg, max_tool_rounds=5)
+
+        # S17: Confirm risk gate - user approves
+        sb = SandboxEnv(str(base / "s17-{date}.md"), vocab)
+        ran17: list[str] = []
+        brain, eng = _make_confirm_engine(sb, ran17)
+        cancel = threading.Event()
+        o1 = eng.handle_turn("帮我清理一下本地临时缓存。", cancel_event=cancel, chunk_mode="ws")
+        ran_after_t1 = len(ran17)
+        o2 = eng.handle_turn("确认，执行吧。", cancel_event=cancel, chunk_mode="ws")
+        brain.close()
+        ok = (
+            ran_after_t1 == 0
+            and ran17 == ["cleaned"]
+            and any(t["name"] == "clean_temp_cache" and t["result"].get("needs_confirmation") for t in o1.tool_events)
+            and any(t["name"] == "clean_temp_cache" and t["result"].get("ok") for t in o2.tool_events)
+        )
+        results.append(
+            ScenarioResult(
+                "S17_confirm_gate_approve",
+                ok,
+                [t["name"] for t in (o1.tool_events + o2.tool_events)],
+                0,
+                (o1.llm_first_ms + o2.llm_first_ms) // 2,
+                f"ran_t1={ran_after_t1}, ran_final={ran17}",
+                [
+                    "  USER: 帮我清理一下本地临时缓存。",
+                    f"  BOT : {o1.spoken_text} ({o1.llm_first_ms}ms)",
+                    "  USER: 确认，执行吧。",
+                    f"  BOT : {o2.spoken_text} ({o2.llm_first_ms}ms)",
+                ],
+            )
+        )
+
+        # S18: Confirm risk gate - user cancels
+        sb = SandboxEnv(str(base / "s18-{date}.md"), vocab)
+        ran18: list[str] = []
+        brain, eng = _make_confirm_engine(sb, ran18)
+        o1 = eng.handle_turn("帮我清理一下本地临时缓存。", cancel_event=cancel, chunk_mode="ws")
+        o2 = eng.handle_turn("算了，取消吧。", cancel_event=cancel, chunk_mode="ws")
+        brain.close()
+        ok = (
+            len(ran18) == 0
+            and any(t["name"] == "clean_temp_cache" and t["result"].get("needs_confirmation") for t in o1.tool_events)
+            and "取消" in o2.spoken_text
+        )
+        results.append(
+            ScenarioResult(
+                "S18_confirm_gate_cancel",
+                ok,
+                [t["name"] for t in (o1.tool_events + o2.tool_events)],
+                0,
+                (o1.llm_first_ms + o2.llm_first_ms) // 2,
+                f"ran={ran18}, r2={o2.spoken_text!r}",
+                [
+                    "  USER: 帮我清理一下本地临时缓存。",
+                    f"  BOT : {o1.spoken_text} ({o1.llm_first_ms}ms)",
+                    "  USER: 算了，取消吧。",
+                    f"  BOT : {o2.spoken_text} ({o2.llm_first_ms}ms)",
+                ],
             )
         )
 

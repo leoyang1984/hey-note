@@ -237,6 +237,12 @@ class HeyNoteMenuBarController(NSObject):
         self.open_inbox_item.setTarget_(self)
         self.menu.addItem_(self.open_inbox_item)
 
+        self.reload_tools_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "重载工具配置（custom_tools.json）", "onReloadTools:", ""
+        )
+        self.reload_tools_item.setTarget_(self)
+        self.menu.addItem_(self.reload_tools_item)
+
         self.send_return_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
             "发送键：回车 (Return)", "onSelectReturn:", ""
         )
@@ -461,6 +467,10 @@ class HeyNoteMenuBarController(NSObject):
             self._update_activity_ui(f"已打开 {target_path.name}")
         except OSError as exc:
             self._update_activity_ui(f"打开速记文件失败: {exc}")
+
+    def onReloadTools_(self, sender) -> None:
+        if self.daemon is not None:
+            threading.Thread(target=self.daemon.reload_extensions, daemon=True).start()
 
     def onToggleAutostart_(self, sender) -> None:
         if is_autostart_enabled():

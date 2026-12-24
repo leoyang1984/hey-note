@@ -14,6 +14,7 @@ import numpy as np
 from .agent import ConversationEngine
 from .audio_bridge import BaseAudioIO, create_audio_io
 from .config import Settings
+from .extensions import ExtensionLoadReport, load_extensions_into_registry
 from .input_injector import (
     paste_text_and_maybe_send,
     press_send_key,
@@ -36,6 +37,7 @@ from .router import (
     execute_open_app,
     extract_open_action,
     match_intent,
+    match_wake_phrase,
     split_trailing_send,
     strip_wake_prefix,
 )
@@ -91,6 +93,8 @@ class HeyNoteDaemon:
         self._pending_listen_mode = "listen"
         self._barge_preroll: deque[np.ndarray] = deque(maxlen=8)  # 0.8s @ 100ms
         self._barge_speech_streak = 0
+        self._idle_wake_busy = False
+        self._ext_report = ExtensionLoadReport()
         self.worker_thread: threading.Thread | None = None
         self.audio_io: BaseAudioIO | None = None
         self._prewarmed_ws = None
@@ -126,22 +130,24 @@ class HeyNoteDaemon:
             min_silence_duration=0.4,
             min_speech_duration=0.2,
         )
+        # Stage-2 bilingual wake fallback VAD (catches natural Chinese/English "hey note")
+        self.idle_vad = UtteranceCollector(
+            vad_path=settings.vad_path,
+            sample_rate=settings.sample_rate,
+            threshold=0.50,
+            min_silence_duration=0.45,
+            min_speech_duration=0.20,
+            max_speech_duration=3.5,
+        )
         print("[Init] 正在加载 SenseVoice-small 本地识别模型...")
         self.stt = SenseVoiceSTT(stt_dir=settings.stt_dir, num_threads=4)
         self.vocab = VocabularyStore(settings.vocabulary_path)
 
-        self.registry = build_core_registry(
-            save_note_fn=self._tool_save_note,
-            read_notes_fn=self._tool_read_today_notes,
-            open_app_fn=self._tool_open_app,
-            read_selection_fn=self._tool_read_selection,
-            type_text_fn=self._tool_type_text,
-            press_send_fn=self._tool_press_send,
-            get_frontmost_app_fn=self._tool_get_frontmost_app,
-            get_time_fn=self._tool_get_current_time,
-            search_notes_fn=self._tool_search_recent_notes,
-            open_url_fn=self._tool_open_url,
-            set_volume_fn=self._tool_set_system_volume,
+        self.registry = self._build_registry()
+        self._ext_report = load_extensions_into_registry(
+            self.registry,
+            config_path=settings.custom_tools_path,
+            project_root=settings.project_root,
         )
         self.brain: DeepSeekBrain | None = (
             DeepSeekBrain(
@@ -778,6 +784,60 @@ class HeyNoteDaemon:
                 play_sleep()
                 self._set_state_for_turn(turn_id, STATE_IDLE)
 
+    def _build_registry(self):
+        return build_core_registry(
+            save_note_fn=self._tool_save_note,
+            read_notes_fn=self._tool_read_today_notes,
+            open_app_fn=self._tool_open_app,
+            read_selection_fn=self._tool_read_selection,
+            type_text_fn=self._tool_type_text,
+            press_send_fn=self._tool_press_send,
+            get_frontmost_app_fn=self._tool_get_frontmost_app,
+            get_time_fn=self._tool_get_current_time,
+            search_notes_fn=self._tool_search_recent_notes,
+            open_url_fn=self._tool_open_url,
+            set_volume_fn=self._tool_set_system_volume,
+        )
+
+    def _close_mcp_clients(self) -> None:
+        for client in self._ext_report.mcp_clients:
+            try:
+                client.close()
+            except Exception:
+                pass
+        self._ext_report.mcp_clients.clear()
+
+    def reload_extensions(self) -> tuple[int, int, int]:
+        """Hot-reload custom_tools.json and stdio MCP servers without restarting HeyNote.app."""
+        self._close_mcp_clients()
+        new_registry = self._build_registry()
+        report = load_extensions_into_registry(
+            new_registry,
+            config_path=self.settings.custom_tools_path,
+            project_root=self.settings.project_root,
+        )
+        self.registry = new_registry
+        self._ext_report = report
+        if self.agent is not None:
+            self.agent.set_registry(new_registry)
+        if self.brain is not None:
+            self.brain.update_tools(
+                tools_schema=new_registry.openai_schemas(),
+                capabilities_text=new_registry.describe_capabilities(),
+                domain_vocab=self.vocab.domain_vocabulary_str(),
+            )
+        custom_n = len(report.loaded_custom)
+        mcp_n = len(report.loaded_mcp)
+        err_n = len(report.errors)
+        msg = f"已重载工具：内置+扩展共 {len(new_registry.names())} 个"
+        if err_n:
+            msg += f"（{err_n} 项跳过）"
+        print(f"[Extensions] {msg} custom={custom_n} mcp={mcp_n} errors={report.errors}", flush=True)
+        self._emit_activity(msg)
+        self._emit_toast(msg)
+        play_done()
+        return custom_n, mcp_n, err_n
+
     def _handle_utterance(self, audio: np.ndarray, turn_id: int) -> None:
         if not self._is_turn_active(turn_id):
             return
@@ -790,7 +850,17 @@ class HeyNoteDaemon:
                 print(f"[STT {stt_ms}ms] (空内容，回到待机)")
                 self._set_state_for_turn(turn_id, STATE_IDLE)
                 return
+            self._handle_text_utterance(cleaned, turn_id, stt_ms=stt_ms)
+        except Exception as exc:
+            print(f"[Error] 处理请求时出错: {exc}")
+            if self._is_turn_active(turn_id):
+                play_sleep()
+                self._set_state_for_turn(turn_id, STATE_IDLE)
 
+    def _handle_text_utterance(self, cleaned: str, turn_id: int, stt_ms: int = 0) -> None:
+        if not self._is_turn_active(turn_id):
+            return
+        try:
             print(f"[User | {stt_ms}ms] {cleaned}")
             self._emit_activity(f"问：{cleaned[:22]}{'…' if len(cleaned) > 22 else ''}")
             self._emit_state(STATE_THINKING, f"问：{cleaned}")
@@ -1123,10 +1193,38 @@ class HeyNoteDaemon:
         self._emit_activity("已清空对话记忆")
         self._emit_toast("已清空对话记忆")
 
+    def _check_idle_wake_fallback(self, audio: np.ndarray) -> None:
+        try:
+            text, stt_ms = self.stt.transcribe(audio, self.settings.sample_rate)
+            if self._get_state() != STATE_IDLE:
+                return
+            matched, remainder = match_wake_phrase(text)
+            if not matched:
+                return
+            print(f"[Wake:SenseVoice | {stt_ms}ms] {text!r}", flush=True)
+            self.wake.reset()
+            self.idle_vad.reset()
+            self._warmup_connections()
+            if remainder:
+                turn_id = self._begin_thinking_turn()
+                self.worker_thread = threading.Thread(
+                    target=self._handle_text_utterance,
+                    args=(remainder, turn_id, stt_ms),
+                    daemon=True,
+                )
+                self.worker_thread.start()
+            else:
+                self._begin_cue_turn("wake", "listen")
+        except Exception:
+            pass
+        finally:
+            self._idle_wake_busy = False
+
     def stop(self) -> None:
         self.stop_event.set()
         self.cancel_event.set()
         self._discard_bidi_ws()
+        self._close_mcp_clients()
         if self.audio_io is not None:
             self.audio_io.stop_tts_playback()
 
@@ -1178,7 +1276,13 @@ class HeyNoteDaemon:
         note_target_label = "自定义 Obsidian 路径" if self.settings.obsidian_inbox_path else "默认收件箱"
         print(f"  速记输出: {note_target_label}（格式: {self.settings.obsidian_note_format}）")
         print(f"  本地提示语音: {self.cues.cached_count()}/{len(VOICE_CUES)} 条已缓存")
-        print(f"  自主规划工具: {len(self.registry.names())} 个已注册")
+        ext_n = len(self._ext_report.loaded_custom)
+        mcp_n = len(self._ext_report.loaded_mcp)
+        wake_mode = "多变体 KWS + 双语 SenseVoice 兜底" if self.settings.enable_bilingual_wake_fallback else "多变体 KWS"
+        print(f"  唤醒模式: {wake_mode}")
+        print(f"  自主规划工具: {len(self.registry.names())} 个已注册（扩展: {ext_n}, MCP: {mcp_n}）")
+        if self._ext_report.errors:
+            print(f"  扩展加载告警: {self._ext_report.errors}")
         print("=" * 56)
 
         self._emit_state(STATE_IDLE)
@@ -1219,8 +1323,18 @@ class HeyNoteDaemon:
                     hit = self.wake.accept_chunk(chunk)
                     if hit:
                         print(f"[Wake] 检测到唤醒词: {hit}")
+                        self.idle_vad.reset()
                         self._warmup_connections()
                         self._begin_cue_turn("wake", "listen")
+                    elif self.settings.enable_bilingual_wake_fallback and not self._idle_wake_busy:
+                        w_status, w_seg = self.idle_vad.accept_chunk(chunk, initial_timeout=999999.0)
+                        if w_status == "utterance" and w_seg is not None and w_seg.size >= 4800:
+                            self._idle_wake_busy = True
+                            threading.Thread(
+                                target=self._check_idle_wake_fallback,
+                                args=(w_seg,),
+                                daemon=True,
+                            ).start()
                 elif state == STATE_LISTENING:
                     timeout = (
                         self.settings.followup_seconds
@@ -1323,6 +1437,7 @@ class HeyNoteDaemon:
                 self.brain.close()
             if self.tts is not None:
                 self.tts.close()
+            self._close_mcp_clients()
             print("[Exit] 已安全退出。")
 
 

@@ -267,6 +267,18 @@ def test_vad_and_stt(settings: Settings, tmp_dir: Path) -> None:
     )
     print(f"[PASS] SenseVoice STT -> router open_app(Obsidian) in {ms}ms")
 
+    # Bilingual wake fallback test with Chinese voice ("嘿 note")
+    from hey_note.router import match_wake_phrase
+
+    w_wav = tmp_dir / "zh_wake.wav"
+    w_audio = synthesize_16k_wav("嘿 note", "Tingting", w_wav)
+    w_wav.unlink(missing_ok=True)
+    w_text, w_ms = stt.transcribe(w_audio, 16000)
+    w_ok, _ = match_wake_phrase(w_text)
+    print(f"[INFO] SenseVoice ZH wake ({w_ms}ms): {w_text!r} -> matched={w_ok}")
+    assert w_ok, f"Expected bilingual wake fallback to match Chinese '嘿 note', got {w_text!r}"
+    print(f"[PASS] Bilingual SenseVoice wake fallback matched in {w_ms}ms")
+
 
 def test_polish_and_obsidian(tmp_dir: Path) -> None:
     from datetime import datetime
@@ -437,6 +449,81 @@ def test_polish_and_obsidian(tmp_dir: Path) -> None:
     assert blocked["ok"] is False and blocked.get("needs_confirmation") is True and not ran_flag
     allowed = reg.execute("danger_op", "{}", confirmed=True)
     assert allowed["ok"] is True and ran_flag == [True]
+
+    # Bilingual wake phrase matching (including negative guard against "hey no way")
+    from hey_note.router import match_wake_phrase
+
+    assert match_wake_phrase("hey note") == (True, "")
+    assert match_wake_phrase("嘿 note，现在几点了") == (True, "现在几点了")
+    assert match_wake_phrase("呃，嘿诺特，帮我打开Obsidian") == (True, "帮我打开Obsidian")
+    assert match_wake_phrase("hey no。") == (True, "")
+    assert match_wake_phrase("hey no way") == (False, "")
+    assert match_wake_phrase("今天天气真不错") == (False, "")
+
+    # Custom argv tool + mock stdio JSON-RPC 2.0 MCP server loader test
+    import json as _json
+    from hey_note.extensions import load_extensions_into_registry
+
+    mock_mcp_py = tmp_dir / "mock_mcp.py"
+    mock_mcp_py.write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    mid = req.get('id')\n"
+        "    method = req.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2024-11-05','capabilities':{}}}), flush=True)\n"
+        "    elif method == 'tools/list':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'tools':[\n"
+        "            {'name':'ping','description':'Ping check','inputSchema':{'type':'object','properties':{}}},\n"
+        "            {'name':'blocked_op','description':'Hidden','inputSchema':{'type':'object','properties':{}}}\n"
+        "        ]}}), flush=True)\n"
+        "    elif method == 'tools/call':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':'pong-ok'}]}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    ext_cfg = tmp_dir / "custom_tools.json"
+    ext_cfg.write_text(
+        _json.dumps(
+            {
+                "tools": [
+                    {
+                        "name": "echo_hello",
+                        "description": "Echo greeting",
+                        "capability_summary": "回显问候",
+                        "risk_level": "read",
+                        "command": [sys.executable, "-c", "print('hi-' + '{name}')"],
+                        "parameters": {"type": "object", "properties": {"name": {"type": "string"}}},
+                    }
+                ],
+                "mcp_servers": [
+                    {
+                        "name": "demo",
+                        "enabled": True,
+                        "command": [sys.executable, str(mock_mcp_py)],
+                        "allow_tools": ["ping"],
+                        "read_only_tools": ["ping"],
+                        "default_risk_level": "confirm",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ext_reg = ToolRegistry()
+    report = load_extensions_into_registry(ext_reg, config_path=ext_cfg, project_root=tmp_dir)
+    try:
+        assert not report.errors, f"Extension errors: {report.errors}"
+        assert "echo_hello" in report.loaded_custom
+        assert "mcp_demo_ping" in report.loaded_mcp
+        assert ext_reg.get("mcp_demo_blocked_op") is None
+        echo_res = ext_reg.execute("echo_hello", '{"name":"world"}')
+        assert echo_res["ok"] is True and echo_res["stdout"] == "hi-world"
+        mcp_res = ext_reg.execute("mcp_demo_ping", "{}")
+        assert mcp_res["ok"] is True and mcp_res["content"] == "pong-ok"
+    finally:
+        for mc in report.mcp_clients:
+            mc.close()
 
     # Safe history trimming must never start with orphaned 'tool' or 'assistant' message
     b = DeepSeekBrain(api_key="dummy", model="deepseek-flash", max_turns=1)

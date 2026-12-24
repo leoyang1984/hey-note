@@ -21,6 +21,41 @@ _MULTISTEP_CONNECTOR_RE = re.compile(
 _NARRATION_ONLY_RE = re.compile(
     r"^(?:好的?[，,。\s]*)?我(?:先|来|这就|马上|现在就?)(?:去)?(?:帮?你)?(?:读取|查一下|查看|查|看看|看|读一下|读|打开|记下|保存|写进|输入)"
 )
+_CONFIRM_RE = re.compile(
+    r"^(?:确认|确定|好的|好|行|是的|对|可以|没问题|执行|执行吧|继续|同意|yes|confirm|ok|goahead)$",
+    re.IGNORECASE,
+)
+_CANCEL_RE = re.compile(
+    r"^(?:取消|不用了|不用|算了|不要|别|停止|作罢|不行|no|cancel|stop)$",
+    re.IGNORECASE,
+)
+_CONFIRM_PUNCT_RE = re.compile(r"[\s,，。.!！?？:：;；、]+")
+_PENDING_CONFIRM_TTL_SEC = 45.0
+
+
+@dataclass
+class PendingConfirmation:
+    tool_name: str
+    arguments: str
+    created_at: float
+
+
+def _match_confirm_decision(text: str) -> str:
+    """Return 'confirm', 'cancel', or '' for a short reply to a risk gate prompt."""
+    compact = _CONFIRM_PUNCT_RE.sub("", text.strip()).lower()
+    if not compact:
+        return ""
+    if _CONFIRM_RE.match(compact):
+        return "confirm"
+    if _CANCEL_RE.match(compact):
+        return "cancel"
+    # Support short composite confirmations like "确认执行吧" / "算了取消吧"
+    if len(compact) <= 8:
+        if any(tok in compact for tok in ("取消", "算了", "不用", "不要", "别执行")):
+            return "cancel"
+        if any(tok in compact for tok in ("确认", "确定", "执行", "同意")):
+            return "confirm"
+    return ""
 
 
 def _looks_multistep(user_text: str) -> bool:
@@ -50,6 +85,20 @@ class ConversationEngine:
         self._brain = brain
         self._tools = tool_executor
         self._max_tool_rounds = max_tool_rounds
+        self._pending_confirmation: PendingConfirmation | None = None
+
+    def set_registry(self, registry: ToolRegistry) -> None:
+        self._tools = registry
+        self._pending_confirmation = None
+
+    def has_pending_confirmation(self) -> bool:
+        pending = self._pending_confirmation
+        if pending is None:
+            return False
+        if (time.monotonic() - pending.created_at) > _PENDING_CONFIRM_TTL_SEC:
+            self._pending_confirmation = None
+            return False
+        return True
 
     def handle_turn(
         self,
@@ -78,6 +127,38 @@ class ConversationEngine:
                     return join_speech_chunks(parts), True
                 parts.append(piece)
             return join_speech_chunks(parts), False
+
+        # Handle active voice confirmation gate before starting a fresh planning loop
+        if self.has_pending_confirmation():
+            pending = self._pending_confirmation
+            assert pending is not None
+            decision = _match_confirm_decision(user_text)
+            if decision == "cancel":
+                self._pending_confirmation = None
+                msg = "好的，已经取消，没有执行。"
+                spoken, interrupted = _deliver_stream(iter([msg]))
+                outcome.spoken_text = spoken or msg
+                outcome.interrupted = interrupted
+                self._brain.append_assistant_text(outcome.spoken_text, interrupted=interrupted)
+                outcome.total_ms = int((time.perf_counter() - turn_t0) * 1000)
+                return outcome
+            if decision == "confirm":
+                self._pending_confirmation = None
+                res = self._tools.execute(pending.tool_name, pending.arguments, confirmed=True)
+                outcome.tool_events.append(
+                    {"name": pending.tool_name, "arguments": pending.arguments, "result": res, "confirmed": True}
+                )
+                if on_tool_event is not None:
+                    try:
+                        on_tool_event(pending.tool_name, res)
+                    except Exception:
+                        pass
+                tc_obj = ToolCall(id="confirm_exec", name=pending.tool_name, arguments=pending.arguments)
+                self._brain.append_tool_exchange([tc_obj], [(tc_obj, res)])
+                # Let LLM summarize the real confirmed result concisely
+            else:
+                # User moved on to a different request; clear stale confirmation safely
+                self._pending_confirmation = None
 
         did_nudge_tool = False
         for round_idx in range(self._max_tool_rounds):
@@ -140,6 +221,12 @@ class ConversationEngine:
                 )
                 if tc.name == "open_app" and res.get("ok") is True:
                     outcome.did_open_app = True
+                if res.get("needs_confirmation") is True:
+                    self._pending_confirmation = PendingConfirmation(
+                        tool_name=tc.name,
+                        arguments=tc.arguments,
+                        created_at=time.monotonic(),
+                    )
                 if on_tool_event is not None:
                     try:
                         on_tool_event(tc.name, res)
