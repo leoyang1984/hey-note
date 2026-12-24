@@ -116,7 +116,7 @@ class Settings:
     dictation_polish_min_chars: int = 8
     vocabulary_path: Path | None = None
     obsidian_inbox_path: str = ""
-    obsidian_quick_note_polish: bool = False
+    obsidian_quick_note_polish: bool = True
     obsidian_note_format: str = "bullet"
 
     # Extensible app launch aliases: canonical app name -> spoken aliases
@@ -202,6 +202,6 @@ class Settings:
             dictation_polish_min_chars=max(1, _env_int("DICTATION_POLISH_MIN_CHARS", 8)),
             vocabulary_path=vocab_path,
             obsidian_inbox_path=os.environ.get("OBSIDIAN_INBOX_PATH", "").strip(),
-            obsidian_quick_note_polish=_env_bool("OBSIDIAN_QUICK_NOTE_POLISH", False),
+            obsidian_quick_note_polish=_env_bool("OBSIDIAN_QUICK_NOTE_POLISH", True),
             obsidian_note_format=note_fmt,
         )

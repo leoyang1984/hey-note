@@ -1,0 +1,132 @@
+"""Native function-calling tool schemas and shared executor for hey-note."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+import json
+from typing import Any
+
+HEY_NOTE_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "save_note",
+            "description": (
+                "将整理好的干净笔记正文真实追加写入用户的 Obsidian 笔记文件。"
+                "仅在用户已经说出具体要记的内容，且明确要求记笔记、速记、记灵感，或同意把刚才讨论的内容记下来时调用。"
+                "严禁在用户只说了“记一条笔记/借条笔记/速记/帮我记一下”而没有具体内容时调用（那种情况应先简短反问“你想记什么内容？”）。"
+                "调用时必须已去除口癖（呃/那个/就是说）、修正明显语音识别谐音错字（如“双攻→双工”），"
+                "并去掉“记一条笔记/帮我记一下/请帮我记录/请帮我进入”等指令前后缀。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "content": {
+                        "type": "string",
+                        "description": "整理后的干净笔记正文（不带时间戳，不带指令词）。",
+                    }
+                },
+                "required": ["content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_today_notes",
+            "description": (
+                "读取用户今天的 Obsidian 笔记文件真实内容。"
+                "当用户询问“刚才记进去了吗”“记对了没有”“我今天记了哪些笔记”时必须调用此工具核实真实文件，禁止凭空猜测。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "open_app",
+            "description": "在 macOS 上打开或切换到指定应用（Obsidian、ChatGPT 或 Antigravity）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app_name": {
+                        "type": "string",
+                        "enum": ["Obsidian", "ChatGPT", "Antigravity"],
+                        "description": "要打开的标准应用名称。",
+                    }
+                },
+                "required": ["app_name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_selection",
+            "description": (
+                "读取用户当前在屏幕上鼠标划选的文字。"
+                "当用户问“我选中的这个词怎么读”“解释一下屏幕里这段话”“翻译选中的内容”时调用。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {},
+            },
+        },
+    },
+]
+
+
+class ToolExecutor:
+    """Executes native tool calls against real local capabilities and returns truthful JSON dicts."""
+
+    def __init__(
+        self,
+        save_note_fn: Callable[[str], dict[str, Any]],
+        read_notes_fn: Callable[[], dict[str, Any]],
+        open_app_fn: Callable[[str], dict[str, Any]],
+        read_selection_fn: Callable[[], dict[str, Any]],
+    ) -> None:
+        self._save_note_fn = save_note_fn
+        self._read_notes_fn = read_notes_fn
+        self._open_app_fn = open_app_fn
+        self._read_selection_fn = read_selection_fn
+
+    def execute(self, name: str, raw_arguments: str | dict[str, Any]) -> dict[str, Any]:
+        if isinstance(raw_arguments, dict):
+            args = raw_arguments
+        else:
+            raw = (raw_arguments or "").strip()
+            if not raw:
+                args = {}
+            else:
+                try:
+                    parsed = json.loads(raw)
+                    args = parsed if isinstance(parsed, dict) else {}
+                except json.JSONDecodeError:
+                    return {"ok": False, "error": "invalid_arguments"}
+
+        try:
+            if name == "save_note":
+                content = str(args.get("content", "")).strip()
+                if not content:
+                    return {"ok": False, "error": "empty_note_content"}
+                return self._save_note_fn(content)
+
+            if name == "read_today_notes":
+                return self._read_notes_fn()
+
+            if name == "open_app":
+                app_name = str(args.get("app_name", "")).strip()
+                if app_name not in ("Obsidian", "ChatGPT", "Antigravity"):
+                    return {"ok": False, "error": f"unsupported_app:{app_name}"}
+                return self._open_app_fn(app_name)
+
+            if name == "read_selection":
+                return self._read_selection_fn()
+
+            return {"ok": False, "error": f"unknown_tool:{name}"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}

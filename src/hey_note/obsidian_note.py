@@ -1,11 +1,36 @@
-"""Zero-latency Obsidian Markdown quick-note writer for hey-note."""
+"""Zero-latency Obsidian Markdown quick-note writer and reader for hey-note."""
 
 from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+import re
 
 DEFAULT_FALLBACK_INBOX = Path.home() / "Documents" / "HeyNote-Inbox.md"
+
+_TRAILING_NOTE_CMD_RE = re.compile(
+    r"[\s,，。.!！?？:：;；、]*"
+    r"(?:请帮我记录|请帮我进入|请帮我记一下|帮我记录一下|帮我记录|帮我进入|帮我记一下|帮我记下来|记下来|记录一下|记一下|存进笔记|存到笔记|写进笔记|记进笔记)"
+    r"[\s,，。.!！?？:：;；、]*$"
+)
+
+
+def _check_volume_mounted(target_path: Path) -> None:
+    """Fail fast if target points to an unmounted external volume under /Volumes."""
+    parts = target_path.parts
+    if len(parts) >= 3 and parts[0] == "/" and parts[1] == "Volumes":
+        volume_root = Path(parts[0]) / parts[1] / parts[2]
+        if not volume_root.exists():
+            raise OSError(f"外部硬盘 {parts[2]} 未挂载，无法访问笔记文件")
+
+
+def strip_note_command_tail(text: str) -> str:
+    """Remove trailing dictation command phrases like '请帮我记录' or ASR typo '请帮我进入'."""
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    stripped = _TRAILING_NOTE_CMD_RE.sub("", cleaned).strip()
+    return stripped or cleaned
 
 
 def resolve_note_path(
@@ -20,6 +45,23 @@ def resolve_note_path(
     date_str = ts.strftime("%Y-%m-%d")
     expanded = raw.replace("{date}", date_str)
     return Path(expanded).expanduser(), True
+
+
+def read_today_notes(
+    configured_path: str = "",
+    now: datetime | None = None,
+    max_chars: int = 2000,
+) -> tuple[Path, str, bool]:
+    """Read today's note file from disk so replies stay 100% grounded."""
+    ts = now or datetime.now()
+    target_path, _ = resolve_note_path(configured_path, now=ts)
+    _check_volume_mounted(target_path)
+    if not target_path.is_file():
+        return target_path, "", False
+    text = target_path.read_text(encoding="utf-8")
+    if max_chars > 0 and len(text) > max_chars:
+        text = text[-max_chars:]
+    return target_path, text, True
 
 
 def append_quick_note(
@@ -41,6 +83,7 @@ def append_quick_note(
 
     is_daily_template = "{date}" in (configured_path or "")
     target_path, is_custom = resolve_note_path(configured_path, now=ts)
+    _check_volume_mounted(target_path)
     target_path.parent.mkdir(parents=True, exist_ok=True)
 
     if fmt == "heading":

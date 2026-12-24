@@ -307,7 +307,55 @@ def test_polish_and_obsidian(tmp_dir: Path) -> None:
     assert eh2 == "## 14:30:00\n\n第二条想法"
     heading_text = ph1.read_text(encoding="utf-8")
     assert heading_text == "\n## 09:05:00\n\n第一条想法\n\n## 14:30:00\n\n第二条想法\n"
-    print("[PASS] Polish/Vocabulary/ObsidianNote: scene routing, safe replacements, and note append OK")
+
+    # Read back notes & strip trailing command phrase
+    from hey_note.obsidian_note import read_today_notes, strip_note_command_tail
+    from hey_note.llm import DeepSeekBrain, ToolCall, _clean_for_speech
+    from hey_note.tools import ToolExecutor
+
+    r_path, r_text, r_exists = read_today_notes(heading_tpl, now=t1)
+    assert r_path == ph1 and r_exists is True and "第一条想法" in r_text and "第二条想法" in r_text
+    assert strip_note_command_tail("今天的天气很好，请帮我进入。") == "今天的天气很好"
+    assert strip_note_command_tail("明天上午十点开会，帮我记一下") == "明天上午十点开会"
+
+    # Unmounted volume guard must fail fast before mkdir
+    vol_prefix = "/" + "Volumes"
+    try:
+        append_quick_note("不应写入", f"{vol_prefix}/__heynote_unmounted_test__/in/{{date}}.md", now=t1)
+        raise AssertionError("Expected OSError for unmounted volume")
+    except OSError:
+        pass
+
+    # Pseudo-tag sanitizer defense-in-depth
+    assert _clean_for_speech("[[NOTE:想做一个双工对话机器人") == ""
+    assert _clean_for_speech("好的 [[OPEN:Obsidian]] 我打开了") == "好的 我打开了"
+
+    # ToolExecutor safe dispatch & invalid JSON handling
+    saved_notes: list[str] = []
+    executor = ToolExecutor(
+        save_note_fn=lambda c: (saved_notes.append(c), {"ok": True, "saved_content": c})[1],
+        read_notes_fn=lambda: {"ok": True, "exists": True, "content": "x"},
+        open_app_fn=lambda a: {"ok": True, "app": a},
+        read_selection_fn=lambda: {"ok": True, "text": "hello"},
+    )
+    assert executor.execute("save_note", "{bad json")["ok"] is False
+    assert executor.execute("save_note", '{"content": "测试条目"}')["ok"] is True
+    assert saved_notes == ["测试条目"]
+    assert executor.execute("open_app", '{"app_name": "BadApp"}')["ok"] is False
+    assert executor.execute("open_app", '{"app_name": "Obsidian"}')["ok"] is True
+
+    # Safe history trimming must never start with orphaned 'tool' or 'assistant' message
+    b = DeepSeekBrain(api_key="dummy", model="deepseek-flash", max_turns=1)
+    b.append_user_message("第一问")
+    tc = ToolCall(id="c1", name="save_note", arguments='{"content":"a"}')
+    b.append_tool_exchange([tc], [(tc, {"ok": True})])
+    b.append_assistant_text("已记好")
+    b.append_user_message("第二问")
+    b.append_assistant_text("好的")
+    assert b._history and b._history[0]["role"] == "user"
+    b.close()
+
+    print("[PASS] Polish/Vocabulary/ObsidianNote/Tools: scene routing, volume guard, safe tool memory OK")
 
 
 def main() -> int:
