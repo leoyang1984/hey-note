@@ -49,8 +49,8 @@ def synthesize_16k_wav(text: str, voice: str, out_wav: Path) -> np.ndarray:
 def test_router() -> None:
     cases = [
         ("打开 Obsidian", "open_app", "Obsidian"),
-        ("hi lucy 帮我打开obsidian", "open_app", "Obsidian"),
-        ("嗨露西，帮我打开obsidian", "open_app", "Obsidian"),
+        ("你好露西 帮我打开obsidian", "open_app", "Obsidian"),
+        ("你好路西，帮我打开obsidian", "open_app", "Obsidian"),
         ("帮我打开chatgpt", "open_app", "ChatGPT"),
         ("启动 chat gpt", "open_app", "ChatGPT"),
         ("open antigravity", "open_app", "Antigravity"),
@@ -269,7 +269,7 @@ def test_aec_bridge() -> None:
 
 def test_kws(settings: Settings, tmp_dir: Path) -> None:
     wav = tmp_dir / "wake_test.wav"
-    audio = synthesize_16k_wav("Hi, Lucy", "Samantha", wav)
+    audio = synthesize_16k_wav("你好露西", "Tingting", wav)
     # Pad with 0.5s leading and 1.2s trailing silence to match streaming chunk flush
     stream = np.concatenate([np.zeros(8000, dtype=np.float32), audio, np.zeros(19200, dtype=np.float32)])
 
@@ -285,12 +285,12 @@ def test_kws(settings: Settings, tmp_dir: Path) -> None:
         if hit:
             break
     wav.unlink(missing_ok=True)
-    assert hit == "HI_LUCY", f"Expected WakeWordDetector trigger HI_LUCY on 'Hi, Lucy', got {hit!r}"
+    assert hit == "NI_HAO_LUXI", f"Expected WakeWordDetector trigger NI_HAO_LUXI on '你好露西', got {hit!r}"
     print(f"[PASS] KWS wake word triggered: {hit}")
 
     # Negative check: non-wake phrase must not trigger
     neg_wav = tmp_dir / "wake_neg_test.wav"
-    neg_audio = synthesize_16k_wav("Hi there, how are you", "Samantha", neg_wav)
+    neg_audio = synthesize_16k_wav("你好，今天天气真不错", "Tingting", neg_wav)
     neg_stream = np.concatenate([np.zeros(8000, dtype=np.float32), neg_audio, np.zeros(19200, dtype=np.float32)])
     detector.reset()
     neg_hit = None
@@ -299,7 +299,7 @@ def test_kws(settings: Settings, tmp_dir: Path) -> None:
         if neg_hit:
             break
     neg_wav.unlink(missing_ok=True)
-    assert not neg_hit, f"WakeWordDetector falsely triggered on 'Hi there, how are you': {neg_hit!r}"
+    assert not neg_hit, f"WakeWordDetector falsely triggered on '你好，今天天气真不错': {neg_hit!r}"
     print("[PASS] KWS negative phrase check passed")
 
 
@@ -332,16 +332,16 @@ def test_vad_and_stt(settings: Settings, tmp_dir: Path) -> None:
     )
     print(f"[PASS] SenseVoice STT -> router open_app(Obsidian) in {ms}ms")
 
-    # Bilingual wake fallback test with Chinese voice ("嗨露西")
+    # SenseVoice wake fallback test with Chinese voice ("你好露西")
     from hey_note.router import match_wake_phrase
 
     w_wav = tmp_dir / "zh_wake.wav"
-    w_audio = synthesize_16k_wav("嗨露西", "Tingting", w_wav)
+    w_audio = synthesize_16k_wav("你好露西", "Tingting", w_wav)
     w_wav.unlink(missing_ok=True)
     w_text, w_ms = stt.transcribe(w_audio, 16000)
     w_ok, _ = match_wake_phrase(w_text)
     print(f"[INFO] SenseVoice ZH wake ({w_ms}ms): {w_text!r} -> matched={w_ok}")
-    assert w_ok, f"Expected bilingual wake fallback to match Chinese '嗨露西', got {w_text!r}"
+    assert w_ok, f"Expected SenseVoice wake fallback to match Chinese '你好露西', got {w_text!r}"
     print(f"[PASS] Bilingual SenseVoice wake fallback matched in {w_ms}ms")
 
 
@@ -530,13 +530,13 @@ def test_polish_and_obsidian(tmp_dir: Path) -> None:
     allowed = reg.execute("danger_op", "{}", confirmed=True)
     assert allowed["ok"] is True and ran_flag == [True]
 
-    # Bilingual wake phrase matching (including negative guard)
+    # Chinese wake phrase matching (including negative guard)
     from hey_note.router import match_wake_phrase
 
-    assert match_wake_phrase("Hi, Lucy.") == (True, "")
-    assert match_wake_phrase("嗨 Lucy，现在几点了") == (True, "现在几点了")
-    assert match_wake_phrase("呃，嗨露西，帮我打开Obsidian") == (True, "帮我打开Obsidian")
-    assert match_wake_phrase("Hi there") == (False, "")
+    assert match_wake_phrase("你好露西。") == (True, "")
+    assert match_wake_phrase("你好露西，现在几点了") == (True, "现在几点了")
+    assert match_wake_phrase("呃，你好路西，帮我打开Obsidian") == (True, "帮我打开Obsidian")
+    assert match_wake_phrase("你好") == (False, "")
     assert match_wake_phrase("今天天气真不错") == (False, "")
 
     # Custom argv tool + mock stdio JSON-RPC 2.0 MCP server loader test

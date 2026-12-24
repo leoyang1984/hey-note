@@ -3,15 +3,12 @@
 
 from pathlib import Path
 import subprocess
-import sys
-
-import sentencepiece as spm
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MODELS_DIR = PROJECT_ROOT / "models"
 
-KWS_ARCHIVE = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2"
-KWS_DIR_NAME = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+KWS_ARCHIVE = "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.tar.bz2"
+KWS_DIR_NAME = "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01"
 KWS_URL = f"https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/{KWS_ARCHIVE}"
 
 VAD_NAME = "silero_vad.onnx"
@@ -77,33 +74,26 @@ def load_token_set(tokens_path: Path) -> set[str]:
 
 
 def build_keywords_file(kws_dir: Path) -> Path:
-    bpe_model = kws_dir / "bpe.model"
     tokens_path = kws_dir / "tokens.txt"
-    if not bpe_model.is_file():
-        raise FileNotFoundError(f"Missing {bpe_model}")
     if not tokens_path.is_file():
         raise FileNotFoundError(f"Missing {tokens_path}")
 
     token_set = load_token_set(tokens_path)
-    sp = spm.SentencePieceProcessor()
-    sp.load(str(bpe_model))
 
-    # GigaSpeech KWS vocabulary is uppercase BPE tokens; verify against tokens.txt.
+    # WenetSpeech KWS uses tone-marked Chinese pinyin initial+final tokens.
+    # Include Mandarin 3rd-tone sandhi (n í h ǎo) and natural tone variation on "西".
     phrase_variants = [
-        ("HI LUCY", "HI_LUCY", 1.8, 0.14),
-        ("HEY LUCY", "HI_LUCY", 1.8, 0.13),
-        ("HI LUCI", "HI_LUCY", 1.6, 0.16),
-        ("HI LUSI", "HI_LUCY", 1.6, 0.16),
-        ("HIGH LUCY", "HI_LUCY", 1.6, 0.16),
+        ("n ǐ h ǎo l ù x ī", "NI_HAO_LUXI", 2.0, 0.20),
+        ("n í h ǎo l ù x ī", "NI_HAO_LUXI", 2.0, 0.20),
+        ("n ǐ h ǎo l ù x í", "NI_HAO_LUXI", 1.8, 0.22),
+        ("n í h ǎo l ù x í", "NI_HAO_LUXI", 1.8, 0.22),
     ]
     lines = []
-    for phrase, label, boost, threshold in phrase_variants:
-        pieces = sp.encode_as_pieces(phrase.upper())
-        if not all(p in token_set for p in pieces):
-            pieces = sp.encode_as_pieces(phrase.lower())
+    for token_seq, label, boost, threshold in phrase_variants:
+        pieces = token_seq.split()
         missing = [p for p in pieces if p not in token_set]
         if missing:
-            raise ValueError(f"Tokens missing from tokens.txt for '{phrase}': {missing}")
+            raise ValueError(f"Tokens missing from tokens.txt for '{token_seq}': {missing}")
         line = f"{' '.join(pieces)} :{boost} #{threshold} @{label}"
         lines.append(line)
         print(f"Keyword line: {line}")

@@ -59,7 +59,7 @@ STATE_SPEAKING = "SPEAKING"
 STATE_MUTED = "MUTED"
 
 _STATE_LABELS = {
-    STATE_IDLE: '待机 · 等待 "Hi, Lucy"',
+    STATE_IDLE: '待机 · 等待 "你好露西"',
     STATE_LISTENING: "正在听你说…",
     STATE_DICTATING: "语音输入中…（说完自动上屏）",
     STATE_NOTE_CAPTURING: "语音速记中…（说完自动存入 Obsidian）",
@@ -102,7 +102,7 @@ class HeyNoteDaemon:
         self._prewarmed_ws = None
         self._ws_lock = threading.Lock()
 
-        print("[Init] 正在加载本地唤醒模型 (Hi, Lucy)...")
+        print("[Init] 正在加载本地中文唤醒模型 (你好露西)...")
         self.wake = WakeWordDetector(
             kws_dir=settings.kws_dir,
             keywords_file=settings.keywords_file,
@@ -132,7 +132,7 @@ class HeyNoteDaemon:
             min_silence_duration=0.4,
             min_speech_duration=0.2,
         )
-        # Stage-2 bilingual wake fallback VAD (catches natural Chinese/English "Hi, Lucy")
+        # Stage-2 SenseVoice wake fallback VAD (catches natural Chinese "你好露西")
         self.idle_vad = UtteranceCollector(
             vad_path=settings.vad_path,
             sample_rate=settings.sample_rate,
@@ -744,6 +744,8 @@ class HeyNoteDaemon:
             if not cleaned:
                 print(f"[Note | {stt_ms}ms] (空内容，回到待机)")
                 self._emit_activity("未识别到速记内容")
+                self.wake.reset()
+                self.idle_vad.reset()
                 self._set_state_for_turn(turn_id, STATE_IDLE)
                 return
             print(f"[Note | {stt_ms}ms] {cleaned}")
@@ -752,6 +754,8 @@ class HeyNoteDaemon:
                 print("[Note] 已取消速记")
                 self._emit_activity("已取消语音速记")
                 play_sleep()
+                self.wake.reset()
+                self.idle_vad.reset()
                 self._set_state_for_turn(turn_id, STATE_IDLE)
                 return
             body = intent.target if intent.kind == "quick_note" and intent.target else cleaned
@@ -773,6 +777,8 @@ class HeyNoteDaemon:
             if not cleaned:
                 print(f"[Dictate | {stt_ms}ms] (空内容，回到待机)")
                 self._emit_activity("未识别到语音输入")
+                self.wake.reset()
+                self.idle_vad.reset()
                 self._set_state_for_turn(turn_id, STATE_IDLE)
                 return
 
@@ -782,6 +788,8 @@ class HeyNoteDaemon:
                 print("[Dictate] 已取消输入")
                 self._emit_activity("已取消语音输入")
                 play_sleep()
+                self.wake.reset()
+                self.idle_vad.reset()
                 self._set_state_for_turn(turn_id, STATE_IDLE)
                 return
 
@@ -857,6 +865,8 @@ class HeyNoteDaemon:
                 return
             if not cleaned:
                 print(f"[STT {stt_ms}ms] (空内容，回到待机)")
+                self.wake.reset()
+                self.idle_vad.reset()
                 self._set_state_for_turn(turn_id, STATE_IDLE)
                 return
             self._handle_text_utterance(cleaned, turn_id, stt_ms=stt_ms)
@@ -964,6 +974,8 @@ class HeyNoteDaemon:
                     print("[Local] 已休眠待机")
                     self._emit_activity("已回到待机")
                     play_sleep()
+                    self.wake.reset()
+                    self.idle_vad.reset()
                     self._set_state_for_turn(turn_id, STATE_IDLE)
                     return
 
@@ -1333,6 +1345,9 @@ class HeyNoteDaemon:
                 return
             matched, remainder = match_wake_phrase(text)
             if not matched:
+                low = text.lower()
+                if len(text) <= 12 and any(k in low for k in ("你好", "露", "路", "西", "lucy")):
+                    print(f"[Wake:SenseVoice miss | {stt_ms}ms] {text!r}", flush=True)
                 return
             print(f"[Wake:SenseVoice | {stt_ms}ms] {text!r}", flush=True)
             self.wake.reset()
@@ -1386,7 +1401,7 @@ class HeyNoteDaemon:
         self.audio_io = create_audio_io(self.settings)
 
         print("=" * 56)
-        print('Hey Note 已启动（说 "Hi, Lucy" 或按 ⌥ Space 唤醒；⌥ D 语音输入）')
+        print('Hey Note 已启动（说 "你好露西" 或按 ⌥ Space 唤醒；⌥ D 语音输入）')
         print(f"  音色: {self.settings.doubao_voice} ({'已就绪' if self.tts else '未配置'})")
         tts_mode = "双向 WebSocket 增量流式" if self.settings.doubao_use_websocket else "HTTP 原生 PCM 流式"
         print(f"  语音传输: {tts_mode}")
@@ -1488,6 +1503,7 @@ class HeyNoteDaemon:
                             play_sleep()
                         print("[State] 未检测到说话，回到待机。")
                         self.wake.reset()
+                        self.idle_vad.reset()
                         self._set_state(STATE_IDLE)
                 elif state == STATE_DICTATING:
                     status, utterance = self.dictate_vad.accept_chunk(
@@ -1506,6 +1522,7 @@ class HeyNoteDaemon:
                         print("[State] 未检测到语音输入，回到待机。")
                         self._emit_activity("语音输入超时")
                         self.wake.reset()
+                        self.idle_vad.reset()
                         self._set_state(STATE_IDLE)
                 elif state == STATE_NOTE_CAPTURING:
                     status, utterance = self.dictate_vad.accept_chunk(
@@ -1524,6 +1541,7 @@ class HeyNoteDaemon:
                         print("[State] 未检测到速记内容，回到待机。")
                         self._emit_activity("语音速记超时")
                         self.wake.reset()
+                        self.idle_vad.reset()
                         self._set_state(STATE_IDLE)
                 elif state == STATE_THINKING:
                     hit = self.wake.accept_chunk(chunk)

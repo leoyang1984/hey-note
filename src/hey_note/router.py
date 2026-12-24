@@ -13,10 +13,8 @@ from .config import DEFAULT_APP_ALIASES
 
 _WAKE_PREFIX_RE = re.compile(
     r"^\s*(?:"
-    r"(?:hi|hey|hay|high|hello|ha|re|は)\s*,?\s*luc(?:y|i|ie|ia)|"
-    r"(?:hi|hey|high)\s*,?\s*lus(?:i|y)|"
-    r"hilucy|heylucy|"
-    r"(?:嗨|海|嘿|黑|哈喽|你好)\s*,?\s*(?:luc(?:y|i|ie)|露西|路西|鲁西|陆西|卢西|璐西|吕西)"
+    r"(?:你好|您好|你号|尼好)[\s,，、]*(?:露西|路西|鲁西|陆西|卢西|璐西|吕西|录西|陆希|露希|露茜|鹿西|luc(?:y|i|ie))|"
+    r"(?:嗨|海|嘿)[\s,，、]*(?:露西|路西|鲁西|陆西|卢西|璐西|吕西|luc(?:y|i|ie))"
     r")"
     r"[\s,，。.!！?？:：、]*",
     re.IGNORECASE,
@@ -367,7 +365,7 @@ class LocalIntent:
 
 
 def strip_wake_prefix(text: str) -> str:
-    """Strip a leading 'Hi, Lucy' phrase if user spoke wake word + command in one breath."""
+    """Strip a leading '你好露西' phrase if user spoke wake word + command in one breath."""
     cleaned = text.strip()
     return _WAKE_PREFIX_RE.sub("", cleaned).strip()
 
