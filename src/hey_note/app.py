@@ -607,6 +607,13 @@ class HeyNoteDaemon:
 
     def _tool_type_text(self, text: str, send: bool) -> dict[str, object]:
         app_name = get_frontmost_app_name()
+        needs_llm_polish = (
+            self.dictation_polish_enabled
+            and self.brain is not None
+            and self.polisher.count_content_chars(text) >= self.settings.dictation_polish_min_chars
+        )
+        if needs_llm_polish:
+            self._emit_state(STATE_THINKING, "正在润色文本…")
         final_body, _meta = self.polisher.polish(
             text,
             app_name=app_name,
@@ -622,7 +629,6 @@ class HeyNoteDaemon:
             print(f"[Tool:type_text] 已输入(send={send}): {final_body}", flush=True)
             self._emit_activity(f"已{'发送' if send else '输入'}：{snippet}")
             self._emit_toast("已输入并发送" if send else "已输入（说“发送”可发出）")
-            play_done()
             return {"ok": True, "typed": final_body, "sent": send}
         self._emit_activity("需要开启辅助功能权限" if reason == "accessibility_required" else f"输入失败: {reason}")
         self._emit_toast("需要开启辅助功能权限" if reason == "accessibility_required" else "输入失败")

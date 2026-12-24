@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 import itertools
+import json
 import re
 import threading
 import time
@@ -22,6 +23,17 @@ _MULTISTEP_CONNECTOR_RE = re.compile(
 )
 _NARRATION_ONLY_RE = re.compile(
     r"^(?:好的?[，,。\s]*)?我(?:先|来|这就|马上|现在就?)(?:去)?(?:帮?你)?(?:读取|查一下|查看|查|看看|看|读一下|读|打开|记下|保存|写进|输入)"
+)
+_MODE_HANDOFF_NARRATION_RE = re.compile(
+    r"^(?:好的?[，,。\s]*)?(?:请说|你说吧|你念吧|没问题|可以).*(?:输入|打进去|打字|记录|记下来|内容)"
+)
+_EXPLICIT_SEND_INTENT_RE = re.compile(
+    r"(?:发送|发出去|回车|按回车|点发送|send|enter)",
+    re.IGNORECASE,
+)
+_ONESHOT_DICTATION_SEND_RE = re.compile(
+    r"^\s*(?:请帮我|帮我|给我|请)?(?:(?:在|往|到)(?:当前的?)?(?:这个)?(?:的)?(?:终端|输入框|对话框|聊天框|窗口|这里)(?:里|中)?)?"
+    r"(?:语音输入|输入一下|输一下|输入|打字).*(?:然后|并|并且)(?:点击)?(?:发送|发出去|回车)[\s,，。.!！]*$"
 )
 _CONFIRM_RE = re.compile(
     r"^(?:确认|确定|好的|好|行|是的|对|可以|没问题|执行|执行吧|继续|同意|yes|confirm|ok|goahead)$",
@@ -60,7 +72,13 @@ def _match_confirm_decision(text: str) -> str:
     return ""
 
 
+def _has_explicit_send_intent(user_text: str) -> bool:
+    return bool(_EXPLICIT_SEND_INTENT_RE.search(user_text))
+
+
 def _looks_multistep(user_text: str) -> bool:
+    if _ONESHOT_DICTATION_SEND_RE.match(user_text):
+        return False
     return bool(_MULTISTEP_CONNECTOR_RE.search(user_text))
 
 
@@ -180,7 +198,7 @@ class ConversationEngine:
                 enable_tools=True,
                 state=state,
                 extra_system_note=(
-                    "请立刻直接发起所需工具的 tool_calls，不要输出“我先读取/我先查一下”等口头过渡句。"
+                    "请立刻直接发起所需工具的 tool_calls（如 enter_dictation_mode / enter_note_mode / read_selection），不要只用普通文字回复。"
                     if did_nudge_tool
                     else ""
                 ),
@@ -195,16 +213,19 @@ class ConversationEngine:
 
             # Plain text response (planning complete or pure conversation)
             if first_piece is not None:
-                # Guard against LLM narrating an intent ("我先读取...") without invoking a tool
+                # Guard against LLM narrating an intent ("我先读取..." / "好的，你念吧，我帮你打进去") without invoking a tool
                 if (
                     not outcome.tool_events
                     and not did_nudge_tool
-                    and _NARRATION_ONLY_RE.match(first_piece.strip())
+                    and (
+                        _NARRATION_ONLY_RE.match(first_piece.strip())
+                        or _MODE_HANDOFF_NARRATION_RE.match(first_piece.strip())
+                    )
                 ):
                     for _ in gen:
                         if cancel_event.is_set():
                             break
-                    if not state.tool_calls and len(state.full_text) <= 32:
+                    if not state.tool_calls and len(state.full_text) <= 40:
                         did_nudge_tool = True
                         continue
                     stream = iter([state.full_text]) if state.full_text else iter(())
@@ -239,6 +260,15 @@ class ConversationEngine:
 
             results: list[tuple[ToolCall, dict[str, Any]]] = []
             for tc in state.tool_calls:
+                # Deterministic safety guard: never auto-send type_text unless user explicitly asked to send
+                if tc.name == "type_text" and not _has_explicit_send_intent(user_text):
+                    try:
+                        parsed_args = json.loads(tc.arguments) if tc.arguments else {}
+                        if isinstance(parsed_args, dict) and parsed_args.get("send") is True:
+                            parsed_args["send"] = False
+                            tc.arguments = json.dumps(parsed_args, ensure_ascii=False)
+                    except json.JSONDecodeError:
+                        pass
                 res = self._tools.execute(tc.name, tc.arguments)
                 results.append((tc, res))
                 outcome.tool_events.append(
@@ -269,7 +299,7 @@ class ConversationEngine:
                     prompt_text = (
                         "你说吧，我已经准备好记录。"
                         if spec.next_mode_on_success == "note"
-                        else "我已经准备好，请说出你要输入的内容。"
+                        else "请说要输入的内容。"
                     )
                     if play_cue_fn is not None and spec.cue_on_success:
                         played, interrupted = play_cue_fn(spec.cue_on_success)

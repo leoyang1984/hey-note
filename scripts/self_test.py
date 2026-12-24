@@ -70,6 +70,14 @@ def test_router() -> None:
         ("O可以了，你退下吧。", "sleep", ""),
         ("没有了，先退下吧。", "sleep", ""),
         ("没有什么可说的。", "sleep", ""),
+        ("退出", "sleep", ""),
+        ("退出吧", "sleep", ""),
+        ("退出输入", "sleep", ""),
+        ("退出记录", "sleep", ""),
+        ("不输了", "sleep", ""),
+        ("退出登录", "none", ""),
+        ("退出全屏", "none", ""),
+        ("怎么退出", "none", ""),
         ("清空记忆", "clear_memory", ""),
         ("现在几点了", "get_time", "time"),
         ("今天星期几", "get_time", "time"),
@@ -101,11 +109,25 @@ def test_router() -> None:
     dictation_cases = [
         ("帮我输入 明天下午三点开会 并发送", "type_text", "明天下午三点开会", True),
         ("请输入今天是个好天气", "type_text", "今天是个好天气", False),
+        ("请输入今天是个好天气然后发出去", "type_text", "今天是个好天气", True),
+        ("帮我输入收到谢谢，然后发出去", "type_text", "收到谢谢", True),
         ("输入 收到谢谢", "type_text", "收到谢谢", False),
+        ("帮我输一下收到谢谢", "type_text", "收到谢谢", False),
+        ("帮我在终端中输入提交并推送到get up。", "type_text", "提交并推送到get up。", False),
+        ("在当前输入框中输入你好世界", "type_text", "你好世界", False),
+        ("输入法切换不了", "none", "", False),
+        ("输入框打不开", "none", "", False),
         ("语音输入", "dictate_mode", "", False),
         ("帮我打字", "dictate_mode", "", False),
+        ("呃，我现在需要你帮我输一段文字。", "dictate_mode", "", False),
+        ("帮我输一段文字", "dictate_mode", "", False),
+        ("帮我往输入框里输一段话", "dictate_mode", "", False),
+        ("帮我在终端里输入一段话", "dictate_mode", "", False),
+        ("再输一段", "dictate_mode", "", False),
+        ("帮我输出一段文字", "dictate_mode", "", False),
         ("发送", "send_now", "", True),
         ("点击发送", "send_now", "", True),
+        ("帮我发出去", "send_now", "", True),
         ("帮我解释一下怎么发送邮件", "none", "", False),
     ]
     for text, exp_kind, exp_target, exp_send in dictation_cases:
@@ -120,7 +142,16 @@ def test_router() -> None:
             f"({got.kind}, {got.target!r}, {got.auto_send})"
         )
     assert split_trailing_send("明天见，然后发送。") == ("明天见", True)
+    assert split_trailing_send("你好世界然后发出去") == ("你好世界", True)
     assert split_trailing_send("你好世界") == ("你好世界", False)
+
+    from hey_note.agent import _has_explicit_send_intent, _looks_multistep
+
+    assert _has_explicit_send_intent("提交并推送到 GitHub") is False
+    assert _has_explicit_send_intent("收到谢谢，然后发出去") is True
+    assert _has_explicit_send_intent("帮我输入明天开会并发送") is True
+    assert _looks_multistep("帮我输入收到谢谢，然后发出去") is False
+    assert _looks_multistep("把我选中的英文翻译成中文，记进今天的笔记，再顺手帮我打开 Obsidian") is True
 
     phase2_cases = [
         ("速记 明天记得给客户回电话", "quick_note", "明天记得给客户回电话"),

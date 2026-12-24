@@ -19,7 +19,7 @@ VOICE_CUES: dict[str, str] = {
     "note_ready": "你说吧，我已经准备好记录。",
     "note_saved": "已经整理好，记进今天的笔记了。",
     "note_failed": "没记上，笔记文件现在写不进去。",
-    "dictate_ready": "我已经准备好，请说出你要输入的内容。",
+    "dictate_ready": "请说要输入的内容。",
     "dictate_done": "已经输好了。",
     "dictate_sent": "已经输入并发送了。",
     "app_opened": "好，正在打开。",
@@ -144,5 +144,7 @@ class VoiceCuePlayer:
                 audio_io.stop_tts_playback()
             except Exception:
                 pass
+            if fallback_fn is not None:
+                fallback_fn()
             return False, False
         return True, interrupted

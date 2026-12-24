@@ -50,6 +50,19 @@ _OPEN_VERB_TAIL_RE = re.compile(
 )
 
 _SLEEP_PHRASES = (
+    "退出语音输入",
+    "退出输入模式",
+    "退出记笔记",
+    "退出对话",
+    "退出输入",
+    "退出速记",
+    "退出记录",
+    "先退出了",
+    "退出了",
+    "退出吧",
+    "退出",
+    "不输了",
+    "不记了",
     "退下吧",
     "先退下吧",
     "先退下",
@@ -91,10 +104,14 @@ _CLEAR_MEMORY_PHRASES = (
 
 _SEND_NOW_EXACT = {
     "发送",
+    "点发送",
     "点击发送",
     "直接发送",
     "帮我发送",
+    "帮我发",
     "现在发送",
+    "帮我发出去",
+    "发出去吧",
     "发出去",
     "回车发送",
     "按回车",
@@ -107,7 +124,7 @@ _SEND_NOW_EXACT = {
 
 _TRAILING_SEND_RE = re.compile(
     r"[\s,，。.!！?？:：;；、]*"
-    r"(?:然后点击发送|并点击发送|并且发送|然后发送|直接发送|点击发送|帮我发送|回车发送|并回车|然后回车|并发送|发送一下|发送|and\s+send|then\s+send|send\s+it|send)"
+    r"(?:然后点击发送|并点击发送|并且发送|然后发送|直接发送|点击发送|帮我发送|回车发送|并回车|然后回车|并发送|发送一下|发送|然后发出去|并发出去|并且发出去|直接发出去|帮我发出去|发出去|and\s+send|then\s+send|send\s+it|send)"
     r"[\s,，。.!！?？:：;；、]*$",
     re.IGNORECASE,
 )
@@ -125,16 +142,27 @@ _DICTATE_MODE_EXACT = {
     "dictate",
 }
 
+_DICTATE_LOC = r"(?:(?:在|往|到)(?:当前的?)?(?:这个)?(?:的)?(?:终端|输入框|对话框|聊天框|窗口|这里)(?:里|中)?)"
+
 _DICTATE_MODE_RE = re.compile(
-    r"^\s*(?:再|还|还要|继续)?(?:请帮我|帮我|请|我想|我要|给我)?(?:再|继续)?"
-    r"(?:在(?:当前)?(?:的)?(?:这个)?输入框(?:中|里)?)?"
-    r"(?:语音输入|开始听写|听写模式|输入模式|打一段字|打字|输入(?:一段|一些|点|个)?(?:内容|话|文字)?)"
+    r"^\s*(?:再|还|还要|继续)?(?:我现在|现在)?(?:需要你|想要你|想让你|请帮我|帮我|请|我想|我要|给我)?"
+    r"(?:帮我|给我)?(?:再|继续)?"
+    + _DICTATE_LOC
+    + r"?"
+    r"(?:语音输入|开始听写|听写模式|输入模式|打一段字|打点字|打字|"
+    r"输入(?:一段|一些|点|个|几句)?(?:内容|话|文字|字)?|"
+    r"(?:输出|输)(?:一段|一些|点|个|几句)(?:内容|话|文字|字)?|"
+    r"(?:输出|输)(?:内容|话|文字|字))"
     r"[\s,，。.!！?？:：、]*$"
 )
 
 _DICTATE_PREFIX_RE = re.compile(
-    r"^\s*(?:请帮我|帮我|给我|请)?(?:语音输入|输入一下|输入|打字|type|dictate)"
-    r"[\s,，:：、]*(.+)$",
+    r"^\s*(?:"
+    r"(?:请帮我|帮我|给我|请)" + _DICTATE_LOC + r"?|"
+    + _DICTATE_LOC + r"(?:帮我|请)?"
+    r")(?:语音输入|输入一下|输一下|输入|打字|type|dictate)[\s,，:：、]*(.+)$"
+    r"|^\s*(?:语音输入|输入一下|输一下|type|dictate)[\s,，:：、]*(.+)$"
+    r"|^\s*输入[\s,，:：、]+(.+)$",
     re.IGNORECASE,
 )
 
@@ -179,10 +207,11 @@ def _is_compound_request(text: str) -> bool:
     """Detect multi-step compound commands so they route to the autonomous planner."""
     if not _COMPOUND_CONNECTOR_RE.search(text):
         return False
-    # Exclude simple one-shot dictation ending in "然后发送"
-    if re.search(r"^(?:请帮我|帮我|给我|请)?(?:语音输入|输入一下|输入|打字)", text) and re.search(
-        r"(?:然后|并|并且)发送[\s,，。.!！]*$", text
-    ):
+    # Exclude simple one-shot dictation ending in "然后发送" / "然后发出去"
+    if re.search(
+        r"^(?:请帮我|帮我|给我|请)?" + _DICTATE_LOC + r"?(?:语音输入|输入一下|输一下|输入|打字)",
+        text,
+    ) and re.search(r"(?:然后|并|并且)(?:点击)?(?:发送|发出去|回车)[\s,，。.!！]*$", text):
         return False
     hits = sum(1 for pat in _TASK_VERB_GROUPS if pat.search(text))
     return hits >= 2
@@ -422,7 +451,7 @@ def match_intent(
         return LocalIntent(kind="send_now", auto_send=True)
 
     # Standalone dictation mode trigger (including natural bare requests like "我想输入一段内容")
-    if compact in _DICTATE_MODE_EXACT or _DICTATE_MODE_RE.match(stripped):
+    if compact in _DICTATE_MODE_EXACT or (compact != "输入" and _DICTATE_MODE_RE.match(stripped)):
         return LocalIntent(kind="dictate_mode")
 
     # Sleep / cancel check (short utterances only, to avoid false positives in questions)
@@ -431,6 +460,10 @@ def match_intent(
             if phrase in ("取消", "停止") and (f"不{phrase}" in compact or f"别{phrase}" in compact):
                 continue
             if phrase == "取消" and "静音" in compact:
+                continue
+            if phrase == "退出" and any(
+                w in compact for w in ("登录", "账号", "全屏", "应用", "软件", "程序", "怎么", "如何", "为什么", "为啥")
+            ):
                 continue
             if compact == phrase or compact.startswith(phrase) or compact.endswith(phrase):
                 return LocalIntent(kind="sleep")
@@ -471,7 +504,7 @@ def match_intent(
     # One-shot dictation with inline text ("帮我输入 明天开会 并发送")
     dict_match = _DICTATE_PREFIX_RE.match(stripped)
     if dict_match:
-        raw_body = dict_match.group(1).strip()
+        raw_body = next((g for g in dict_match.groups() if g is not None), "").strip()
         # Strip trailing punctuation-only bodies
         if not _compact(raw_body):
             return LocalIntent(kind="dictate_mode")

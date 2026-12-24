@@ -327,6 +327,8 @@ class DictationPolisher:
             polished = self.brain.polish_text(local_text, prompt, timeout=8.0)
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
             if polished:
+                if local_text.isascii() and polished.endswith("。"):
+                    polished = polished[:-1]
                 return polished, {"scene": scene, "used_llm": True, "ms": elapsed_ms}
             return local_text, {"scene": scene, "used_llm": True, "ms": elapsed_ms}
         except Exception:

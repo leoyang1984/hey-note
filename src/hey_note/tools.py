@@ -243,7 +243,7 @@ def build_core_registry(
     reg.register(
         ToolSpec(
             name="type_text",
-            description="将文字粘贴到当前输入框（可选发送）。未给具体内容时应调 enter_dictation_mode。",
+            description="将用户口述文字原样整理（去口癖/修谐音）后粘贴到当前输入框；严禁改写成 Shell/git 命令；未给正文调 enter_dictation_mode。",
             parameters={
                 "type": "object",
                 "properties": {
@@ -253,7 +253,7 @@ def build_core_registry(
                     },
                     "send": {
                         "type": "boolean",
-                        "description": "明确要发送时设为 true。",
+                        "description": "默认 false；仅用户明确说“发送/发出去/回车”时设为 true，严禁擅自发送。",
                     },
                 },
                 "required": ["text"],

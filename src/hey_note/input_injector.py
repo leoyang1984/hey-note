@@ -76,15 +76,34 @@ def open_accessibility_settings(prompt: bool = True) -> None:
         pass
 
 
+def _wait_modifiers_released(timeout_sec: float = 0.25) -> None:
+    """Wait briefly for physical modifier keys (e.g. Option from Option+D) to release."""
+    import Quartz
+
+    mask = (
+        Quartz.kCGEventFlagMaskAlternate
+        | Quartz.kCGEventFlagMaskCommand
+        | Quartz.kCGEventFlagMaskControl
+        | Quartz.kCGEventFlagMaskShift
+    )
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        flags = Quartz.CGEventSourceFlagsState(Quartz.kCGEventSourceStateHIDSystemState)
+        if (flags & mask) == 0:
+            return
+        time.sleep(0.015)
+
+
 def send_key_combo(keycode: int, command: bool = False) -> None:
     """Post a synthetic macOS keyboard event (optionally with Command held)."""
     import Quartz
 
+    _wait_modifiers_released()
     flags = Quartz.kCGEventFlagMaskCommand if command else 0
     ev_down = Quartz.CGEventCreateKeyboardEvent(None, keycode, True)
     Quartz.CGEventSetFlags(ev_down, flags)
     Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_down)
-    time.sleep(0.015)
+    time.sleep(0.02)
     ev_up = Quartz.CGEventCreateKeyboardEvent(None, keycode, False)
     Quartz.CGEventSetFlags(ev_up, flags)
     Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_up)
@@ -199,15 +218,15 @@ def paste_text_and_maybe_send(
         pb.setString_forType_(cleaned, NSPasteboardTypeString)
 
         # Allow pasteboard change to propagate before Cmd+V
-        time.sleep(0.03)
+        time.sleep(0.04)
         send_key_combo(_KEYCODE_V, command=True)
         # Allow Electron / web / native inputs to consume pasted content
-        time.sleep(0.12)
+        time.sleep(0.20)
 
         if send:
             send_key_combo(_KEYCODE_RETURN, command=use_cmd_enter)
 
-        time.sleep(0.15)
+        time.sleep(0.30)
         _restore_pasteboard(pb, snapshot)
 
         return True, "ok"
