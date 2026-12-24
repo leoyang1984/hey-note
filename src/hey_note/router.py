@@ -12,14 +12,13 @@ import sys
 from .config import DEFAULT_APP_ALIASES
 
 _WAKE_PREFIX_RE = re.compile(
-    r"^\s*(?:hey\s*,?\s*note(?:ote)?|hi\s*,?\s*note(?:ote)?|heynote|hey\s*,?\s*not|hey\s*,?\s*node|hay\s*,?\s*note|re\s*,?\s*note|ha\s*,?\s*note(?:ote)?|は\s*,?\s*note(?:ote)?|嘿\s*note|嗨\s*note|黑\s*note|嘿诺特|黑诺特|嘿糯特|黑糯特|海诺特|嘿诺|黑诺)"
+    r"^\s*(?:"
+    r"(?:hi|hey|hay|high|hello|ha|re|は)\s*,?\s*luc(?:y|i|ie|ia)|"
+    r"(?:hi|hey|high)\s*,?\s*lus(?:i|y)|"
+    r"hilucy|heylucy|"
+    r"(?:嗨|海|嘿|黑|哈喽|你好)\s*,?\s*(?:luc(?:y|i|ie)|露西|路西|鲁西|陆西|卢西|璐西|吕西)"
+    r")"
     r"[\s,，。.!！?？:：、]*",
-    re.IGNORECASE,
-)
-
-# Guarded "hey no" pattern: only matches standalone or followed by punctuation/CJK (never "hey no way")
-_WAKE_HEY_NO_RE = re.compile(
-    r"^\s*hey\s*,?\s*no(?:[\s,，。.!！?？:：、]+(?=$|[\u4e00-\u9fff])|$)",
     re.IGNORECASE,
 )
 
@@ -51,9 +50,18 @@ _OPEN_VERB_TAIL_RE = re.compile(
 )
 
 _SLEEP_PHRASES = (
+    "退下吧",
+    "先退下吧",
+    "先退下",
     "退下",
     "闭嘴",
     "没事了",
+    "没什么事",
+    "没什么可说的",
+    "没有什么可说的",
+    "没别的事",
+    "先不打扰",
+    "不用管我",
     "不用了",
     "停止",
     "先这样",
@@ -161,7 +169,9 @@ _TASK_VERB_GROUPS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:记一下|记下来|记进|存进|写进|速记|记一条|笔记)"),
     re.compile(r"(?:输入|打字|dictate|type)"),
     re.compile(r"(?:选中|划选|高亮|翻译|解释|看看|读取|读一下|查一下)"),
-    re.compile(r"(?:音量|声音|静音|几点|星期|日期|搜索|翻一下|找一下)"),
+    re.compile(r"(?:音量|声音|静音)"),
+    re.compile(r"(?:几点|星期|日期|时间)"),
+    re.compile(r"(?:搜索|翻一下|找一下)"),
 )
 
 
@@ -190,16 +200,145 @@ _SELECTION_REF_RE = re.compile(
 )
 
 
+_CN_DIGITS = {
+    "零": 0,
+    "〇": 0,
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+}
+
+_TIME_EXCLUDE_KEYWORDS = (
+    "美国",
+    "纽约",
+    "东京",
+    "日本",
+    "伦敦",
+    "英国",
+    "巴黎",
+    "法国",
+    "澳洲",
+    "悉尼",
+    "洛杉矶",
+    "加州",
+    "时差",
+    "时区",
+    "开会",
+    "出发",
+    "起床",
+    "闹钟",
+    "提醒",
+    "明天",
+    "昨天",
+    "后天",
+)
+
+_LOCAL_TIME_RE = re.compile(
+    r"(?:现在|当前|系统时间|目前)?(?:是)?几点(?:钟)?(?:了)?"
+    r"|今天(?:是)?(?:星期|周|礼拜)几"
+    r"|今天(?:是)?几月几[号日]"
+    r"|今天(?:是)?几[号日]"
+    r"|当前时间|系统时间|what\s+time\s+is\s+it",
+    re.IGNORECASE,
+)
+
+_VOL_UNMUTE_RE = re.compile(r"(?:取消|解除|关闭)静音|(?:恢复|打开)声音|unmute", re.IGNORECASE)
+_VOL_MUTE_RE = re.compile(r"(?:系统)?静音|(?:把)?(?:声音|音量)关掉|关闭声音|\bmute\b", re.IGNORECASE)
+_VOL_SET_RE = re.compile(
+    r"(?:(?:把)?(?:系统)?(?:音量|声音)(?:调到|设成|设为|设置为|调成|调至|改为)|(?:调到|设成|设为|设置为|调成|调至|改为)(?=\s*百分之))"
+    r"\s*(?:百分之)?([0-9]{1,3}|[零〇一二两三四五六七八九十百]+|一半|最大|满)%?"
+)
+_VOL_UP_RE = re.compile(
+    r"(?:音量|声音)(?:调大|放大|增大|加大|高一点|大一点|大些)"
+    r"|(?:调大|增大|加大)(?:一点)?(?:音量|声音)"
+    r"|大声一点"
+)
+_VOL_DOWN_RE = re.compile(
+    r"(?:音量|声音)(?:调小|放小|减小|降低|低一点|小一点|小些)"
+    r"|(?:调小|减小|降低)(?:一点)?(?:音量|声音)"
+    r"|小声一点"
+)
+_VOL_GET_RE = re.compile(r"(?:现在|当前)?(?:系统)?音量(?:是)?多少|查一下音量")
+
+
+def _parse_cn_volume_num(raw: str) -> int | None:
+    s = raw.strip()
+    if not s:
+        return None
+    if s.isdigit():
+        val = int(s)
+        return val if 0 <= val <= 100 else None
+    if s in ("百", "一百", "最大", "满"):
+        return 100
+    if s == "一半":
+        return 50
+    if s in ("零", "〇"):
+        return 0
+    if "十" in s:
+        parts = s.split("十", 1)
+        tens = 1 if not parts[0] else _CN_DIGITS.get(parts[0], -1)
+        ones = 0 if not parts[1] else _CN_DIGITS.get(parts[1], -1)
+        if tens < 0 or ones < 0:
+            return None
+        val = tens * 10 + ones
+        return val if 0 <= val <= 100 else None
+    if len(s) == 1 and s in _CN_DIGITS:
+        return _CN_DIGITS[s]
+    return None
+
+
+def _match_local_time(stripped: str, compact: str) -> LocalIntent | None:
+    if len(compact) > 18:
+        return None
+    if any(k in compact for k in _TIME_EXCLUDE_KEYWORDS):
+        return None
+    if not _LOCAL_TIME_RE.search(stripped):
+        return None
+    target = "date" if any(w in compact for w in ("几号", "几日", "几月", "日期")) else "time"
+    return LocalIntent(kind="get_time", target=target)
+
+
+def _match_local_volume(stripped: str, compact: str) -> LocalIntent | None:
+    if len(compact) > 18:
+        return None
+    if any(w in compact for w in ("怎么", "如何", "为什么", "为啥")):
+        return None
+    if _VOL_UNMUTE_RE.search(stripped):
+        return LocalIntent(kind="set_volume", target="unmute")
+    if _VOL_MUTE_RE.search(stripped):
+        return LocalIntent(kind="set_volume", target="mute")
+    m_set = _VOL_SET_RE.search(stripped)
+    if m_set:
+        level = _parse_cn_volume_num(m_set.group(1))
+        if level is not None:
+            return LocalIntent(kind="set_volume", target=f"set:{level}")
+        return None
+    if _VOL_UP_RE.search(stripped):
+        return LocalIntent(kind="set_volume", target="up")
+    if _VOL_DOWN_RE.search(stripped):
+        return LocalIntent(kind="set_volume", target="down")
+    if _VOL_GET_RE.search(stripped):
+        return LocalIntent(kind="set_volume", target="get")
+    return None
+
+
 @dataclass(frozen=True)
 class LocalIntent:
-    kind: str  # "open_app" | "sleep" | "clear_memory" | "dictate_mode" | "type_text" | "send_now" | "quick_note" | "quick_note_mode" | "ask_selection" | "none"
+    kind: str  # "open_app" | "sleep" | "clear_memory" | "dictate_mode" | "type_text" | "send_now" | "quick_note" | "quick_note_mode" | "ask_selection" | "get_time" | "set_volume" | "none"
     target: str = ""
     reply_text: str = ""
     auto_send: bool = False
 
 
 def strip_wake_prefix(text: str) -> str:
-    """Strip a leading 'hey note' phrase if user spoke wake word + command in one breath."""
+    """Strip a leading 'Hi, Lucy' phrase if user spoke wake word + command in one breath."""
     cleaned = text.strip()
     return _WAKE_PREFIX_RE.sub("", cleaned).strip()
 
@@ -212,10 +351,6 @@ def match_wake_phrase(text: str) -> tuple[bool, str]:
     m = _WAKE_PREFIX_RE.match(cleaned)
     if m:
         rem = cleaned[m.end() :].strip(" \t\r\n,，。.!！?？:：、")
-        return True, rem
-    m2 = _WAKE_HEY_NO_RE.match(cleaned)
-    if m2:
-        rem = cleaned[m2.end() :].strip(" \t\r\n,，。.!！?？:：、")
         return True, rem
     return False, ""
 
@@ -291,8 +426,12 @@ def match_intent(
         return LocalIntent(kind="dictate_mode")
 
     # Sleep / cancel check (short utterances only, to avoid false positives in questions)
-    if len(compact) <= 10:
+    if len(compact) <= 12:
         for phrase in _SLEEP_PHRASES:
+            if phrase in ("取消", "停止") and (f"不{phrase}" in compact or f"别{phrase}" in compact):
+                continue
+            if phrase == "取消" and "静音" in compact:
+                continue
             if compact == phrase or compact.startswith(phrase) or compact.endswith(phrase):
                 return LocalIntent(kind="sleep")
 
@@ -303,6 +442,15 @@ def match_intent(
     # Compound multi-step requests bypass single-step local fast-paths so the planner handles all steps
     if _is_compound_request(stripped):
         return LocalIntent(kind="none")
+
+    # Single-step local time & volume fast-paths (zero LLM latency)
+    time_intent = _match_local_time(stripped, compact)
+    if time_intent is not None:
+        return time_intent
+
+    vol_intent = _match_local_volume(stripped, compact)
+    if vol_intent is not None:
+        return vol_intent
 
     # One-shot quick note into Obsidian ("速记 明天记得买牛奶" / "记一条笔记 ...")
     note_match = _QUICK_NOTE_PREFIX_RE.match(stripped)

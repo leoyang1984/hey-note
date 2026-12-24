@@ -11,9 +11,11 @@ import time
 from typing import Any
 
 from .llm import DeepSeekBrain, StreamTurnState, ToolCall, join_speech_chunks
+from .system_tools import format_time_speech, format_volume_speech
 from .tools import ToolRegistry
 
 SpeakStreamFn = Callable[[Iterator[str], Callable[[], None] | None], tuple[str, bool]]
+_SLOW_TOOLS = frozenset({"read_selection", "read_today_notes", "search_recent_notes"})
 
 _MULTISTEP_CONNECTOR_RE = re.compile(
     r"(?:然后再|再帮我|再顺手|再顺便|顺手|顺便|并且|同时|接着|以及|然后|之后|再打开|再记|再存|再输|再查|再翻)"
@@ -110,13 +112,18 @@ class ConversationEngine:
         on_before_speak: Callable[[], bool] | None = None,
         on_first_llm_chunk: Callable[[int], None] | None = None,
         play_cue_fn: Callable[[str], tuple[bool, bool]] | None = None,
+        on_working_cue: Callable[[], threading.Event | None] | None = None,
     ) -> TurnOutcome:
         turn_t0 = time.perf_counter()
         outcome = TurnOutcome()
         self._brain.append_user_message(user_text)
         multistep_hint = _looks_multistep(user_text)
+        working_done_event: threading.Event | None = None
+        working_cue_fired = False
 
         def _deliver_stream(stream: Iterator[str]) -> tuple[str, bool]:
+            if working_done_event is not None:
+                working_done_event.wait(timeout=1.5)
             if on_before_speak is not None and not on_before_speak():
                 return "", True
             if speak_stream_fn is not None:
@@ -212,6 +219,24 @@ class ConversationEngine:
             if not state.tool_calls:
                 break
 
+            # Play a non-blocking cached transition cue ("好，我看一下。") for slow or multi-step chains
+            if round_idx == 0 and not working_cue_fired and on_working_cue is not None:
+                has_confirm_tool = any(
+                    (self._tools.get(tc.name) is not None and self._tools.get(tc.name).risk_level == "confirm")
+                    for tc in state.tool_calls
+                )
+                needs_working_cue = (
+                    not has_confirm_tool
+                    and (
+                        multistep_hint
+                        or len(state.tool_calls) > 1
+                        or any(tc.name in _SLOW_TOOLS or tc.name.startswith("mcp_") for tc in state.tool_calls)
+                    )
+                )
+                if needs_working_cue:
+                    working_cue_fired = True
+                    working_done_event = on_working_cue()
+
             results: list[tuple[ToolCall, dict[str, Any]]] = []
             for tc in state.tool_calls:
                 res = self._tools.execute(tc.name, tc.arguments)
@@ -301,6 +326,21 @@ class ConversationEngine:
                         if play_cue_fn is not None:
                             play_cue_fn("dictate_sent")
                         self._brain.append_assistant_text("已经输入并发送了。")
+                        break
+                    if tc.name == "get_current_time":
+                        include_date = any(w in user_text for w in ("几号", "几日", "几月", "日期"))
+                        reply = format_time_speech(res, include_date=include_date)
+                        spoken, interrupted = _deliver_stream(iter([reply]))
+                        outcome.spoken_text = spoken or reply
+                        outcome.interrupted = interrupted
+                        self._brain.append_assistant_text(outcome.spoken_text, interrupted=interrupted)
+                        break
+                    if tc.name == "set_system_volume":
+                        reply = format_volume_speech(res)
+                        spoken, interrupted = _deliver_stream(iter([reply]))
+                        outcome.spoken_text = spoken or reply
+                        outcome.interrupted = interrupted
+                        self._brain.append_assistant_text(outcome.spoken_text, interrupted=interrupted)
                         break
 
         outcome.total_ms = int((time.perf_counter() - turn_t0) * 1000)

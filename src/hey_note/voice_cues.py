@@ -23,6 +23,7 @@ VOICE_CUES: dict[str, str] = {
     "dictate_done": "已经输好了。",
     "dictate_sent": "已经输入并发送了。",
     "app_opened": "好，正在打开。",
+    "working": "好，我看一下。",
 }
 
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")

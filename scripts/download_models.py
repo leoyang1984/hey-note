@@ -90,11 +90,11 @@ def build_keywords_file(kws_dir: Path) -> Path:
 
     # GigaSpeech KWS vocabulary is uppercase BPE tokens; verify against tokens.txt.
     phrase_variants = [
-        ("HEY NOTE", "HEY_NOTE", 1.8, 0.12),
-        ("HI NOTE", "HEY_NOTE", 1.8, 0.14),
-        ("HEY NOT", "HEY_NOTE", 1.5, 0.16),
-        ("HEY NODE", "HEY_NOTE", 1.6, 0.14),
-        ("HAY NOTE", "HEY_NOTE", 1.6, 0.14),
+        ("HI LUCY", "HI_LUCY", 1.8, 0.14),
+        ("HEY LUCY", "HI_LUCY", 1.8, 0.13),
+        ("HI LUCI", "HI_LUCY", 1.6, 0.16),
+        ("HI LUSI", "HI_LUCY", 1.6, 0.16),
+        ("HIGH LUCY", "HI_LUCY", 1.6, 0.16),
     ]
     lines = []
     for phrase, label, boost, threshold in phrase_variants:

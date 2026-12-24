@@ -44,7 +44,7 @@ class DoubaoBidiWebSocketSession:
         ws_url: str,
         model_id: str,
         sample_rate: int = 24000,
-        open_timeout: float = 3.5,
+        open_timeout: float = 2.5,
     ) -> None:
         self._api_key = api_key
         self._ws_url = ws_url
@@ -95,7 +95,7 @@ class DoubaoBidiWebSocketSession:
         finally:
             self._ready.set()
 
-    def is_usable(self, max_age: float = 25.0) -> bool:
+    def is_usable(self, max_age: float = 12.0) -> bool:
         if self._closed or (time.monotonic() - self.created_at) > max_age:
             return False
         if self._ready.is_set() and (self._error is not None or self._ws is None):
@@ -205,10 +205,14 @@ class DoubaoStreamingTTS:
         got_audio = False
         interrupted = False
 
+        if bidi_session is not None and not bidi_session.is_usable():
+            bidi_session.close()
+            bidi_session = None
+
         session = bidi_session or self.open_bidi_session()
         ws = None
         try:
-            ws = session.wait_ready(timeout=2.5)
+            ws = session.wait_ready(timeout=1.2)
         except Exception as exc:
             session.close()
             if cancel_event.is_set():

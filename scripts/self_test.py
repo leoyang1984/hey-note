@@ -49,7 +49,8 @@ def synthesize_16k_wav(text: str, voice: str, out_wav: Path) -> np.ndarray:
 def test_router() -> None:
     cases = [
         ("打开 Obsidian", "open_app", "Obsidian"),
-        ("hey note 帮我打开obsidian", "open_app", "Obsidian"),
+        ("hi lucy 帮我打开obsidian", "open_app", "Obsidian"),
+        ("嗨露西，帮我打开obsidian", "open_app", "Obsidian"),
         ("帮我打开chatgpt", "open_app", "ChatGPT"),
         ("启动 chat gpt", "open_app", "ChatGPT"),
         ("open antigravity", "open_app", "Antigravity"),
@@ -66,7 +67,26 @@ def test_router() -> None:
         ("ubiquitous 怎么读", "none", ""),
         ("没事了", "sleep", ""),
         ("退下吧", "sleep", ""),
+        ("O可以了，你退下吧。", "sleep", ""),
+        ("没有了，先退下吧。", "sleep", ""),
+        ("没有什么可说的。", "sleep", ""),
         ("清空记忆", "clear_memory", ""),
+        ("现在几点了", "get_time", "time"),
+        ("今天星期几", "get_time", "time"),
+        ("今天几月几号", "get_time", "date"),
+        ("美国现在几点", "none", ""),
+        ("明天几点开会", "none", ""),
+        ("把音量调到30", "set_volume", "set:30"),
+        ("音量调到百分之百", "set_volume", "set:100"),
+        ("调到百分之百", "set_volume", "set:100"),
+        ("把声音调到四十五", "set_volume", "set:45"),
+        ("静音", "set_volume", "mute"),
+        ("取消静音", "set_volume", "unmute"),
+        ("音量调大", "set_volume", "up"),
+        ("声音小一点", "set_volume", "down"),
+        ("把音量调", "none", ""),
+        ("怎么调音量", "none", ""),
+        ("把音量调到 40，顺便告诉我现在几点了", "none", ""),
     ]
     for text, exp_kind, exp_target in cases:
         got = match_intent(text)
@@ -218,7 +238,7 @@ def test_aec_bridge() -> None:
 
 def test_kws(settings: Settings, tmp_dir: Path) -> None:
     wav = tmp_dir / "wake_test.wav"
-    audio = synthesize_16k_wav("hey note", "Samantha", wav)
+    audio = synthesize_16k_wav("Hi, Lucy", "Samantha", wav)
     # Pad with 0.5s leading and 1.2s trailing silence to match streaming chunk flush
     stream = np.concatenate([np.zeros(8000, dtype=np.float32), audio, np.zeros(19200, dtype=np.float32)])
 
@@ -234,8 +254,22 @@ def test_kws(settings: Settings, tmp_dir: Path) -> None:
         if hit:
             break
     wav.unlink(missing_ok=True)
-    assert hit, "WakeWordDetector did NOT trigger on synthesized 'hey note'"
+    assert hit == "HI_LUCY", f"Expected WakeWordDetector trigger HI_LUCY on 'Hi, Lucy', got {hit!r}"
     print(f"[PASS] KWS wake word triggered: {hit}")
+
+    # Negative check: non-wake phrase must not trigger
+    neg_wav = tmp_dir / "wake_neg_test.wav"
+    neg_audio = synthesize_16k_wav("Hi there, how are you", "Samantha", neg_wav)
+    neg_stream = np.concatenate([np.zeros(8000, dtype=np.float32), neg_audio, np.zeros(19200, dtype=np.float32)])
+    detector.reset()
+    neg_hit = None
+    for i in range(0, neg_stream.size, chunk_size):
+        neg_hit = detector.accept_chunk(neg_stream[i : i + chunk_size])
+        if neg_hit:
+            break
+    neg_wav.unlink(missing_ok=True)
+    assert not neg_hit, f"WakeWordDetector falsely triggered on 'Hi there, how are you': {neg_hit!r}"
+    print("[PASS] KWS negative phrase check passed")
 
 
 def test_vad_and_stt(settings: Settings, tmp_dir: Path) -> None:
@@ -267,16 +301,16 @@ def test_vad_and_stt(settings: Settings, tmp_dir: Path) -> None:
     )
     print(f"[PASS] SenseVoice STT -> router open_app(Obsidian) in {ms}ms")
 
-    # Bilingual wake fallback test with Chinese voice ("嘿 note")
+    # Bilingual wake fallback test with Chinese voice ("嗨露西")
     from hey_note.router import match_wake_phrase
 
     w_wav = tmp_dir / "zh_wake.wav"
-    w_audio = synthesize_16k_wav("嘿 note", "Tingting", w_wav)
+    w_audio = synthesize_16k_wav("嗨露西", "Tingting", w_wav)
     w_wav.unlink(missing_ok=True)
     w_text, w_ms = stt.transcribe(w_audio, 16000)
     w_ok, _ = match_wake_phrase(w_text)
     print(f"[INFO] SenseVoice ZH wake ({w_ms}ms): {w_text!r} -> matched={w_ok}")
-    assert w_ok, f"Expected bilingual wake fallback to match Chinese '嘿 note', got {w_text!r}"
+    assert w_ok, f"Expected bilingual wake fallback to match Chinese '嗨露西', got {w_text!r}"
     print(f"[PASS] Bilingual SenseVoice wake fallback matched in {w_ms}ms")
 
 
@@ -367,7 +401,13 @@ def test_polish_and_obsidian(tmp_dir: Path) -> None:
     sr_all = search_recent_notes("", s_tpl, days=3, now=datetime(2026, 12, 24, 18, 0))
     assert sr_all["ok"] is True and sr_all["count"] == 2
 
-    # URL validation & time helper
+    # URL validation & time/volume helpers
+    from hey_note.system_tools import (
+        control_system_volume,
+        format_time_speech,
+        format_volume_speech,
+    )
+
     assert validate_http_url("https://github.com") == "https://github.com"
     assert validate_http_url("github.com") == "https://github.com"
     for bad_url in ("file:///etc/passwd", "javascript:alert(1)", "not a url"):
@@ -378,6 +418,15 @@ def test_polish_and_obsidian(tmp_dir: Path) -> None:
             pass
     t_info = get_current_time_info(datetime(2026, 12, 24, 18, 35))
     assert t_info["ok"] is True and t_info["date"] == "2026-12-24" and t_info["time"] == "18:35" and t_info["weekday"] == "星期四"
+    assert format_time_speech(t_info) == "现在是晚上6点35分，今天是星期四。"
+    assert format_time_speech(t_info, include_date=True) == "今天是12月24日，星期四，现在是晚上6点35分。"
+    assert format_time_speech(get_current_time_info(datetime(2026, 12, 25, 19, 0))) == "现在是晚上7点整，今天是星期五。"
+    assert format_volume_speech({"action": "set", "volume": 30, "muted": False}) == "音量已经调到百分之30了。"
+    assert format_volume_speech({"action": "mute", "volume": 30, "muted": True}) == "已经静音了。"
+    assert format_volume_speech({"action": "unmute", "volume": 40, "muted": False}) == "已经取消静音，当前音量是百分之40。"
+    assert format_volume_speech({"action": "get", "volume": 50, "muted": False}) == "当前音量是百分之50。"
+    vol_now = control_system_volume("get")
+    assert vol_now["ok"] is True and isinstance(vol_now["volume"], int)
 
     # Unmounted volume guard must fail fast before mkdir
     vol_prefix = "/" + "Volumes"
@@ -450,14 +499,13 @@ def test_polish_and_obsidian(tmp_dir: Path) -> None:
     allowed = reg.execute("danger_op", "{}", confirmed=True)
     assert allowed["ok"] is True and ran_flag == [True]
 
-    # Bilingual wake phrase matching (including negative guard against "hey no way")
+    # Bilingual wake phrase matching (including negative guard)
     from hey_note.router import match_wake_phrase
 
-    assert match_wake_phrase("hey note") == (True, "")
-    assert match_wake_phrase("嘿 note，现在几点了") == (True, "现在几点了")
-    assert match_wake_phrase("呃，嘿诺特，帮我打开Obsidian") == (True, "帮我打开Obsidian")
-    assert match_wake_phrase("hey no。") == (True, "")
-    assert match_wake_phrase("hey no way") == (False, "")
+    assert match_wake_phrase("Hi, Lucy.") == (True, "")
+    assert match_wake_phrase("嗨 Lucy，现在几点了") == (True, "现在几点了")
+    assert match_wake_phrase("呃，嗨露西，帮我打开Obsidian") == (True, "帮我打开Obsidian")
+    assert match_wake_phrase("Hi there") == (False, "")
     assert match_wake_phrase("今天天气真不错") == (False, "")
 
     # Custom argv tool + mock stdio JSON-RPC 2.0 MCP server loader test
@@ -547,7 +595,7 @@ def test_voice_cues(settings: Settings) -> None:
         project_root=settings.project_root,
         sample_rate=settings.tts_sample_rate,
     )
-    assert len(VOICE_CUES) == 8
+    assert len(VOICE_CUES) == 9
     for key in VOICE_CUES:
         assert player.has_cue(key), f"Missing cached voice cue: {key} (run scripts/generate_voice_cues.py)"
         assert player.duration_sec(key) > 0.3, f"Cached voice cue too short: {key}"

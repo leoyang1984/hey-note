@@ -31,6 +31,8 @@ from .polish import DictationPolisher, VocabularyStore, get_frontmost_app_name
 from .system_tools import (
     control_system_volume,
     execute_open_url,
+    format_time_speech,
+    format_volume_speech,
     get_current_time_info,
 )
 from .router import (
@@ -57,7 +59,7 @@ STATE_SPEAKING = "SPEAKING"
 STATE_MUTED = "MUTED"
 
 _STATE_LABELS = {
-    STATE_IDLE: '待机 · 等待 "hey note"',
+    STATE_IDLE: '待机 · 等待 "Hi, Lucy"',
     STATE_LISTENING: "正在听你说…",
     STATE_DICTATING: "语音输入中…（说完自动上屏）",
     STATE_NOTE_CAPTURING: "语音速记中…（说完自动存入 Obsidian）",
@@ -100,7 +102,7 @@ class HeyNoteDaemon:
         self._prewarmed_ws = None
         self._ws_lock = threading.Lock()
 
-        print("[Init] 正在加载本地唤醒模型 (hey note)...")
+        print("[Init] 正在加载本地唤醒模型 (Hi, Lucy)...")
         self.wake = WakeWordDetector(
             kws_dir=settings.kws_dir,
             keywords_file=settings.keywords_file,
@@ -130,7 +132,7 @@ class HeyNoteDaemon:
             min_silence_duration=0.4,
             min_speech_duration=0.2,
         )
-        # Stage-2 bilingual wake fallback VAD (catches natural Chinese/English "hey note")
+        # Stage-2 bilingual wake fallback VAD (catches natural Chinese/English "Hi, Lucy")
         self.idle_vad = UtteranceCollector(
             vad_path=settings.vad_path,
             sample_rate=settings.sample_rate,
@@ -334,6 +336,7 @@ class HeyNoteDaemon:
             f"追问中…（{self.settings.followup_seconds:.0f}秒内可直接说）" if followup else None,
         )
         if followup:
+            self._prewarm_bidi_ws()
             print(f"[State] 追问窗口已开启（{self.settings.followup_seconds:.0f}秒内可直接继续说）...")
         elif preroll:
             print("[State] 直接插话 -> 正在继续听你说...")
@@ -857,6 +860,73 @@ class HeyNoteDaemon:
                 play_sleep()
                 self._set_state_for_turn(turn_id, STATE_IDLE)
 
+    def _speak_local_reply(
+        self,
+        turn_id: int,
+        user_text: str,
+        reply_text: str,
+    ) -> None:
+        """Speak a deterministic local fast-path reply using pre-warmed Doubao WS (zero LLM)."""
+        if not self._is_turn_active(turn_id):
+            return
+        if self.brain is not None:
+            self.brain.append_user_message(user_text)
+            self.brain.append_assistant_text(reply_text)
+        print(f"[Hey Note] {reply_text}", flush=True)
+        self._emit_activity(f"答：{reply_text[:22]}{'…' if len(reply_text) > 22 else ''}")
+
+        if self.tts is None:
+            if not self.stop_event.is_set() and self._is_turn_active(turn_id):
+                self._enter_followup_after_guard(turn_id, guard_sec=0.25)
+            return
+
+        self.cancel_event.clear()
+        self.wake.reset()
+        self.barge_vad.reset()
+        if not self._set_state_for_turn(turn_id, STATE_SPEAKING):
+            return
+        self._emit_state(STATE_SPEAKING, reply_text)
+
+        use_ws = self.settings.doubao_use_websocket
+        t0 = time.perf_counter()
+        logged = False
+
+        def _on_first_audio() -> None:
+            nonlocal logged
+            if not logged:
+                logged = True
+                ms = int((time.perf_counter() - t0) * 1000)
+                mode = "Local+WS" if use_ws else "Local+HTTP"
+                print(f"[Timing|{mode}] LLM首块=0ms | 首声={ms}ms", flush=True)
+
+        interrupted = False
+        if use_ws:
+            bidi_session = self._take_bidi_ws()
+            try:
+                _spoken, interrupted = self.tts.speak_chunks_ws(
+                    [reply_text],
+                    self.cancel_event,
+                    audio_io=self.audio_io,
+                    bidi_session=bidi_session,
+                    on_first_audio=_on_first_audio,
+                )
+            except Exception:
+                if bidi_session is not None:
+                    bidi_session.close()
+                raise
+        else:
+            _spoken, interrupted = self.tts.speak_stream(
+                [reply_text],
+                self.cancel_event,
+                audio_io=self.audio_io,
+                on_first_audio=_on_first_audio,
+            )
+
+        if not interrupted and not self.stop_event.is_set() and self._is_turn_active(turn_id):
+            self._enter_followup_after_guard(turn_id, guard_sec=0.25)
+        elif not self.stop_event.is_set() and self._is_turn_active(turn_id):
+            self._set_state_for_turn(turn_id, STATE_IDLE)
+
     def _handle_text_utterance(self, cleaned: str, turn_id: int, stt_ms: int = 0) -> None:
         if not self._is_turn_active(turn_id):
             return
@@ -865,59 +935,77 @@ class HeyNoteDaemon:
             self._emit_activity(f"问：{cleaned[:22]}{'…' if len(cleaned) > 22 else ''}")
             self._emit_state(STATE_THINKING, f"问：{cleaned}")
 
-            intent = match_intent(cleaned, self.settings.app_aliases)
-            if intent.kind == "open_app":
-                ok = execute_open_app(intent.target)
-                if ok:
-                    print(f"[Local] 已打开 {intent.target}")
-                    self._emit_activity(f"已打开 {intent.target}")
-                    self._emit_toast(f"已打开 {intent.target}")
-                    interrupted = self._play_cue(turn_id, "app_opened")
-                    if not interrupted and self._is_turn_active(turn_id):
-                        self._enter_followup_after_guard(turn_id, guard_sec=0.25)
-                else:
-                    print(f"[Local] 打开 {intent.target} 失败")
-                    self._emit_activity(f"打开 {intent.target} 失败")
+            pending_confirm = self.agent is not None and self.agent.has_pending_confirmation()
+            if not pending_confirm:
+                intent = match_intent(cleaned, self.settings.app_aliases)
+                if intent.kind == "open_app":
+                    ok = execute_open_app(intent.target)
+                    if ok:
+                        print(f"[Local] 已打开 {intent.target}")
+                        self._emit_activity(f"已打开 {intent.target}")
+                        self._emit_toast(f"已打开 {intent.target}")
+                        interrupted = self._play_cue(turn_id, "app_opened")
+                        if not interrupted and self._is_turn_active(turn_id):
+                            self._enter_followup_after_guard(turn_id, guard_sec=0.25)
+                    else:
+                        print(f"[Local] 打开 {intent.target} 失败")
+                        self._emit_activity(f"打开 {intent.target} 失败")
+                        play_sleep()
+                        self._set_state_for_turn(turn_id, STATE_IDLE)
+                    return
+
+                if intent.kind == "sleep":
+                    print("[Local] 已休眠待机")
+                    self._emit_activity("已回到待机")
                     play_sleep()
                     self._set_state_for_turn(turn_id, STATE_IDLE)
-                return
+                    return
 
-            if intent.kind == "sleep":
-                print("[Local] 已休眠待机")
-                self._emit_activity("已回到待机")
-                play_sleep()
-                self._set_state_for_turn(turn_id, STATE_IDLE)
-                return
+                if intent.kind == "clear_memory":
+                    if self.brain is not None:
+                        self.brain.clear_memory()
+                    print("[Local] 已清空对话记忆")
+                    self._emit_activity("已清空对话记忆")
+                    self._emit_toast("已清空对话记忆")
+                    play_done()
+                    self._set_state_for_turn(turn_id, STATE_IDLE)
+                    return
 
-            if intent.kind == "clear_memory":
-                if self.brain is not None:
-                    self.brain.clear_memory()
-                print("[Local] 已清空对话记忆")
-                self._emit_activity("已清空对话记忆")
-                self._emit_toast("已清空对话记忆")
-                play_done()
-                self._set_state_for_turn(turn_id, STATE_IDLE)
-                return
+                if intent.kind == "get_time":
+                    info = self._tool_get_current_time()
+                    reply = format_time_speech(info, include_date=(intent.target == "date"))
+                    self._speak_local_reply(turn_id, cleaned, reply)
+                    return
 
-            if intent.kind == "quick_note_mode":
-                self._play_cue(turn_id, "note_ready", next_mode="note")
-                return
+                if intent.kind == "set_volume":
+                    if intent.target.startswith("set:"):
+                        act, lvl = "set", int(intent.target.split(":", 1)[1])
+                    else:
+                        act, lvl = intent.target, None
+                    res = self._tool_set_system_volume(act, lvl)
+                    reply = format_volume_speech(res) if res.get("ok") else "调节音量失败了。"
+                    self._speak_local_reply(turn_id, cleaned, reply)
+                    return
 
-            if intent.kind == "quick_note":
-                self._save_quick_note(turn_id, intent.target)
-                return
+                if intent.kind == "quick_note_mode":
+                    self._play_cue(turn_id, "note_ready", next_mode="note")
+                    return
 
-            if intent.kind == "dictate_mode":
-                self._play_cue(turn_id, "dictate_ready", next_mode="dictate")
-                return
+                if intent.kind == "quick_note":
+                    self._save_quick_note(turn_id, intent.target)
+                    return
 
-            if intent.kind == "send_now":
-                self._perform_injection(turn_id, "", auto_send=True)
-                return
+                if intent.kind == "dictate_mode":
+                    self._play_cue(turn_id, "dictate_ready", next_mode="dictate")
+                    return
 
-            if intent.kind == "type_text":
-                self._perform_injection(turn_id, intent.target, auto_send=intent.auto_send)
-                return
+                if intent.kind == "send_now":
+                    self._perform_injection(turn_id, "", auto_send=True)
+                    return
+
+                if intent.kind == "type_text":
+                    self._perform_injection(turn_id, intent.target, auto_send=intent.auto_send)
+                    return
 
             # Offline fallback (no DeepSeek API key configured)
             if self.agent is None or self.brain is None:
@@ -968,6 +1056,9 @@ class HeyNoteDaemon:
                     if use_ws:
                         ws_sess = bidi_session
                         bidi_session = None
+                        if ws_sess is not None and not ws_sess.is_usable(max_age=12.0):
+                            ws_sess.close()
+                            ws_sess = None
                         return self.tts.speak_chunks_ws(
                             stream,
                             self.cancel_event,
@@ -997,6 +1088,15 @@ class HeyNoteDaemon:
                 return "".join(parts), interrupted_local
 
             def _on_tool_event(name: str, result: dict[str, object]) -> None:
+                nonlocal bidi_session
+                if (
+                    use_ws
+                    and self.tts is not None
+                    and bidi_session is not None
+                    and not bidi_session.is_usable(max_age=10.0)
+                ):
+                    bidi_session.close()
+                    bidi_session = self.tts.open_bidi_session()
                 step_labels = {
                     "read_selection": "正在读取选区…",
                     "read_today_notes": "正在查询今天笔记…",
@@ -1037,6 +1137,32 @@ class HeyNoteDaemon:
                 )
                 return played, intr
 
+            def _on_working_cue() -> threading.Event | None:
+                if (
+                    self.audio_io is None
+                    or not self.cues.has_cue("working")
+                    or self.cancel_event.is_set()
+                    or not self._is_turn_active(turn_id)
+                ):
+                    return None
+                done = threading.Event()
+                lbl = self.cues.cue_text("working")
+
+                def _play_bg() -> None:
+                    try:
+                        if lbl:
+                            self._emit_state(STATE_THINKING, lbl)
+                        self.cues.play(
+                            "working",
+                            self.audio_io,
+                            cancel_event=self.cancel_event,
+                        )
+                    finally:
+                        done.set()
+
+                threading.Thread(target=_play_bg, daemon=True).start()
+                return done
+
             try:
                 outcome = self.agent.handle_turn(
                     user_text=cleaned,
@@ -1047,6 +1173,7 @@ class HeyNoteDaemon:
                     on_before_speak=_on_before_speak,
                     on_first_llm_chunk=_on_first_llm,
                     play_cue_fn=_play_cue_cb,
+                    on_working_cue=_on_working_cue,
                 )
             finally:
                 if bidi_session is not None:
@@ -1253,7 +1380,7 @@ class HeyNoteDaemon:
         self.audio_io = create_audio_io(self.settings)
 
         print("=" * 56)
-        print('Hey Note 已启动（说 "hey note" 或按 ⌥ Space 唤醒；⌥ D 语音输入）')
+        print('Hey Note 已启动（说 "Hi, Lucy" 或按 ⌥ Space 唤醒；⌥ D 语音输入）')
         print(f"  音色: {self.settings.doubao_voice} ({'已就绪' if self.tts else '未配置'})")
         tts_mode = "双向 WebSocket 增量流式" if self.settings.doubao_use_websocket else "HTTP 原生 PCM 流式"
         print(f"  语音传输: {tts_mode}")

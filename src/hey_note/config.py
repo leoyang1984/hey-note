@@ -91,7 +91,7 @@ class Settings:
     chunk_samples: int = 1600  # 100ms at 16kHz
     tts_sample_rate: int = 24000
     vad_threshold: float = 0.55
-    vad_min_silence_sec: float = 0.85
+    vad_min_silence_sec: float = 0.60
     enable_hardware_aec: bool = True
     enable_bilingual_wake_fallback: bool = True
     barge_in_vad_threshold: float = 0.65
@@ -171,7 +171,7 @@ class Settings:
 
         return cls(
             vad_threshold=_env_float("VAD_THRESHOLD", 0.55),
-            vad_min_silence_sec=_env_float("VAD_MIN_SILENCE_SEC", 0.85),
+            vad_min_silence_sec=_env_float("VAD_MIN_SILENCE_SEC", 0.60),
             enable_hardware_aec=_env_bool("ENABLE_HARDWARE_AEC", True),
             enable_bilingual_wake_fallback=_env_bool("ENABLE_BILINGUAL_WAKE_FALLBACK", True),
             barge_in_vad_threshold=_env_float("BARGE_IN_VAD_THRESHOLD", 0.65),
