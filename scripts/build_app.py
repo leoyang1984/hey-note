@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Build a lightweight ad-hoc signed macOS menu bar bundle: HeyNote.app."""
+"""Build a lightweight ad-hoc signed macOS menu bar bundle: HeyNote.app.
+
+Embeds libpython in-process via dlopen so macOS LaunchServices and MenuBarAgent
+preserve HeyNote.app's real bundle identity (required for NSStatusItem visibility).
+"""
 
 from __future__ import annotations
 
@@ -7,6 +11,7 @@ from pathlib import Path
 import plistlib
 import shutil
 import subprocess
+import sys
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 APP_DIR = PROJECT_ROOT / "HeyNote.app"
@@ -20,7 +25,11 @@ SWIFT_LAUNCHER = r"""import Foundation
 import Darwin
 
 let projectRoot = "__PROJECT_ROOT__"
-let pythonPath = "__PYTHON_PATH__"
+let pythonHome = "__PYTHON_HOME__"
+let libPythonPath = "__LIB_PYTHON_PATH__"
+let venvPython = "__VENV_PYTHON__"
+let sitePackages = "__SITE_PACKAGES__"
+let srcDir = "__SRC_DIR__"
 let logPath = "__LOG_PATH__"
 
 let fileManager = FileManager.default
@@ -41,26 +50,69 @@ if fd >= 0 {
 }
 
 setenv("PYTHONUNBUFFERED", "1", 1)
-let currentPath = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
+setenv("PYTHONHOME", pythonHome, 1)
 let homeBrew = "\(NSHomeDirectory())/.brew/bin"
+let currentPath = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
 let extraPath = "/opt/homebrew/bin:\(homeBrew):/usr/local/bin:" + currentPath
 setenv("PATH", extraPath, 1)
 
-let args: [UnsafeMutablePointer<CChar>?] = [
-    strdup(pythonPath),
-    strdup("-m"),
-    strdup("hey_note.menubar"),
-    nil
-]
-execv(pythonPath, args)
-fputs("Failed to execv hey_note.menubar\n", stderr)
-exit(1)
+guard let handle = dlopen(libPythonPath, RTLD_NOW | RTLD_GLOBAL) else {
+    let msg = String(cString: dlerror())
+    fputs("[Launcher] dlopen failed: \(msg)\n", stderr)
+    exit(1)
+}
+
+typealias PyInitializeFn = @convention(c) () -> Void
+typealias PyRunSimpleStringFn = @convention(c) (UnsafePointer<CChar>) -> Int32
+typealias PyFinalizeFn = @convention(c) () -> Void
+
+guard let initSym = dlsym(handle, "Py_Initialize"),
+      let runSym = dlsym(handle, "PyRun_SimpleString") else {
+    fputs("[Launcher] Missing Python C API symbols\n", stderr)
+    exit(1)
+}
+
+let pyInitialize = unsafeBitCast(initSym, to: PyInitializeFn.self)
+let pyRunSimpleString = unsafeBitCast(runSym, to: PyRunSimpleStringFn.self)
+
+pyInitialize()
+
+func pyEsc(_ s: String) -> String {
+    return s.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+}
+
+let bootstrap =
+    "import sys, os\n" +
+    "sys.path[:0] = [\"" + pyEsc(srcDir) + "\", \"" + pyEsc(sitePackages) + "\"]\n" +
+    "sys.argv = [\"hey-note\"]\n" +
+    "sys.executable = \"" + pyEsc(venvPython) + "\"\n" +
+    "from hey_note.menubar import main\n" +
+    "main()\n"
+
+let rc = bootstrap.withCString { pyRunSimpleString($0) }
+if let finSym = dlsym(handle, "Py_Finalize") {
+    let pyFinalize = unsafeBitCast(finSym, to: PyFinalizeFn.self)
+    pyFinalize()
+}
+exit(rc)
 """
 
 
 def main() -> int:
     if not VENV_PYTHON.is_file():
         raise FileNotFoundError(f"Missing venv Python at {VENV_PYTHON}; run `uv sync` first.")
+
+    ver = f"{sys.version_info.major}.{sys.version_info.minor}"
+    python_home = Path(sys.base_prefix)
+    libpython_path = python_home / "lib" / f"libpython{ver}.dylib"
+    site_packages = PROJECT_ROOT / ".venv" / "lib" / f"python{ver}" / "site-packages"
+    src_dir = PROJECT_ROOT / "src"
+
+    if not libpython_path.is_file():
+        raise FileNotFoundError(f"Missing libpython dylib at {libpython_path}")
+    if not site_packages.is_dir():
+        raise FileNotFoundError(f"Missing venv site-packages at {site_packages}")
 
     if APP_DIR.exists():
         shutil.rmtree(APP_DIR)
@@ -88,7 +140,11 @@ def main() -> int:
 
     swift_src = (
         SWIFT_LAUNCHER.replace("__PROJECT_ROOT__", str(PROJECT_ROOT))
-        .replace("__PYTHON_PATH__", str(VENV_PYTHON))
+        .replace("__PYTHON_HOME__", str(python_home))
+        .replace("__LIB_PYTHON_PATH__", str(libpython_path))
+        .replace("__VENV_PYTHON__", str(VENV_PYTHON))
+        .replace("__SITE_PACKAGES__", str(site_packages))
+        .replace("__SRC_DIR__", str(src_dir))
         .replace("__LOG_PATH__", str(LOG_PATH))
     )
     tmp_swift = PROJECT_ROOT / ".tmp_launcher.swift"

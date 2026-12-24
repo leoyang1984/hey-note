@@ -10,7 +10,7 @@ Lightweight macOS menu bar voice assistant with local `"hey note"` wake word det
 - **Fast local router**: Instant zero-cost routing for opening apps (`Obsidian`, `ChatGPT`, `Antigravity`), dictation/send, sleep, and memory reset, plus phonetic fuzzy matching and LLM `[[OPEN:...]]` fallback tags.
 - **Brain**: Direct `DeepSeek` Chat Completions streaming API (`deepseek-flash` with `thinking: {"type": "disabled"}`) and truncated-turn memory when interrupted.
 - **Voice output**: Direct `Doubao Seed-TTS 3.0` native `24 kHz` mono `int16` PCM streaming with producer-consumer sentence prefetching, background TLS warmup on wake, `30 ms` fade-out barge-in interruption, and macOS `say` offline fallback.
-- **Native macOS shell**: PyObjC `NSStatusBar` menu bar app (`HeyNote.app`, `LSUIElement=true`) with SF Symbol state indicators and Accessibility clipboard-preserving text injection (`Cmd+V` + optional `Return` / `⌘+Return`, restoring previous clipboard contents).
+- **Native macOS shell**: PyObjC `NSStatusBar` menu bar app (`HeyNote.app`, `LSUIElement=true`) with SF Symbol state indicators, non-activating floating capsule HUD, global hotkeys (`⌥ Space` / `⌥ D`), LaunchAgent login autostart toggle, and Accessibility clipboard-preserving text injection (`Cmd+V` + optional `Return` / `⌘+Return`, restoring previous clipboard contents).
 
 ## Repository Structure
 
@@ -31,7 +31,10 @@ hey-note/
 └── src/hey_note/
     ├── __init__.py
     ├── app.py            # State machine daemon & public UI controls
+    ├── autostart.py      # macOS LaunchAgent login-autostart toggle
     ├── config.py         # .env loader, Settings, and spoken app aliases
+    ├── hotkeys.py        # Global hotkeys via Quartz CGEventTap (⌥ Space / ⌥ D)
+    ├── hud.py            # Non-activating floating capsule HUD (NSPanel)
     ├── input_injector.py # Accessibility text injection & send-key helper
     ├── llm.py            # Streaming DeepSeek client with clause splitting
     ├── menubar.py        # Native macOS menu bar controller (PyObjC)
@@ -81,6 +84,10 @@ hey-note/
 | `hey note` → `发送` / `点击发送` | Press `Return` (or `⌘+Return` if toggled in menu bar) |
 | `hey note` → `清空记忆` | Reset rolling conversation history |
 | `hey note` → `没事了` / `退下` | Return quietly to idle standby |
+| `⌥ Space` (global hotkey) | Wake/listen, interrupt current reply, or cancel active listening |
+| `⌥ D` (global hotkey) | Start long voice dictation into the focused input immediately |
+
+Menu bar toggles also include **显示悬浮小胶囊** (floating capsule HUD) and **开机自动启动** (macOS LaunchAgent with external-drive mount wait).
 
 ## Roadmap
 

@@ -21,6 +21,9 @@
 - [x] `Doubao Seed-TTS 3.0` 原生 `24 kHz` PCM 流式播放 + 句间预取 + TLS 预热 + `30 ms` 淡出打断
 - [x] macOS 顶部菜单栏常驻应用（`HeyNote.app`）+ 6 种 SF Symbol 状态图标
 - [x] 无痕剪贴板语音输入与发送（支持 `输入 ... 并发送`、`语音输入` 长听写、`发送` 及 `Return` / `⌘+Return` 切换）
+- [x] 极简非激活悬浮小胶囊 HUD（`NSPanel` 玻璃胶囊，实时显示聆听/听写/思考/播报字幕与完成提示）
+- [x] 全局快捷键（`⌥ Space` 唤醒/打断切换、`⌥ D` 一键语音输入，`CGEventTap` 吞掉按键防误输入）
+- [x] 菜单栏一键开关开机自启（macOS `LaunchAgent`，含外部硬盘挂载等待）
 
 ---
 
@@ -28,16 +31,11 @@
 
 目标：让“活在电脑上”的感知更清晰、更顺手，不依赖盯着右上角小图标。
 
-### 1.1 极简“灵动小胶囊”悬浮提示 HUD + 全局快捷键
-- **痛点**：唤醒后仅右上角小图标变化，视线在屏幕中央时不易察觉当前处于聆听/输入/播报状态。
-- **方案**：
-  - 使用 PyObjC `NSPanel`（`NSNonactivatingPanelMask`）打造顶部或底部中央半透明极简小胶囊：平时完全隐身，仅唤醒/听写/思考/播报时轻柔浮现声波指示与单行实时字幕，结束淡出。
-  - 注册全局快捷键（例如 `Option + Space` 一键唤醒聆听、`Option + D` 一键进入语音输入），便于在开会或安静环境免喊唤醒词。
-- **验收标准**：
-  - 浮窗出现时不抢占当前输入框焦点。
-  - 快捷键在 Obsidian / ChatGPT / Antigravity / 浏览器内均可稳定触发。
+### 1.1 极简“灵动小胶囊”悬浮提示 HUD + 全局快捷键（已完成）
+- **状态**：已实现 `src/hey_note/hud.py` 与 `src/hey_note/hotkeys.py` 并集成到 `HeyNote.app`（`⌥ Space` / `⌥ D` + 实时字幕与完成 Toast，不抢占焦点）。
 
 ### 1.2 开机自动静默驻留 + 可配置指令表（`commands.yaml`）
+- **状态**：开机自启（`src/hey_note/autostart.py` + 菜单栏开关）**已完成**；`commands.yaml` **待实现**。
 - **痛点**：需要手动启动 `HeyNote.app`；新增常用应用、网站或系统指令需改 Python 代码。
 - **方案**：
   - 提供一键安装/卸载 macOS `LaunchAgent`（`~/Library/LaunchAgents/com.local.heynote.plist`）并在菜单栏增加“开机自启”开关。

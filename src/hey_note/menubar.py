@@ -10,6 +10,7 @@ from AppKit import (
     NSApplication,
     NSApplicationActivationPolicyAccessory,
     NSImage,
+    NSImageSymbolConfiguration,
     NSMenu,
     NSMenuItem,
     NSOffState,
@@ -18,6 +19,7 @@ from AppKit import (
     NSStatusBar,
     NSVariableStatusItemLength,
 )
+from Foundation import NSTimer
 from PyObjCTools import AppHelper
 
 from .app import (
@@ -29,7 +31,10 @@ from .app import (
     STATE_SPEAKING,
     STATE_THINKING,
 )
-from .config import Settings
+from .autostart import disable_autostart, enable_autostart, is_autostart_enabled
+from .config import PROJECT_ROOT, Settings
+from .hotkeys import GlobalHotkeyManager
+from .hud import FloatingCapsuleHUD
 from .input_injector import is_accessibility_trusted, open_accessibility_settings
 
 STATE_SYMBOLS = {
@@ -47,6 +52,11 @@ def make_symbol_image(symbol_name: str, fallback: str = "waveform") -> NSImage |
     if img is None and fallback:
         img = NSImage.imageWithSystemSymbolName_accessibilityDescription_(fallback, "Hey Note")
     if img is not None:
+        cfg = NSImageSymbolConfiguration.configurationWithPointSize_weight_(15.0, 0.23)
+        if cfg is not None:
+            styled = img.imageWithSymbolConfiguration_(cfg)
+            if styled is not None:
+                img = styled
         img.setTemplate_(True)
     return img
 
@@ -59,10 +69,59 @@ class HeyNoteMenuBarController(NSObject):
         self.settings = settings
         self.daemon: HeyNoteDaemon | None = None
         self.daemon_thread: threading.Thread | None = None
+        self.app_bundle_path = PROJECT_ROOT / "HeyNote.app"
+        self.hud: FloatingCapsuleHUD | None = None
+        self.hotkeys: GlobalHotkeyManager | None = None
+        self.status_item = None
+        self.menu = None
+        self._hotkey_retry_timer: NSTimer | None = None
+        self._launched = False
+        return self
+
+    def applicationDidFinishLaunching_(self, notification) -> None:
+        self.setupUI()
+        self.startDaemon()
+        NSTimer.scheduledTimerWithTimeInterval_repeats_block_(
+            0.6,
+            False,
+            lambda _t: self._log_status_item_state(),
+        )
+        NSTimer.scheduledTimerWithTimeInterval_repeats_block_(
+            2.5,
+            False,
+            lambda _t: self._log_status_item_state(),
+        )
+
+    def _log_status_item_state(self) -> None:
+        if self.status_item is None:
+            print("[MenuBar] status_item is None")
+            return
+        btn = self.status_item.button()
+        win = btn.window() if btn is not None else None
+        frame = win.frame() if win is not None else None
+        print(
+            f"[MenuBar] status_item visible={self.status_item.isVisible()} "
+            f"frame={frame} btn_title={btn.title() if btn is not None else None!r}"
+        )
+
+    def setupUI(self) -> None:
+        if self._launched:
+            return
+        self._launched = True
+
+        self.hud = FloatingCapsuleHUD()
+        self.hotkeys = GlobalHotkeyManager(
+            on_wake_toggle=lambda: AppHelper.callAfter(self._handle_hotkey_wake),
+            on_dictate=lambda: AppHelper.callAfter(self._handle_hotkey_dictate),
+        )
+        if not self.hotkeys.start():
+            self._schedule_hotkey_retry()
 
         self.status_item = NSStatusBar.systemStatusBar().statusItemWithLength_(
             NSVariableStatusItemLength
         )
+        self.status_item.setAutosaveName_("HeyNoteStatusItem")
+        self.status_item.setVisible_(True)
         btn = self.status_item.button()
         if btn is not None:
             img = make_symbol_image(STATE_SYMBOLS[STATE_IDLE])
@@ -90,13 +149,13 @@ class HeyNoteMenuBarController(NSObject):
         self.menu.addItem_(NSMenuItem.separatorItem())
 
         self.wake_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "立即唤醒聆听", "onWake:", ""
+            "立即唤醒聆听（⌥ Space）", "onWake:", ""
         )
         self.wake_item.setTarget_(self)
         self.menu.addItem_(self.wake_item)
 
         self.dictate_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "语音输入到当前输入框", "onDictate:", ""
+            "语音输入到当前输入框（⌥ D）", "onDictate:", ""
         )
         self.dictate_item.setTarget_(self)
         self.menu.addItem_(self.dictate_item)
@@ -115,7 +174,25 @@ class HeyNoteMenuBarController(NSObject):
 
         self.menu.addItem_(NSMenuItem.separatorItem())
 
-        # Quick open apps submenu
+        self.hud_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "显示悬浮小胶囊", "onToggleHUD:", ""
+        )
+        self.hud_item.setTarget_(self)
+        self.hud_item.setState_(NSOnState)
+        self.menu.addItem_(self.hud_item)
+
+        self.autostart_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "开机自动启动", "onToggleAutostart:", ""
+        )
+        self.autostart_item.setTarget_(self)
+        self.menu.addItem_(self.autostart_item)
+
+        self.hotkey_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "快捷键状态：检测中…", "onOpenAccessibility:", ""
+        )
+        self.hotkey_item.setTarget_(self)
+        self.menu.addItem_(self.hotkey_item)
+
         apps_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("快捷打开", None, "")
         apps_menu = NSMenu.alloc().init()
         for app_name in self.settings.app_aliases.keys():
@@ -163,8 +240,40 @@ class HeyNoteMenuBarController(NSObject):
         self.menu.addItem_(self.quit_item)
 
         self.status_item.setMenu_(self.menu)
-        self._refresh_accessibility_item()
-        return self
+        self._refresh_system_items()
+
+    def _schedule_hotkey_retry(self) -> None:
+        if self._hotkey_retry_timer is not None:
+            return
+        self._hotkey_retry_timer = NSTimer.scheduledTimerWithTimeInterval_repeats_block_(
+            3.0,
+            True,
+            lambda _t: self._try_activate_hotkeys(),
+        )
+
+    def _try_activate_hotkeys(self) -> None:
+        if self.hotkeys is None:
+            return
+        if self.hotkeys.active:
+            if self._hotkey_retry_timer is not None:
+                self._hotkey_retry_timer.invalidate()
+                self._hotkey_retry_timer = None
+            return
+        if is_accessibility_trusted() and self.hotkeys.ensure_started():
+            if self._hotkey_retry_timer is not None:
+                self._hotkey_retry_timer.invalidate()
+                self._hotkey_retry_timer = None
+            self._refresh_system_items()
+            if self.hud is not None:
+                self.hud.show_toast("全局快捷键已启用")
+
+    def _handle_hotkey_wake(self) -> None:
+        if self.daemon is not None:
+            threading.Thread(target=self.daemon.trigger_wake_toggle, daemon=True).start()
+
+    def _handle_hotkey_dictate(self) -> None:
+        if self.daemon is not None:
+            threading.Thread(target=self.daemon.trigger_dictate_manual, daemon=True).start()
 
     def startDaemon(self) -> None:
         def _runner() -> None:
@@ -177,6 +286,9 @@ class HeyNoteMenuBarController(NSObject):
                     on_activity=lambda txt: AppHelper.callAfter(
                         self._update_activity_ui, txt
                     ),
+                    on_toast=lambda txt: AppHelper.callAfter(
+                        self._show_toast_ui, txt
+                    ),
                 )
                 self.daemon = daemon
                 daemon.run(enable_stdin=False)
@@ -188,6 +300,8 @@ class HeyNoteMenuBarController(NSObject):
         self.daemon_thread.start()
 
     def _update_state_ui(self, state: str, label: str) -> None:
+        if self.status_item is None:
+            return
         symbol = STATE_SYMBOLS.get(state, "waveform")
         btn = self.status_item.button()
         if btn is not None:
@@ -197,20 +311,44 @@ class HeyNoteMenuBarController(NSObject):
             btn.setToolTip_(f"Hey Note - {label}")
         self.state_item.setTitle_(f"状态：{label}")
         self.mute_item.setState_(NSOnState if state == STATE_MUTED else NSOffState)
+        if self.hud is not None:
+            if state in (STATE_IDLE, STATE_MUTED):
+                self.hud.hide()
+            else:
+                self.hud.show_state(state, label)
 
     def _update_activity_ui(self, text: str) -> None:
-        self.activity_item.setTitle_(f"最近：{text}")
+        if self.status_item is not None:
+            self.activity_item.setTitle_(f"最近：{text}")
 
-    def _refresh_accessibility_item(self) -> None:
+    def _show_toast_ui(self, text: str) -> None:
+        if self.hud is not None:
+            self.hud.show_toast(text)
+
+    def _refresh_system_items(self) -> None:
+        if self.status_item is None:
+            return
         trusted = is_accessibility_trusted()
         if trusted:
+            if self.hotkeys is not None:
+                self.hotkeys.ensure_started()
             self.ax_item.setTitle_("辅助功能权限：已授权 ✓")
         else:
             self.ax_item.setTitle_("辅助功能权限：未授权（点此开启）")
 
+        if self.hotkeys is not None and self.hotkeys.active:
+            self.hotkey_item.setTitle_("快捷键：⌥ Space / ⌥ D 已启用 ✓")
+            self.hotkey_item.setEnabled_(False)
+        else:
+            self.hotkey_item.setTitle_("快捷键：需开启辅助功能权限")
+            self.hotkey_item.setEnabled_(True)
+
+        enabled = is_autostart_enabled()
+        self.autostart_item.setState_(NSOnState if enabled else NSOffState)
+
     # NSMenuDelegate
     def menuWillOpen_(self, menu) -> None:
-        self._refresh_accessibility_item()
+        self._refresh_system_items()
 
     # Menu actions
     def onWake_(self, sender) -> None:
@@ -231,6 +369,33 @@ class HeyNoteMenuBarController(NSObject):
         new_muted = not self.daemon.muted
         self.daemon.set_muted(new_muted)
         self.mute_item.setState_(NSOnState if new_muted else NSOffState)
+
+    def onToggleHUD_(self, sender) -> None:
+        if self.hud is None:
+            return
+        new_enabled = not self.hud.enabled
+        self.hud.set_enabled(new_enabled)
+        self.hud_item.setState_(NSOnState if new_enabled else NSOffState)
+
+    def onToggleAutostart_(self, sender) -> None:
+        if is_autostart_enabled():
+            ok, msg = disable_autostart()
+            if ok:
+                self.autostart_item.setState_(NSOffState)
+                self._update_activity_ui("已关闭开机自启")
+                if self.hud is not None:
+                    self.hud.show_toast("已关闭开机自启")
+            else:
+                self._update_activity_ui(f"关闭自启失败: {msg}")
+        else:
+            ok, msg = enable_autostart(self.app_bundle_path)
+            if ok:
+                self.autostart_item.setState_(NSOnState)
+                self._update_activity_ui("已开启开机自启")
+                if self.hud is not None:
+                    self.hud.show_toast("已开启开机自启（下次登录生效）")
+            else:
+                self._update_activity_ui(f"开启自启失败: {msg}")
 
     def onOpenApp_(self, sender) -> None:
         app_name = sender.representedObject()
@@ -258,9 +423,19 @@ class HeyNoteMenuBarController(NSObject):
         if self.daemon is not None:
             threading.Thread(target=self.daemon.trigger_clear_memory, daemon=True).start()
 
-    def onQuit_(self, sender) -> None:
+    def shutdown(self) -> None:
+        if self._hotkey_retry_timer is not None:
+            self._hotkey_retry_timer.invalidate()
+            self._hotkey_retry_timer = None
+        if self.hotkeys is not None:
+            self.hotkeys.stop()
+        if self.hud is not None:
+            self.hud.hide(force=True)
         if self.daemon is not None:
             self.daemon.stop()
+
+    def onQuit_(self, sender) -> None:
+        self.shutdown()
         NSApplication.sharedApplication().terminate_(None)
 
 
@@ -270,11 +445,10 @@ def main() -> None:
     app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
 
     controller = HeyNoteMenuBarController.alloc().initWithSettings_(settings)
-    controller.startDaemon()
+    app.setDelegate_(controller)
 
     def _handle_sigint(signum, frame) -> None:
-        if controller.daemon is not None:
-            controller.daemon.stop()
+        controller.shutdown()
         AppHelper.callAfter(app.terminate_, None)
 
     signal.signal(signal.SIGINT, _handle_sigint)

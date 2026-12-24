@@ -50,10 +50,12 @@ class HeyNoteDaemon:
         settings: Settings,
         on_state_change: Callable[[str, str], None] | None = None,
         on_activity: Callable[[str], None] | None = None,
+        on_toast: Callable[[str], None] | None = None,
     ) -> None:
         self.settings = settings
         self._on_state_change = on_state_change
         self._on_activity = on_activity
+        self._on_toast = on_toast
         self.audio_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=200)
         self.stop_event = threading.Event()
         self.cancel_event = threading.Event()
@@ -123,6 +125,13 @@ class HeyNoteDaemon:
         if self._on_activity is not None:
             try:
                 self._on_activity(text)
+            except Exception:
+                pass
+
+    def _emit_toast(self, text: str) -> None:
+        if self._on_toast is not None:
+            try:
+                self._on_toast(text)
             except Exception:
                 pass
 
@@ -261,11 +270,13 @@ class HeyNoteDaemon:
             if ok:
                 print("[Input] 已触发发送")
                 self._emit_activity("已点击发送")
+                self._emit_toast("已点击发送")
                 play_done()
                 self._set_state_for_turn(turn_id, STATE_IDLE)
             elif reason == "accessibility_required":
                 print("[Input] 缺少辅助功能权限，已打开系统设置。")
                 self._emit_activity("需要开启辅助功能权限")
+                self._emit_toast("需要开启辅助功能权限")
                 self._speak_notice(
                     turn_id,
                     "请先在系统设置里开启辅助功能权限，再试一次语音输入。",
@@ -288,11 +299,13 @@ class HeyNoteDaemon:
             if auto_send:
                 print(f"[Input] 已输入并发送: {body}")
                 self._emit_activity(f"已发送：{snippet}")
+                self._emit_toast("已输入并发送")
                 play_done()
                 self._set_state_for_turn(turn_id, STATE_IDLE)
             else:
                 print(f"[Input] 已输入: {body}（8秒内说“发送”即可发出）")
                 self._emit_activity(f"已输入：{snippet}")
+                self._emit_toast("已输入（说“发送”可发出）")
                 play_done()
                 if from_dictate or not self.muted:
                     self._enter_followup_after_guard(turn_id, guard_sec=0.35)
@@ -301,6 +314,7 @@ class HeyNoteDaemon:
         elif reason == "accessibility_required":
             print("[Input] 缺少辅助功能权限，已打开系统设置。")
             self._emit_activity("需要开启辅助功能权限")
+            self._emit_toast("需要开启辅助功能权限")
             self._speak_notice(
                 turn_id,
                 "请先在系统设置里开启辅助功能权限，再试一次语音输入。",
@@ -358,6 +372,7 @@ class HeyNoteDaemon:
 
             print(f"[User | {stt_ms}ms] {cleaned}")
             self._emit_activity(f"问：{cleaned[:22]}{'…' if len(cleaned) > 22 else ''}")
+            self._emit_state(STATE_THINKING, f"问：{cleaned}")
 
             intent = match_intent(cleaned, self.settings.app_aliases)
             if intent.kind == "open_app":
@@ -365,6 +380,7 @@ class HeyNoteDaemon:
                 if ok:
                     print(f"[Local] 已打开 {intent.target}")
                     self._emit_activity(f"已打开 {intent.target}")
+                    self._emit_toast(f"已打开 {intent.target}")
                     play_done()
                     self._enter_followup_after_guard(turn_id, guard_sec=0.35)
                 else:
@@ -386,6 +402,7 @@ class HeyNoteDaemon:
                     self.brain.clear_memory()
                 print("[Local] 已清空对话记忆")
                 self._emit_activity("已清空对话记忆")
+                self._emit_toast("已清空对话记忆")
                 play_done()
                 self._set_state_for_turn(turn_id, STATE_IDLE)
                 return
@@ -432,6 +449,7 @@ class HeyNoteDaemon:
                     if ok:
                         print(f"[LLM->Local | {llm_first_ms}ms] 已打开 {action_app}")
                         self._emit_activity(f"已打开 {action_app}")
+                        self._emit_toast(f"已打开 {action_app}")
                         play_done()
                         self._enter_followup_after_guard(turn_id, guard_sec=0.35)
                     else:
@@ -458,11 +476,15 @@ class HeyNoteDaemon:
                     first_audio_ms.append(ms)
                     print(f"[Timing] LLM首句={llm_first_ms}ms | 首声={ms}ms", flush=True)
 
+            def _on_sentence_spoken(sentence: str) -> None:
+                print(f"[Hey Note] {sentence}", flush=True)
+                self._emit_state(STATE_SPEAKING, sentence)
+
             if self.tts is not None:
                 spoken, interrupted = self.tts.speak_stream(
                     sentence_stream,
                     self.cancel_event,
-                    on_sentence_spoken=lambda s: print(f"[Hey Note] {s}", flush=True),
+                    on_sentence_spoken=_on_sentence_spoken,
                     on_first_audio=_on_first_audio,
                 )
             else:
@@ -521,6 +543,23 @@ class HeyNoteDaemon:
         self._drain_audio_queue()
         self._start_listening(followup=False)
 
+    def trigger_wake_toggle(self) -> None:
+        """Toggle handler for Option+Space global hotkey."""
+        state = self._get_state()
+        if state in (STATE_LISTENING, STATE_DICTATING):
+            play_sleep()
+            self._next_turn_id()
+            self.wake.reset()
+            self._set_state(STATE_IDLE)
+            return
+        if state in (STATE_SPEAKING, STATE_THINKING):
+            self._trigger_barge_in("快捷键打断", start_listen=True)
+            return
+        play_wake()
+        self._warmup_connections()
+        self._drain_audio_queue()
+        self._start_listening(followup=False)
+
     def trigger_dictate_manual(self) -> None:
         state = self._get_state()
         if state in (STATE_SPEAKING, STATE_THINKING):
@@ -541,6 +580,7 @@ class HeyNoteDaemon:
         if ok:
             play_done()
             self._emit_activity(f"已打开 {app_name}")
+            self._emit_toast(f"已打开 {app_name}")
         else:
             play_sleep()
             self._emit_activity(f"打开 {app_name} 失败")
@@ -550,6 +590,7 @@ class HeyNoteDaemon:
             self.brain.clear_memory()
         play_done()
         self._emit_activity("已清空对话记忆")
+        self._emit_toast("已清空对话记忆")
 
     def stop(self) -> None:
         self.stop_event.set()

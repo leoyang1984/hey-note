@@ -105,6 +105,11 @@ def test_router() -> None:
 
 
 def test_macos_menubar_symbols() -> None:
+    import Quartz
+    from pathlib import Path
+    import hey_note.autostart as autostart
+    import hey_note.hotkeys as hotkeys
+    from hey_note.hud import FloatingCapsuleHUD
     import hey_note.input_injector as injector
     from hey_note.menubar import STATE_SYMBOLS, make_symbol_image
 
@@ -112,7 +117,33 @@ def test_macos_menubar_symbols() -> None:
     for state, sym in STATE_SYMBOLS.items():
         img = make_symbol_image(sym, fallback="")
         assert img is not None, f"SF Symbol missing for state {state}: {sym}"
-    print(f"[PASS] MenuBar: all {len(STATE_SYMBOLS)} SF Symbols & input_injector verified")
+
+    # Hotkey matching unit checks
+    opt = Quartz.kCGEventFlagMaskAlternate
+    cmd = Quartz.kCGEventFlagMaskCommand
+    shift = Quartz.kCGEventFlagMaskShift
+    assert hotkeys.match_hotkey(hotkeys.KEYCODE_SPACE, opt) == "wake_toggle"
+    assert hotkeys.match_hotkey(hotkeys.KEYCODE_D, opt) == "dictate"
+    assert hotkeys.match_hotkey(hotkeys.KEYCODE_SPACE, cmd) is None
+    assert hotkeys.match_hotkey(hotkeys.KEYCODE_D, opt | shift) is None
+    assert hotkeys.match_hotkey(hotkeys.KEYCODE_D, 0) is None
+
+    # HUD non-activating panel checks
+    hud = FloatingCapsuleHUD()
+    assert hud.panel.canBecomeKeyWindow() is False
+    assert hud.panel.canBecomeMainWindow() is False
+    hud.show_state("LISTENING", "正在听你说…")
+    hud.show_toast("已打开 Obsidian", duration=0.1)
+    hud.hide(force=True)
+
+    # LaunchAgent plist generation check (no side effects in ~/Library/LaunchAgents)
+    plist = autostart.build_launch_agent_plist(PROJECT_ROOT / "HeyNote.app")
+    assert plist["Label"] == "com.local.heynote"
+    assert plist["RunAtLoad"] is True
+    assert plist["KeepAlive"] is False
+    assert "sleep 2" in plist["ProgramArguments"][2]
+    assert "open -a" in plist["ProgramArguments"][2]
+    print(f"[PASS] MenuBar/HUD/Hotkeys/Autostart: {len(STATE_SYMBOLS)} SF Symbols & unit checks passed")
 
 
 def test_kws(settings: Settings, tmp_dir: Path) -> None:

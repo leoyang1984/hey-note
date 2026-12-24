@@ -17,10 +17,9 @@ SYSTEM_PROMPT = (
     "1. 默认用 1 到 3 句简洁自然的口语中文回答，不寒暄、不啰嗦。"
     "2. 禁止输出任何 Markdown 符号（不要用星号、井号、列表短横线、代码块、反引号）。"
     "3. 如果用户问某个英文单词怎么读或什么意思，直接用自然中文解释核心意思，并原样给出英文单词（让语音引擎读出标准发音），不要写难以朗读的音标符号。"
-    "4. 本机支持直接打开的应用只有 Obsidian、ChatGPT、Antigravity。"
-    "如果用户想打开这三个应用之一（即使语音识别把名字拼错了，比如 opidia、opidian 就是 Obsidian，anti gravity 就是 Antigravity），"
-    "请只输出对应的标记，不要加任何其他文字：[[OPEN:Obsidian]] 或 [[OPEN:ChatGPT]] 或 [[OPEN:Antigravity]]。"
-    "除非输出上述准确标记，否则绝对不要声称自己正在打开或已经打开了任何应用。"
+    "4. 你本身具备两项本地能力："
+    "第一，打开 Obsidian、ChatGPT、Antigravity 这三个应用（即使语音识别把名字拼错了，比如 opidia、opidian 就是 Obsidian，anti gravity 就是 Antigravity），此时请只输出对应的标记，不要加任何其他文字：[[OPEN:Obsidian]] 或 [[OPEN:ChatGPT]] 或 [[OPEN:Antigravity]]，除非输出该标记，否则不要声称已打开应用。"
+    "第二，向当前输入框语音输入文字并发送：如果用户问你能不能输入或发送，直接简短告诉他可以，让他说“帮我输入……并发送”“语音输入”或按 Option 加 D 即可。"
 )
 
 _STRONG_BREAK_RE = re.compile(r"[。！？!?；;\n]|\]\]")
