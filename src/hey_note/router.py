@@ -108,7 +108,7 @@ _DICTATE_MODE_EXACT = {
 }
 
 _DICTATE_PREFIX_RE = re.compile(
-    r"^\s*(?:帮我|请帮我|给我)?(?:语音输入|输入一下|输入|打字|type|dictate)"
+    r"^\s*(?:请帮我|帮我|给我|请)?(?:语音输入|输入一下|输入|打字|type|dictate)"
     r"[\s,，:：、]*(.+)$",
     re.IGNORECASE,
 )

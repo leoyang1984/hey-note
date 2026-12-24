@@ -76,6 +76,31 @@ HEY_NOTE_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "type_text",
+            "description": (
+                "将整理好的文字无痕粘贴输入到用户当前光标所在的输入框（可选自动按回车发送）。"
+                "仅在用户明确要求在当前输入框输入/打字/发送具体文字时调用；"
+                "如果用户只说了“帮我输入一段话”而没给具体内容，不要调用，应先简短反问“你想输入什么内容？”。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "要输入到当前输入框的干净文字（去掉“请输入/帮我输入”等指令前缀）。",
+                    },
+                    "send": {
+                        "type": "boolean",
+                        "description": "是否顺便按发送键（默认 false；只有用户明确说发送/发出去时才设为 true）。",
+                    },
+                },
+                "required": ["text"],
+            },
+        },
+    },
 ]
 
 
@@ -88,11 +113,13 @@ class ToolExecutor:
         read_notes_fn: Callable[[], dict[str, Any]],
         open_app_fn: Callable[[str], dict[str, Any]],
         read_selection_fn: Callable[[], dict[str, Any]],
+        type_text_fn: Callable[[str, bool], dict[str, Any]] | None = None,
     ) -> None:
         self._save_note_fn = save_note_fn
         self._read_notes_fn = read_notes_fn
         self._open_app_fn = open_app_fn
         self._read_selection_fn = read_selection_fn
+        self._type_text_fn = type_text_fn
 
     def execute(self, name: str, raw_arguments: str | dict[str, Any]) -> dict[str, Any]:
         if isinstance(raw_arguments, dict):
@@ -126,6 +153,15 @@ class ToolExecutor:
 
             if name == "read_selection":
                 return self._read_selection_fn()
+
+            if name == "type_text":
+                if self._type_text_fn is None:
+                    return {"ok": False, "error": "type_text_unavailable"}
+                text = str(args.get("text", "")).strip()
+                if not text:
+                    return {"ok": False, "error": "empty_text"}
+                send = bool(args.get("send", False))
+                return self._type_text_fn(text, send)
 
             return {"ok": False, "error": f"unknown_tool:{name}"}
         except Exception as exc:

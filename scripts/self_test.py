@@ -80,6 +80,7 @@ def test_router() -> None:
 
     dictation_cases = [
         ("帮我输入 明天下午三点开会 并发送", "type_text", "明天下午三点开会", True),
+        ("请输入今天是个好天气", "type_text", "今天是个好天气", False),
         ("输入 收到谢谢", "type_text", "收到谢谢", False),
         ("语音输入", "dictate_mode", "", False),
         ("帮我打字", "dictate_mode", "", False),
@@ -177,6 +178,7 @@ def test_aec_bridge() -> None:
     bridge = AECAudioBridge(bridge_bin)
     try:
         bridge.start()
+        assert bridge.is_stalled(3.5) is False, "AEC bridge stalled right after start"
         chunk = bridge.read_mic_chunk(timeout=2.0)
         assert chunk is not None and chunk.shape == (1600,), f"Unexpected AEC mic chunk: {None if chunk is None else chunk.shape}"
         # Send 40ms of silence PCM, signal end of turn, and verify done event fires
@@ -332,17 +334,21 @@ def test_polish_and_obsidian(tmp_dir: Path) -> None:
 
     # ToolExecutor safe dispatch & invalid JSON handling
     saved_notes: list[str] = []
+    typed_items: list[tuple[str, bool]] = []
     executor = ToolExecutor(
         save_note_fn=lambda c: (saved_notes.append(c), {"ok": True, "saved_content": c})[1],
         read_notes_fn=lambda: {"ok": True, "exists": True, "content": "x"},
         open_app_fn=lambda a: {"ok": True, "app": a},
         read_selection_fn=lambda: {"ok": True, "text": "hello"},
+        type_text_fn=lambda t, s: (typed_items.append((t, s)), {"ok": True, "typed": t, "sent": s})[1],
     )
     assert executor.execute("save_note", "{bad json")["ok"] is False
     assert executor.execute("save_note", '{"content": "测试条目"}')["ok"] is True
     assert saved_notes == ["测试条目"]
     assert executor.execute("open_app", '{"app_name": "BadApp"}')["ok"] is False
     assert executor.execute("open_app", '{"app_name": "Obsidian"}')["ok"] is True
+    assert executor.execute("type_text", '{"text": "你好", "send": true}')["ok"] is True
+    assert typed_items == [("你好", True)]
 
     # Safe history trimming must never start with orphaned 'tool' or 'assistant' message
     b = DeepSeekBrain(api_key="dummy", model="deepseek-flash", max_turns=1)

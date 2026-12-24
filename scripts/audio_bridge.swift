@@ -182,6 +182,33 @@ do {
 sendLog("aec_enabled=\(aecEnabled) in_sr=\(Int(inFmt.sampleRate)) in_ch=\(inFmt.channelCount)")
 sendPacket(type: 0x52, payload: nil, length: 0)
 
+// Clean SIGTERM/SIGINT shutdown so CoreAudio releases VoiceProcessingIO promptly
+signal(SIGTERM, SIG_IGN)
+signal(SIGINT, SIG_IGN)
+let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+termSource.setEventHandler {
+    isRunning = false
+    CFRunLoopStop(CFRunLoopGetMain())
+}
+termSource.resume()
+let intSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+intSource.setEventHandler {
+    isRunning = false
+    CFRunLoopStop(CFRunLoopGetMain())
+}
+intSource.resume()
+
+// Restart cleanly via Python watchdog when audio device configuration changes
+let configObserver = NotificationCenter.default.addObserver(
+    forName: .AVAudioEngineConfigurationChange,
+    object: engine,
+    queue: nil
+) { _ in
+    sendLog("config_changed")
+    isRunning = false
+    CFRunLoopStop(CFRunLoopGetMain())
+}
+
 let cmdThread = Thread {
     while isRunning {
         guard let header = readExact(STDIN_FILENO, 5) else {
@@ -284,6 +311,9 @@ cmdThread.start()
 
 CFRunLoopRun()
 
+NotificationCenter.default.removeObserver(configObserver)
+termSource.cancel()
+intSource.cancel()
 player.stop()
 inputNode.removeTap(onBus: 0)
 engine.stop()

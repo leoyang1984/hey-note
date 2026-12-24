@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 
 import numpy as np
 import sounddevice as sd
@@ -63,6 +64,9 @@ class BaseAudioIO(ABC):
     def stop_tts_playback(self) -> None: ...
 
     @abstractmethod
+    def is_stalled(self, max_idle_sec: float = 3.5) -> bool: ...
+
+    @abstractmethod
     def close(self) -> None: ...
 
 
@@ -77,6 +81,8 @@ class AECAudioBridge(BaseAudioIO):
         self._write_lock = threading.Lock()
         self._mic_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=200)
         self._ready_event = threading.Event()
+        self._first_mic_event = threading.Event()
+        self._last_mic_ts = 0.0
         self._playback_done_event = threading.Event()
         self._reader_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
@@ -125,6 +131,8 @@ class AECAudioBridge(BaseAudioIO):
                     self._ready_event.set()
                 elif pkt_type == _PKT_MIC:
                     samples = np.frombuffer(payload, dtype=np.float32).copy()
+                    self._last_mic_ts = time.monotonic()
+                    self._first_mic_event.set()
                     try:
                         self._mic_queue.put_nowait(samples)
                     except queue.Full:
@@ -157,6 +165,8 @@ class AECAudioBridge(BaseAudioIO):
             raise FileNotFoundError(f"Audio bridge binary not found: {self._binary_path}")
         self._stopping = False
         self._ready_event.clear()
+        self._first_mic_event.clear()
+        self._last_mic_ts = time.monotonic()
         self._playback_done_event.set()
         self._proc = subprocess.Popen(
             [str(self._binary_path)],
@@ -174,6 +184,20 @@ class AECAudioBridge(BaseAudioIO):
             detail = self._last_error or "timeout waiting for VoiceProcessingIO ready"
             self.close()
             raise RuntimeError(f"AECAudioBridge failed to start: {detail}")
+
+        # Verify actual mic PCM callbacks are flowing before accepting this bridge
+        if not self._first_mic_event.wait(timeout=2.0):
+            detail = self._last_error or "AEC bridge ready but no mic audio frames received"
+            self.close()
+            raise RuntimeError(f"AECAudioBridge mic stream stalled: {detail}")
+
+    def is_stalled(self, max_idle_sec: float = 3.5) -> bool:
+        proc = self._proc
+        if proc is None or proc.poll() is not None:
+            return True
+        if self._last_mic_ts <= 0:
+            return True
+        return (time.monotonic() - self._last_mic_ts) > max_idle_sec
 
     def read_mic_chunk(self, timeout: float = 0.1) -> np.ndarray | None:
         try:
@@ -246,11 +270,13 @@ class SoundDeviceAudioIO(BaseAudioIO):
         self._tts_sample_rate = tts_sample_rate
         self.aec_enabled = False
         self._mic_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=200)
+        self._last_mic_ts = 0.0
         self._in_stream: sd.InputStream | None = None
         self._out_stream: sd.RawOutputStream | None = None
         self._out_lock = threading.Lock()
 
     def _mic_cb(self, indata, frames, time_info, status) -> None:
+        self._last_mic_ts = time.monotonic()
         chunk = np.copy(indata[:, 0])
         try:
             self._mic_queue.put_nowait(chunk)
@@ -262,6 +288,7 @@ class SoundDeviceAudioIO(BaseAudioIO):
                 pass
 
     def start(self) -> None:
+        self._last_mic_ts = time.monotonic()
         self._in_stream = sd.InputStream(
             samplerate=self._sample_rate,
             channels=1,
@@ -270,6 +297,13 @@ class SoundDeviceAudioIO(BaseAudioIO):
             callback=self._mic_cb,
         )
         self._in_stream.start()
+
+    def is_stalled(self, max_idle_sec: float = 3.5) -> bool:
+        if self._in_stream is None or not self._in_stream.active:
+            return True
+        if self._last_mic_ts <= 0:
+            return True
+        return (time.monotonic() - self._last_mic_ts) > max_idle_sec
 
     def read_mic_chunk(self, timeout: float = 0.1) -> np.ndarray | None:
         try:
@@ -343,13 +377,19 @@ def create_audio_io(settings: Settings) -> BaseAudioIO:
     if sys.platform == "darwin" and settings.enable_hardware_aec:
         bridge_bin = find_audio_bridge_binary(settings.project_root)
         if bridge_bin is not None:
-            bridge = AECAudioBridge(bridge_bin, tts_sample_rate=settings.tts_sample_rate)
-            try:
-                bridge.start()
-                print(f"[Audio] 硬件级回声消除已启用 ({bridge_bin.name})")
-                return bridge
-            except Exception as exc:
-                print(f"[Audio] 硬件 AEC 启动失败 ({exc})，自动回退至标准声卡模式。")
+            for attempt in range(1, 3):
+                bridge = AECAudioBridge(bridge_bin, tts_sample_rate=settings.tts_sample_rate)
+                try:
+                    bridge.start()
+                    print(f"[Audio] 硬件级回声消除已启用 ({bridge_bin.name})")
+                    return bridge
+                except Exception as exc:
+                    print(
+                        f"[Audio] 硬件 AEC 第 {attempt} 次启动失败 ({exc})"
+                        + ("，等待 CoreAudio 释放后重试…" if attempt == 1 else "，自动回退至标准声卡模式。")
+                    )
+                    if attempt == 1:
+                        time.sleep(0.8)
         else:
             print("[Audio] 未找到 HeyNoteAudioBridge，自动使用标准声卡模式。")
 

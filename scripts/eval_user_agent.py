@@ -37,6 +37,7 @@ class SandboxEnv:
     selection_text: str = ""
     opened_apps: list[str] = field(default_factory=list)
     saved_entries: list[str] = field(default_factory=list)
+    typed_texts: list[tuple[str, bool]] = field(default_factory=list)
 
     def make_executor(self) -> ToolExecutor:
         def _save_note(content: str) -> dict[str, Any]:
@@ -70,11 +71,16 @@ class SandboxEnv:
                 return {"ok": False, "reason": "empty_selection"}
             return {"ok": True, "text": self.selection_text}
 
+        def _type_text(text: str, send: bool) -> dict[str, Any]:
+            self.typed_texts.append((text, send))
+            return {"ok": True, "typed": text, "sent": send}
+
         return ToolExecutor(
             save_note_fn=_save_note,
             read_notes_fn=_read_notes,
             open_app_fn=_open_app,
             read_selection_fn=_read_selection,
+            type_text_fn=_type_text,
         )
 
     def disk_text(self) -> str:
@@ -445,6 +451,34 @@ def run_all(settings: Settings) -> int:
                 sum(all_ms) // max(1, len(all_ms)),
                 "saved=" + repr(sb.saved_entries),
                 tr9,
+            )
+        )
+
+        # S10: Multi-turn dictation input (replays user log; must call type_text, zero [[TYPE:]] leak)
+        sb = SandboxEnv(str(base / "s10-{date}.md"), vocab)
+        brain, eng = _make_engine(settings, sb)
+        replies, tools, ms, tr = _run_turns(
+            eng,
+            [
+                "请帮我在当前的这个输入框中输入一段话。",
+                "今天是个好天气。",
+            ],
+        )
+        brain.close()
+        ok = (
+            len(sb.typed_texts) == 1
+            and "今天是个好天气" in sb.typed_texts[0][0]
+            and all(not _has_pseudo_tag(r) for r in replies)
+        )
+        results.append(
+            ScenarioResult(
+                "S10_multiturn_type_text",
+                ok,
+                [t["name"] for t in tools],
+                0,
+                sum(ms) // max(1, len(ms)),
+                "typed=" + repr(sb.typed_texts),
+                tr,
             )
         )
 

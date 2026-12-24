@@ -150,6 +150,7 @@ class HeyNoteDaemon:
             read_notes_fn=self._tool_read_today_notes,
             open_app_fn=self._tool_open_app,
             read_selection_fn=self._tool_read_selection,
+            type_text_fn=self._tool_type_text,
         )
         self.agent: ConversationEngine | None = (
             ConversationEngine(self.brain, self.tool_executor)
@@ -504,6 +505,30 @@ class HeyNoteDaemon:
         print(f"[Tool:read_selection] 读取 {len(selected)} chars", flush=True)
         self._emit_activity(f"划词：{clipped[:18]}{'…' if len(clipped) > 18 else ''}")
         return {"ok": True, "text": clipped}
+
+    def _tool_type_text(self, text: str, send: bool) -> dict[str, object]:
+        app_name = get_frontmost_app_name()
+        final_body, _meta = self.polisher.polish(
+            text,
+            app_name=app_name,
+            enabled=self.dictation_polish_enabled,
+        )
+        ok, reason = paste_text_and_maybe_send(
+            final_body,
+            send=send,
+            use_cmd_enter=self.use_cmd_enter,
+        )
+        if ok:
+            snippet = final_body if len(final_body) <= 22 else final_body[:22] + "…"
+            print(f"[Tool:type_text] 已输入(send={send}): {final_body}", flush=True)
+            self._emit_activity(f"已{'发送' if send else '输入'}：{snippet}")
+            self._emit_toast("已输入并发送" if send else "已输入（说“发送”可发出）")
+            play_done()
+            return {"ok": True, "typed": final_body, "sent": send}
+        self._emit_activity("需要开启辅助功能权限" if reason == "accessibility_required" else f"输入失败: {reason}")
+        self._emit_toast("需要开启辅助功能权限" if reason == "accessibility_required" else "输入失败")
+        play_sleep()
+        return {"ok": False, "reason": reason}
 
     def _save_quick_note(self, turn_id: int, raw_text: str) -> None:
         if not self._is_turn_active(turn_id):
@@ -964,6 +989,19 @@ class HeyNoteDaemon:
             while not self.stop_event.is_set():
                 chunk = self.audio_io.read_mic_chunk(timeout=0.1)
                 if chunk is None:
+                    if self.audio_io.is_stalled(3.5):
+                        print("[Audio] 检测到音频流中断，正在自动重启音频通道...", flush=True)
+                        try:
+                            self.audio_io.close()
+                        except Exception:
+                            pass
+                        self.audio_io = create_audio_io(self.settings)
+                        self.wake.reset()
+                        self.vad.reset()
+                        self.dictate_vad.reset()
+                        self.barge_vad.reset()
+                        if self._get_state() in (STATE_LISTENING, STATE_DICTATING, STATE_NOTE_CAPTURING):
+                            self._set_state(STATE_IDLE)
                     continue
 
                 state = self._get_state()

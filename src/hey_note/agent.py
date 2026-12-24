@@ -126,6 +126,11 @@ class ConversationEngine:
                     outcome.did_open_app = True
                     self._brain.append_assistant_text(f"已为你打开 {app_name}。")
                     break
+                if tc.name == "type_text" and res.get("ok") is True:
+                    self._brain.append_assistant_text(
+                        "已输入并发送。" if res.get("sent") else "已输入到当前输入框。"
+                    )
+                    break
 
         outcome.total_ms = int((time.perf_counter() - turn_t0) * 1000)
         return outcome
