@@ -447,6 +447,7 @@ class HeyNoteDaemon:
             path, bullet, is_custom = append_quick_note(
                 final_text,
                 configured_path=self.settings.obsidian_inbox_path,
+                note_format=self.settings.obsidian_note_format,
             )
             toast_label = "已速记到 Obsidian" if is_custom else "已速记到 HeyNote-Inbox.md"
             snippet = final_text if len(final_text) <= 22 else final_text[:22] + "…"
@@ -920,6 +921,8 @@ class HeyNoteDaemon:
         vocab_src = self.vocab.source_path.name if self.vocab.source_path else "内置默认"
         polish_label = "已开启" if self.dictation_polish_enabled else "已关闭"
         print(f"  听写润色: {polish_label}（词表: {vocab_src}, {len(self.vocab.entries)} 词）")
+        note_target_label = "自定义 Obsidian 路径" if self.settings.obsidian_inbox_path else "默认收件箱"
+        print(f"  速记输出: {note_target_label}（格式: {self.settings.obsidian_note_format}）")
         print("=" * 56)
 
         self._emit_state(STATE_IDLE)

@@ -26,8 +26,9 @@ def append_quick_note(
     content: str,
     configured_path: str = "",
     now: datetime | None = None,
+    note_format: str = "bullet",
 ) -> tuple[Path, str, bool]:
-    """Append a timestamped Markdown bullet to a daily note or single inbox file."""
+    """Append a timestamped Markdown entry to a daily note or single inbox file."""
     body = content.strip()
     if not body:
         raise ValueError("Quick note content cannot be empty")
@@ -35,17 +36,22 @@ def append_quick_note(
     ts = now or datetime.now()
     date_str = ts.strftime("%Y-%m-%d")
     time_str = ts.strftime("%H:%M")
+    time_sec_str = ts.strftime("%H:%M:%S")
+    fmt = note_format.strip().lower() if note_format else "bullet"
 
     is_daily_template = "{date}" in (configured_path or "")
     target_path, is_custom = resolve_note_path(configured_path, now=ts)
     target_path.parent.mkdir(parents=True, exist_ok=True)
 
-    lines = body.splitlines()
-    if len(lines) == 1:
-        bullet = f"- {time_str} {lines[0].strip()}"
+    if fmt == "heading":
+        entry = f"## {time_sec_str}\n\n{body}"
     else:
-        cont = "\n".join(f"  {ln.rstrip()}" for ln in lines[1:])
-        bullet = f"- {time_str} {lines[0].strip()}\n{cont}"
+        lines = body.splitlines()
+        if len(lines) == 1:
+            entry = f"- {time_str} {lines[0].strip()}"
+        else:
+            cont = "\n".join(f"  {ln.rstrip()}" for ln in lines[1:])
+            entry = f"- {time_str} {lines[0].strip()}\n{cont}"
 
     existing = ""
     if target_path.exists():
@@ -54,21 +60,28 @@ def append_quick_note(
     chunks: list[str] = []
     if not existing.strip():
         if is_daily_template:
-            chunks.append(f"# {date_str}\n\n")
+            if fmt == "heading":
+                chunks.append("\n")
+            else:
+                chunks.append(f"# {date_str}\n\n")
         else:
             chunks.append("# Hey Note 速记收件箱\n\n")
-            chunks.append(f"## {date_str}\n\n")
+            if fmt != "heading":
+                chunks.append(f"## {date_str}\n\n")
     else:
         chunks.append(existing)
         if not existing.endswith("\n"):
             chunks.append("\n")
-        if not is_daily_template:
+        if fmt == "heading":
+            if not existing.endswith("\n\n"):
+                chunks.append("\n")
+        elif not is_daily_template:
             heading = f"## {date_str}"
             if not any(line.strip() == heading for line in existing.splitlines()):
                 if not existing.endswith("\n\n"):
                     chunks.append("\n")
                 chunks.append(f"{heading}\n\n")
 
-    chunks.append(f"{bullet}\n")
+    chunks.append(f"{entry}\n")
     target_path.write_text("".join(chunks), encoding="utf-8")
-    return target_path, bullet, is_custom
+    return target_path, entry, is_custom

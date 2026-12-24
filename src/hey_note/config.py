@@ -117,6 +117,7 @@ class Settings:
     vocabulary_path: Path | None = None
     obsidian_inbox_path: str = ""
     obsidian_quick_note_polish: bool = False
+    obsidian_note_format: str = "bullet"
 
     # Extensible app launch aliases: canonical app name -> spoken aliases
     app_aliases: dict[str, tuple[str, ...]] = field(
@@ -161,6 +162,9 @@ class Settings:
         raw_vocab_path = os.environ.get("VOCABULARY_PATH", "").strip()
         vocab_path = Path(raw_vocab_path).expanduser() if raw_vocab_path else None
 
+        raw_note_fmt = os.environ.get("OBSIDIAN_NOTE_FORMAT", "bullet").strip().lower()
+        note_fmt = raw_note_fmt if raw_note_fmt in ("bullet", "heading") else "bullet"
+
         return cls(
             vad_threshold=_env_float("VAD_THRESHOLD", 0.55),
             vad_min_silence_sec=_env_float("VAD_MIN_SILENCE_SEC", 0.85),
@@ -199,4 +203,5 @@ class Settings:
             vocabulary_path=vocab_path,
             obsidian_inbox_path=os.environ.get("OBSIDIAN_INBOX_PATH", "").strip(),
             obsidian_quick_note_polish=_env_bool("OBSIDIAN_QUICK_NOTE_POLISH", False),
+            obsidian_note_format=note_fmt,
         )

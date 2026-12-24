@@ -297,6 +297,16 @@ def test_polish_and_obsidian(tmp_dir: Path) -> None:
     assert bd == "- 09:05 每日速记"
     daily_text = pd.read_text(encoding="utf-8")
     assert daily_text.startswith("# 2026-12-24\n\n- 09:05 每日速记\n")
+
+    # Heading format for daily notes (matches '## HH:MM:SS\n\n<content>')
+    heading_tpl = str(tmp_dir / "heading-{date}.md")
+    ph1, eh1, ch1 = append_quick_note("第一条想法", heading_tpl, now=t1, note_format="heading")
+    ph2, eh2, ch2 = append_quick_note("第二条想法", heading_tpl, now=t2, note_format="heading")
+    assert ph1 == tmp_dir / "heading-2026-12-24.md" and ph2 == ph1 and ch1 is True and ch2 is True
+    assert eh1 == "## 09:05:00\n\n第一条想法"
+    assert eh2 == "## 14:30:00\n\n第二条想法"
+    heading_text = ph1.read_text(encoding="utf-8")
+    assert heading_text == "\n## 09:05:00\n\n第一条想法\n\n## 14:30:00\n\n第二条想法\n"
     print("[PASS] Polish/Vocabulary/ObsidianNote: scene routing, safe replacements, and note append OK")
 
 
