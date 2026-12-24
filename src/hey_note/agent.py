@@ -35,6 +35,13 @@ _ONESHOT_DICTATION_SEND_RE = re.compile(
     r"^\s*(?:请帮我|帮我|给我|请)?(?:(?:在|往|到)(?:当前的?)?(?:这个)?(?:的)?(?:终端|输入框|对话框|聊天框|窗口|这里)(?:里|中)?)?"
     r"(?:语音输入|输入一下|输一下|输入|打字).*(?:然后|并|并且)(?:点击)?(?:发送|发出去|回车)[\s,，。.!！]*$"
 )
+_DEEP_THINK_RE = re.compile(
+    r"(?:认真想想|认真想一下|仔细想想|仔细想一下|深度思考|仔细分析|好好分析|深度分析|深入分析|认真评估)"
+)
+
+
+def _wants_deep_thinking(user_text: str) -> bool:
+    return bool(_DEEP_THINK_RE.search(user_text))
 _CONFIRM_RE = re.compile(
     r"^(?:确认|确定|好的|好|行|是的|对|可以|没问题|执行|执行吧|继续|同意|yes|confirm|ok|goahead)$",
     re.IGNORECASE,
@@ -91,6 +98,7 @@ class TurnOutcome:
     total_ms: int = 0
     did_open_app: bool = False
     next_mode: str = ""  # "" | "note" | "dictate"
+    used_deep_thinking: bool = False
 
 
 class ConversationEngine:
@@ -136,6 +144,8 @@ class ConversationEngine:
         outcome = TurnOutcome()
         self._brain.append_user_message(user_text)
         multistep_hint = _looks_multistep(user_text)
+        deep_think = _wants_deep_thinking(user_text)
+        outcome.used_deep_thinking = deep_think
         working_done_event: threading.Event | None = None
         working_cue_fired = False
 
@@ -191,18 +201,27 @@ class ConversationEngine:
                 outcome.interrupted = True
                 break
 
+            use_thinking_now = round_idx == 0 and deep_think and not did_nudge_tool
+            if use_thinking_now and not working_cue_fired and on_working_cue is not None:
+                working_cue_fired = True
+                working_done_event = on_working_cue()
+
+            if did_nudge_tool:
+                extra_note = "请立刻直接发起所需工具的 tool_calls（如 enter_dictation_mode / enter_note_mode / read_selection），不要只用普通文字回复。"
+            elif use_thinking_now:
+                extra_note = "本轮已开启深度思考：请先直给结论，再用 2 到 3 句简洁口语给出核心理由或取舍建议，禁 Markdown。"
+            else:
+                extra_note = ""
+
             state = StreamTurnState()
             gen = self._brain.stream_with_tools(
                 cancel_event=cancel_event,
                 chunk_mode=chunk_mode,
                 enable_tools=True,
                 state=state,
-                extra_system_note=(
-                    "请立刻直接发起所需工具的 tool_calls（如 enter_dictation_mode / enter_note_mode / read_selection），不要只用普通文字回复。"
-                    if did_nudge_tool
-                    else ""
-                ),
+                extra_system_note=extra_note,
                 tool_choice="required" if did_nudge_tool else None,
+                enable_thinking=use_thinking_now,
             )
 
             first_piece = next(gen, None)

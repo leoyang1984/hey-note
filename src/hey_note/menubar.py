@@ -38,6 +38,7 @@ from .config import PROJECT_ROOT, Settings
 from .hotkeys import GlobalHotkeyManager
 from .hud import FloatingCapsuleHUD
 from .input_injector import is_accessibility_trusted, open_accessibility_settings
+from .memory import resolve_memory_path
 from .obsidian_note import resolve_note_path
 
 STATE_SYMBOLS = {
@@ -237,8 +238,14 @@ class HeyNoteMenuBarController(NSObject):
         self.open_inbox_item.setTarget_(self)
         self.menu.addItem_(self.open_inbox_item)
 
+        self.edit_memory_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "编辑个人记忆（memory.md）", "onEditMemory:", ""
+        )
+        self.edit_memory_item.setTarget_(self)
+        self.menu.addItem_(self.edit_memory_item)
+
         self.reload_tools_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "重载工具配置（custom_tools.json）", "onReloadTools:", ""
+            "重载配置（工具与个人记忆）", "onReloadTools:", ""
         )
         self.reload_tools_item.setTarget_(self)
         self.menu.addItem_(self.reload_tools_item)
@@ -467,6 +474,28 @@ class HeyNoteMenuBarController(NSObject):
             self._update_activity_ui(f"已打开 {target_path.name}")
         except OSError as exc:
             self._update_activity_ui(f"打开速记文件失败: {exc}")
+
+    def onEditMemory_(self, sender) -> None:
+        mem_path = resolve_memory_path(
+            configured_path=self.settings.memory_path,
+            project_root=PROJECT_ROOT,
+        )
+        try:
+            mem_path.parent.mkdir(parents=True, exist_ok=True)
+            if not mem_path.exists():
+                example_path = PROJECT_ROOT / "memory.example.md"
+                if example_path.is_file():
+                    mem_path.write_text(example_path.read_text(encoding="utf-8"), encoding="utf-8")
+                else:
+                    mem_path.write_text("# 个人记忆（供露西参考）\n", encoding="utf-8")
+            subprocess.Popen(
+                ["open", str(mem_path)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self._update_activity_ui(f"已打开 {mem_path.name}")
+        except OSError as exc:
+            self._update_activity_ui(f"打开个人记忆失败: {exc}")
 
     def onReloadTools_(self, sender) -> None:
         if self.daemon is not None:

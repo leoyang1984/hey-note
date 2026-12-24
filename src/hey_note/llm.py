@@ -29,8 +29,12 @@ _BASE_SYSTEM_PROMPT = (
 def build_system_prompt(
     domain_vocab: str = "",
     capabilities_text: str = "",
+    personal_memory: str = "",
 ) -> str:
     prompt = _BASE_SYSTEM_PROMPT
+    mem = personal_memory.strip()
+    if mem:
+        prompt += f"\n\n【用户个人记忆（长期有效，回答与记笔记时自然遵循）】\n{mem}"
     caps = capabilities_text.strip()
     if caps:
         prompt += f"\n\n【当前已注册工具与真实能力边界】\n{caps}"
@@ -97,6 +101,7 @@ class DeepSeekBrain:
         domain_vocab: str = "",
         tools_schema: list[dict[str, Any]] | None = None,
         capabilities_text: str = "",
+        personal_memory: str = "",
     ) -> None:
         self._api_key = api_key
         self._model = model
@@ -106,7 +111,11 @@ class DeepSeekBrain:
         self._tools_schema = (
             list(tools_schema) if tools_schema is not None else list(HEY_NOTE_TOOLS)
         )
-        self._system_prompt = build_system_prompt(domain_vocab, capabilities_text)
+        self._system_prompt = build_system_prompt(
+            domain_vocab,
+            capabilities_text,
+            personal_memory=personal_memory,
+        )
         self._history: list[dict[str, Any]] = []
         self._client = httpx.Client(
             timeout=httpx.Timeout(connect=10.0, read=45.0, write=10.0, pool=10.0),
@@ -133,10 +142,15 @@ class DeepSeekBrain:
         tools_schema: list[dict[str, Any]],
         capabilities_text: str,
         domain_vocab: str = "",
+        personal_memory: str = "",
     ) -> None:
-        """Hot-reload tool schemas and dynamic capability boundaries."""
+        """Hot-reload tool schemas, dynamic capability boundaries, and personal memory."""
         self._tools_schema = list(tools_schema)
-        self._system_prompt = build_system_prompt(domain_vocab, capabilities_text)
+        self._system_prompt = build_system_prompt(
+            domain_vocab,
+            capabilities_text,
+            personal_memory=personal_memory,
+        )
 
     def _trim_history(self) -> None:
         """Trim oldest messages while never leaving orphaned 'tool' or 'assistant' messages at index 0."""
@@ -214,6 +228,7 @@ class DeepSeekBrain:
         state: StreamTurnState | None = None,
         extra_system_note: str = "",
         tool_choice: str | None = None,
+        enable_thinking: bool = False,
     ) -> Iterator[str]:
         """Stream from current self._history with native tool calling support.
 
@@ -235,15 +250,18 @@ class DeepSeekBrain:
             "model": self._model,
             "messages": messages,
             "stream": True,
-            "temperature": 0.45,
-            "max_tokens": 300,
+            "max_tokens": 1500 if enable_thinking else 300,
         }
+        if enable_thinking:
+            payload["thinking"] = {"type": "enabled"}
+        else:
+            payload["temperature"] = 0.45
+            if self._disable_thinking:
+                payload["thinking"] = {"type": "disabled"}
         if enable_tools and self._tools_schema:
             payload["tools"] = self._tools_schema
             if tool_choice:
                 payload["tool_choice"] = tool_choice
-        if self._disable_thinking:
-            payload["thinking"] = {"type": "disabled"}
 
         buf = ""
         emitted_first = False

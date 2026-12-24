@@ -11,7 +11,7 @@ import time
 
 import numpy as np
 
-from .agent import ConversationEngine
+from .agent import ConversationEngine, _wants_deep_thinking
 from .audio_bridge import BaseAudioIO, create_audio_io
 from .config import Settings
 from .extensions import ExtensionLoadReport, load_extensions_into_registry
@@ -21,6 +21,7 @@ from .input_injector import (
     read_selected_text,
 )
 from .llm import DeepSeekBrain
+from .memory import load_personal_memory
 from .obsidian_note import (
     append_quick_note,
     read_today_notes,
@@ -144,6 +145,10 @@ class HeyNoteDaemon:
         print("[Init] 正在加载 SenseVoice-small 本地识别模型...")
         self.stt = SenseVoiceSTT(stt_dir=settings.stt_dir, num_threads=4)
         self.vocab = VocabularyStore(settings.vocabulary_path)
+        self.personal_memory, self.memory_path, self.memory_truncated = load_personal_memory(
+            configured_path=settings.memory_path,
+            project_root=settings.project_root,
+        )
 
         self.registry = self._build_registry()
         self._ext_report = load_extensions_into_registry(
@@ -160,6 +165,7 @@ class HeyNoteDaemon:
                 domain_vocab=self.vocab.domain_vocabulary_str(),
                 tools_schema=self.registry.openai_schemas(),
                 capabilities_text=self.registry.describe_capabilities(),
+                personal_memory=self.personal_memory,
             )
             if settings.has_deepseek_key
             else None
@@ -835,6 +841,10 @@ class HeyNoteDaemon:
         )
         self.registry = new_registry
         self._ext_report = report
+        self.personal_memory, self.memory_path, self.memory_truncated = load_personal_memory(
+            configured_path=self.settings.memory_path,
+            project_root=self.settings.project_root,
+        )
         if self.agent is not None:
             self.agent.set_registry(new_registry)
         if self.brain is not None:
@@ -842,11 +852,12 @@ class HeyNoteDaemon:
                 tools_schema=new_registry.openai_schemas(),
                 capabilities_text=new_registry.describe_capabilities(),
                 domain_vocab=self.vocab.domain_vocabulary_str(),
+                personal_memory=self.personal_memory,
             )
         custom_n = len(report.loaded_custom)
         mcp_n = len(report.loaded_mcp)
         err_n = len(report.errors)
-        msg = f"已重载工具：内置+扩展共 {len(new_registry.names())} 个"
+        msg = f"已重载：工具 {len(new_registry.names())} 个 · 记忆 {len(self.personal_memory)} 字"
         if err_n:
             msg += f"（{err_n} 项跳过）"
         print(f"[Extensions] {msg} custom={custom_n} mcp={mcp_n} errors={report.errors}", flush=True)
@@ -1182,6 +1193,8 @@ class HeyNoteDaemon:
                 return done
 
             try:
+                if _wants_deep_thinking(cleaned):
+                    self._emit_state(STATE_THINKING, "深度思考中…")
                 outcome = self.agent.handle_turn(
                     user_text=cleaned,
                     cancel_event=self.cancel_event,
@@ -1197,6 +1210,11 @@ class HeyNoteDaemon:
                 if bidi_session is not None:
                     bidi_session.close()
 
+            if outcome.used_deep_thinking:
+                print(
+                    f"[DeepThink] 本轮已启用按需深度思考 (LLM首块={outcome.llm_first_ms}ms)",
+                    flush=True,
+                )
             spoken = outcome.spoken_text
             interrupted = outcome.interrupted
             if spoken:
@@ -1429,6 +1447,11 @@ class HeyNoteDaemon:
         wake_mode = "多变体 KWS + 双语 SenseVoice 兜底" if self.settings.enable_bilingual_wake_fallback else "多变体 KWS"
         print(f"  唤醒模式: {wake_mode}")
         print(f"  自主规划工具: {len(self.registry.names())} 个已注册（扩展: {ext_n}, MCP: {mcp_n}）")
+        if self.personal_memory:
+            trunc_lbl = "，已截断" if self.memory_truncated else ""
+            print(f"  个人记忆: {self.memory_path.name} ({len(self.personal_memory)} 字{trunc_lbl})")
+        else:
+            print("  个人记忆: 未配置")
         if self._ext_report.errors:
             print(f"  扩展加载告警: {self._ext_report.errors}")
         print("=" * 56)

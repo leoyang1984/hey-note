@@ -120,6 +120,7 @@ class Settings:
     obsidian_quick_note_polish: bool = True
     obsidian_note_format: str = "bullet"
     custom_tools_path: Path | None = None
+    memory_path: Path | None = None
 
     # Extensible app launch aliases: canonical app name -> spoken aliases
     app_aliases: dict[str, tuple[str, ...]] = field(
@@ -165,6 +166,8 @@ class Settings:
         vocab_path = Path(raw_vocab_path).expanduser() if raw_vocab_path else None
         raw_custom_tools_path = os.environ.get("CUSTOM_TOOLS_PATH", "").strip()
         custom_tools_path = Path(raw_custom_tools_path).expanduser() if raw_custom_tools_path else None
+        raw_memory_path = os.environ.get("MEMORY_PATH", "").strip()
+        memory_path = Path(raw_memory_path).expanduser() if raw_memory_path else None
 
         raw_note_fmt = os.environ.get("OBSIDIAN_NOTE_FORMAT", "bullet").strip().lower()
         note_fmt = raw_note_fmt if raw_note_fmt in ("bullet", "heading") else "bullet"
@@ -210,4 +213,5 @@ class Settings:
             obsidian_quick_note_polish=_env_bool("OBSIDIAN_QUICK_NOTE_POLISH", True),
             obsidian_note_format=note_fmt,
             custom_tools_path=custom_tools_path,
+            memory_path=memory_path,
         )

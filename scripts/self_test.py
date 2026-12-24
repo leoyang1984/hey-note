@@ -615,6 +615,28 @@ def test_polish_and_obsidian(tmp_dir: Path) -> None:
     assert b._history and b._history[0]["role"] == "user"
     b.close()
 
+    # Personal memory loader & prompt injection + on-demand deep-thinking trigger
+    from hey_note.agent import _wants_deep_thinking
+    from hey_note.llm import build_system_prompt
+    from hey_note.memory import load_personal_memory
+
+    mem_missing, _, trunc_missing = load_personal_memory(tmp_dir / "no_mem.md", project_root=tmp_dir)
+    assert mem_missing == "" and trunc_missing is False
+    mem_file = tmp_dir / "mem.md"
+    mem_file.write_text("# 记忆\n偏好：简洁直给。", encoding="utf-8")
+    mem_ok, _, trunc_ok = load_personal_memory(mem_file, project_root=tmp_dir, max_chars=200)
+    assert "简洁直给" in mem_ok and trunc_ok is False
+    big_mem = tmp_dir / "big_mem.md"
+    big_mem.write_text(("第一行内容\n" * 40).strip(), encoding="utf-8")
+    mem_cut, _, trunc_big = load_personal_memory(big_mem, project_root=tmp_dir, max_chars=60)
+    assert trunc_big is True and 0 < len(mem_cut) <= 60
+    assert "测试记忆" in build_system_prompt(personal_memory="测试记忆")
+    assert _wants_deep_thinking("认真想想这个方案值不值得做") is True
+    assert _wants_deep_thinking("仔细分析一下要不要买新电脑") is True
+    assert _wants_deep_thinking("深度思考一下") is True
+    assert _wants_deep_thinking("现在几点了") is False
+    assert _wants_deep_thinking("帮我打开 Obsidian") is False
+
     print("[PASS] Polish/Vocabulary/ObsidianNote/Tools: scene routing, volume guard, safe tool memory OK")
 
 
