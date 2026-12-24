@@ -35,6 +35,9 @@ DEFAULT_APP_ALIASES: dict[str, tuple[str, ...]] = {
         "欧布西迪安",
         "黑曜石",
         "笔记软件",
+        "c点儿",
+        "c地儿",
+        "西点儿",
     ),
     "ChatGPT": (
         "chatgpt",
@@ -108,6 +111,13 @@ class Settings:
     deepseek_model: str = DEFAULT_DEEPSEEK_MODEL
     deepseek_disable_thinking: bool = True
 
+    # Phase 2: dictation polishing, vocabulary, and Obsidian quick notes
+    dictation_polish_enabled: bool = True
+    dictation_polish_min_chars: int = 8
+    vocabulary_path: Path | None = None
+    obsidian_inbox_path: str = ""
+    obsidian_quick_note_polish: bool = False
+
     # Extensible app launch aliases: canonical app name -> spoken aliases
     app_aliases: dict[str, tuple[str, ...]] = field(
         default_factory=lambda: dict(DEFAULT_APP_ALIASES)
@@ -138,6 +148,18 @@ class Settings:
             if not raw:
                 return default
             return raw not in ("0", "false", "no", "off")
+
+        def _env_int(name: str, default: int) -> int:
+            raw = os.environ.get(name, "").strip()
+            if not raw:
+                return default
+            try:
+                return int(raw)
+            except ValueError:
+                return default
+
+        raw_vocab_path = os.environ.get("VOCABULARY_PATH", "").strip()
+        vocab_path = Path(raw_vocab_path).expanduser() if raw_vocab_path else None
 
         return cls(
             vad_threshold=_env_float("VAD_THRESHOLD", 0.55),
@@ -172,4 +194,9 @@ class Settings:
                 os.environ.get("DEEPSEEK_DISABLE_THINKING", "true").strip().lower()
                 not in ("0", "false", "no")
             ),
+            dictation_polish_enabled=_env_bool("DICTATION_POLISH_ENABLED", True),
+            dictation_polish_min_chars=max(1, _env_int("DICTATION_POLISH_MIN_CHARS", 8)),
+            vocabulary_path=vocab_path,
+            obsidian_inbox_path=os.environ.get("OBSIDIAN_INBOX_PATH", "").strip(),
+            obsidian_quick_note_polish=_env_bool("OBSIDIAN_QUICK_NOTE_POLISH", False),
         )

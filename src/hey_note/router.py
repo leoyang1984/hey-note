@@ -113,10 +113,32 @@ _DICTATE_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
+_QUICK_NOTE_MODE_EXACT = {
+    "速记",
+    "语音速记",
+    "记一条笔记",
+    "记笔记",
+    "记灵感",
+    "记录灵感",
+    "quicknote",
+}
+
+_QUICK_NOTE_PREFIX_RE = re.compile(
+    r"^\s*(?:帮我|请帮我|给我)?"
+    r"(?:记一条笔记|记一条灵感|记一条|语音速记|速记一下|速记|帮我记一下|记一下|记录灵感|记灵感|存到笔记|存进笔记|写进笔记|quick\s*note|note\s+down)"
+    r"[\s,，:：、]*(.+)$",
+    re.IGNORECASE,
+)
+
+_SELECTION_REF_RE = re.compile(
+    r"(?:我?选中的|我?划选的|我?高亮的|选的这(?:个|段|句|些|行|块|词|字)|所选(?:文本|内容|文字|词)|selected\s+(?:text|word|words|code|passage)|this\s+selection)",
+    re.IGNORECASE,
+)
+
 
 @dataclass(frozen=True)
 class LocalIntent:
-    kind: str  # "open_app" | "sleep" | "clear_memory" | "dictate_mode" | "type_text" | "send_now" | "none"
+    kind: str  # "open_app" | "sleep" | "clear_memory" | "dictate_mode" | "type_text" | "send_now" | "quick_note" | "quick_note_mode" | "ask_selection" | "none"
     target: str = ""
     reply_text: str = ""
     auto_send: bool = False
@@ -193,6 +215,18 @@ def match_intent(
             if compact == phrase or compact.startswith(phrase) or compact.endswith(phrase):
                 return LocalIntent(kind="sleep")
 
+    # Quick-note mode trigger (exact short command)
+    if compact in _QUICK_NOTE_MODE_EXACT:
+        return LocalIntent(kind="quick_note_mode")
+
+    # One-shot quick note into Obsidian ("速记 明天记得买牛奶" / "记一条笔记 ...")
+    note_match = _QUICK_NOTE_PREFIX_RE.match(stripped)
+    if note_match:
+        raw_body = note_match.group(1).strip()
+        if not _compact(raw_body):
+            return LocalIntent(kind="quick_note_mode")
+        return LocalIntent(kind="quick_note", target=raw_body)
+
     # One-shot dictation with inline text ("帮我输入 明天开会 并发送")
     dict_match = _DICTATE_PREFIX_RE.match(stripped)
     if dict_match:
@@ -206,6 +240,10 @@ def match_intent(
         if auto_send:
             return LocalIntent(kind="send_now", auto_send=True)
         return LocalIntent(kind="dictate_mode")
+
+    # Selection-context Q&A ("我选中的这个词怎么读" / "解释一下我选中的")
+    if _SELECTION_REF_RE.search(stripped):
+        return LocalIntent(kind="ask_selection", target=stripped)
 
     # Open app check (exact/substring match first, then fuzzy phonetic fallback)
     has_open_verb = any(v in compact for v in _OPEN_VERBS)

@@ -58,6 +58,8 @@ def test_router() -> None:
         ("打开opidia。", "open_app", "Obsidian"),
         ("打开opidian。", "open_app", "Obsidian"),
         ("打开 obisdian", "open_app", "Obsidian"),
+        ("打开C点儿", "open_app", "Obsidian"),
+        ("打开西点儿", "open_app", "Obsidian"),
         ("帮我打开 anti gravity", "open_app", "Antigravity"),
         ("打开窗户", "none", ""),
         ("open ob", "open_app", "Obsidian"),
@@ -98,9 +100,29 @@ def test_router() -> None:
         )
     assert split_trailing_send("明天见，然后发送。") == ("明天见", True)
     assert split_trailing_send("你好世界") == ("你好世界", False)
+
+    phase2_cases = [
+        ("速记 明天记得给客户回电话", "quick_note", "明天记得给客户回电话"),
+        ("记一条笔记 下午整理周报", "quick_note", "下午整理周报"),
+        ("帮我记一下 买咖啡豆", "quick_note", "买咖啡豆"),
+        ("速记", "quick_note_mode", ""),
+        ("记笔记", "quick_note_mode", ""),
+        ("我选中的这个词怎么读", "ask_selection", "我选中的这个词怎么读"),
+        ("解释一下我选中的这段", "ask_selection", "解释一下我选中的这段"),
+        ("翻译所选内容", "ask_selection", "翻译所选内容"),
+        ("帮我输入 选中的方案", "type_text", "选中的方案"),
+    ]
+    for text, exp_kind, exp_target in phase2_cases:
+        got = match_intent(text)
+        assert got.kind == exp_kind and got.target == exp_target, (
+            f"Phase2 router mismatch for {text!r}: expected ({exp_kind}, {exp_target!r}), "
+            f"got ({got.kind}, {got.target!r})"
+        )
+
     print(
         f"[PASS] Router: {len(cases)}/{len(cases)} base + "
-        f"{len(dictation_cases)}/{len(dictation_cases)} dictation + 3/3 action tags matched"
+        f"{len(dictation_cases)}/{len(dictation_cases)} dictation + "
+        f"{len(phase2_cases)}/{len(phase2_cases)} phase2 + 3/3 action tags matched"
     )
 
 
@@ -224,6 +246,60 @@ def test_vad_and_stt(settings: Settings, tmp_dir: Path) -> None:
     print(f"[PASS] SenseVoice STT -> router open_app(Obsidian) in {ms}ms")
 
 
+def test_polish_and_obsidian(tmp_dir: Path) -> None:
+    from datetime import datetime
+    from hey_note.obsidian_note import append_quick_note
+    from hey_note.polish import DictationPolisher, VocabularyStore, detect_scene
+
+    assert detect_scene("WeChat") == "chat"
+    assert detect_scene("微信") == "chat"
+    assert detect_scene("Obsidian") == "notes"
+    assert detect_scene("Antigravity") == "code"
+    assert detect_scene("ChatGPT") == "code"
+    assert detect_scene("Finder") == "general"
+
+    vocab_file = tmp_dir / "vocab.json"
+    vocab_file.write_text(
+        '{"version":6,"status":"vocabulary","entries":['
+        '{"term":"Obsidian","sounds_like":["C点儿","西点儿"]},'
+        '{"term":"skill","sounds_like":["Scale"]}]}',
+        encoding="utf-8",
+    )
+    vocab = VocabularyStore(vocab_file)
+    assert vocab.apply_local_replacements("打开西点儿记一下") == "打开Obsidian记一下"
+    # Pure ASCII alias ("Scale") must NOT be replaced blindly to prevent over-triggering
+    assert vocab.apply_local_replacements("Large Scale test") == "Large Scale test"
+
+    polisher = DictationPolisher(vocab=vocab, brain=None, min_chars=8)
+    out_chat, meta_chat = polisher.polish("好的收到。", app_name="WeChat", enabled=True)
+    assert out_chat == "好的收到" and meta_chat["used_llm"] is False and meta_chat["scene"] == "chat"
+    out_note, meta_note = polisher.polish("C点儿很好用。", app_name="Obsidian", enabled=False)
+    assert out_note == "Obsidian很好用。" and meta_note["used_llm"] is False and meta_note["scene"] == "notes"
+    assert polisher.count_content_chars("你好，世界！") == 4
+
+    # Single inbox file: date heading created once and deduplicated
+    inbox = tmp_dir / "inbox.md"
+    t1 = datetime(2026, 12, 24, 9, 5)
+    t2 = datetime(2026, 12, 24, 14, 30)
+    p1, b1, c1 = append_quick_note("第一条灵感", str(inbox), now=t1)
+    p2, b2, c2 = append_quick_note("第二条灵感\n补充细节", str(inbox), now=t2)
+    assert p1 == inbox and p2 == inbox and c1 is True and c2 is True
+    assert b1 == "- 09:05 第一条灵感"
+    assert b2 == "- 14:30 第二条灵感\n  补充细节"
+    content = inbox.read_text(encoding="utf-8")
+    assert content.count("## 2026-12-24") == 1
+    assert "- 09:05 第一条灵感\n- 14:30 第二条灵感\n  补充细节\n" in content
+
+    # Daily note template: {date} substituted cleanly
+    daily_tpl = str(tmp_dir / "daily-{date}.md")
+    pd, bd, cd = append_quick_note("每日速记", daily_tpl, now=t1)
+    assert pd == tmp_dir / "daily-2026-12-24.md" and cd is True
+    assert bd == "- 09:05 每日速记"
+    daily_text = pd.read_text(encoding="utf-8")
+    assert daily_text.startswith("# 2026-12-24\n\n- 09:05 每日速记\n")
+    print("[PASS] Polish/Vocabulary/ObsidianNote: scene routing, safe replacements, and note append OK")
+
+
 def main() -> int:
     settings = Settings.from_env()
     tmp_dir = PROJECT_ROOT / ".tmp_selftest"
@@ -231,6 +307,7 @@ def main() -> int:
     try:
         test_router()
         test_macos_menubar_symbols()
+        test_polish_and_obsidian(tmp_dir)
         test_aec_bridge()
         test_kws(settings, tmp_dir)
         test_vad_and_stt(settings, tmp_dir)

@@ -13,8 +13,14 @@ import numpy as np
 
 from .audio_bridge import BaseAudioIO, create_audio_io
 from .config import Settings
-from .input_injector import paste_text_and_maybe_send, press_send_key
+from .input_injector import (
+    paste_text_and_maybe_send,
+    press_send_key,
+    read_selected_text,
+)
 from .llm import DeepSeekBrain
+from .obsidian_note import append_quick_note
+from .polish import DictationPolisher, VocabularyStore, get_frontmost_app_name
 from .router import (
     execute_open_app,
     extract_open_action,
@@ -30,6 +36,7 @@ from .wake_vad import UtteranceCollector, WakeWordDetector
 STATE_IDLE = "IDLE"
 STATE_LISTENING = "LISTENING"
 STATE_DICTATING = "DICTATING"
+STATE_NOTE_CAPTURING = "NOTE_CAPTURING"
 STATE_THINKING = "THINKING"
 STATE_SPEAKING = "SPEAKING"
 STATE_MUTED = "MUTED"
@@ -38,6 +45,7 @@ _STATE_LABELS = {
     STATE_IDLE: '待机 · 等待 "hey note"',
     STATE_LISTENING: "正在听你说…",
     STATE_DICTATING: "语音输入中…（说完自动上屏）",
+    STATE_NOTE_CAPTURING: "语音速记中…（说完自动存入 Obsidian）",
     STATE_THINKING: "思考中…",
     STATE_SPEAKING: "播报中…",
     STATE_MUTED: "已暂停语音唤醒",
@@ -63,6 +71,7 @@ class HeyNoteDaemon:
         self.muted = False
         self.use_cmd_enter = False
         self.direct_barge_in_enabled = True
+        self.dictation_polish_enabled = settings.dictation_polish_enabled
         self.followup_mode = False
         self._turn_id = 0
         self._speaking_started_at = 0.0
@@ -126,6 +135,12 @@ class HeyNoteDaemon:
             )
             if settings.has_doubao_key
             else None
+        )
+        self.vocab = VocabularyStore(settings.vocabulary_path)
+        self.polisher = DictationPolisher(
+            vocab=self.vocab,
+            brain=self.brain,
+            min_chars=settings.dictation_polish_min_chars,
         )
 
     @property
@@ -288,6 +303,15 @@ class HeyNoteDaemon:
         print("[State] 语音输入模式已开启，请说话（说完自动粘贴；结尾说“并发送”可直接发送）...")
         self._emit_activity("等待语音输入…")
 
+    def _start_note_capturing(self) -> None:
+        self._next_turn_id()
+        self.followup_mode = False
+        self.wake.reset()
+        self.dictate_vad.reset()
+        self._set_state(STATE_NOTE_CAPTURING)
+        print("[State] 语音速记模式已开启，请说话（说完自动写入 Obsidian 速记文件）...")
+        self._emit_activity("等待语音速记…")
+
     def _trigger_barge_in(
         self,
         reason: str,
@@ -351,21 +375,39 @@ class HeyNoteDaemon:
                 self._set_state_for_turn(turn_id, STATE_IDLE)
             return
 
-        ok, reason = paste_text_and_maybe_send(
+        app_name = get_frontmost_app_name()
+        needs_llm_polish = (
+            self.dictation_polish_enabled
+            and self.brain is not None
+            and self.polisher.count_content_chars(body) >= self.settings.dictation_polish_min_chars
+        )
+        if needs_llm_polish:
+            self._emit_state(STATE_THINKING, "正在润色文本…")
+        final_body, meta = self.polisher.polish(
             body,
+            app_name=app_name,
+            enabled=self.dictation_polish_enabled,
+        )
+        if meta.get("used_llm") or final_body != body.strip():
+            print(
+                f"[Polish | app={app_name or 'unknown'} | scene={meta.get('scene')} | "
+                f"llm={meta.get('used_llm')} | {meta.get('ms')}ms] {body!r} -> {final_body!r}"
+            )
+        ok, reason = paste_text_and_maybe_send(
+            final_body,
             send=auto_send,
             use_cmd_enter=self.use_cmd_enter,
         )
         if ok:
-            snippet = body if len(body) <= 22 else body[:22] + "…"
+            snippet = final_body if len(final_body) <= 22 else final_body[:22] + "…"
             if auto_send:
-                print(f"[Input] 已输入并发送: {body}")
+                print(f"[Input] 已输入并发送: {final_body}")
                 self._emit_activity(f"已发送：{snippet}")
                 self._emit_toast("已输入并发送")
                 play_done()
                 self._set_state_for_turn(turn_id, STATE_IDLE)
             else:
-                print(f"[Input] 已输入: {body}（8秒内说“发送”即可发出）")
+                print(f"[Input] 已输入: {final_body}（8秒内说“发送”即可发出）")
                 self._emit_activity(f"已输入：{snippet}")
                 self._emit_toast("已输入（说“发送”可发出）")
                 play_done()
@@ -387,6 +429,67 @@ class HeyNoteDaemon:
             self._emit_activity(f"输入失败: {reason}")
             play_sleep()
             self._set_state_for_turn(turn_id, STATE_IDLE)
+
+    def _save_quick_note(self, turn_id: int, raw_text: str) -> None:
+        if not self._is_turn_active(turn_id):
+            return
+        try:
+            final_text, meta = self.polisher.polish(
+                raw_text,
+                enabled=self.settings.obsidian_quick_note_polish,
+                force_scene="notes",
+            )
+            if meta.get("used_llm") or final_text != raw_text.strip():
+                print(
+                    f"[NotePolish | llm={meta.get('used_llm')} | {meta.get('ms')}ms] "
+                    f"{raw_text!r} -> {final_text!r}"
+                )
+            path, bullet, is_custom = append_quick_note(
+                final_text,
+                configured_path=self.settings.obsidian_inbox_path,
+            )
+            toast_label = "已速记到 Obsidian" if is_custom else "已速记到 HeyNote-Inbox.md"
+            snippet = final_text if len(final_text) <= 22 else final_text[:22] + "…"
+            print(f"[Note] 已速记到 {path}: {bullet}")
+            self._emit_activity(f"已速记：{snippet}")
+            self._emit_toast(toast_label)
+            play_done()
+            self._set_state_for_turn(turn_id, STATE_IDLE)
+        except Exception as exc:
+            print(f"[Error] 速记写入失败: {exc}")
+            self._emit_activity(f"速记失败: {exc}")
+            self._emit_toast("速记写入失败")
+            play_sleep()
+            self._set_state_for_turn(turn_id, STATE_IDLE)
+
+    def _handle_quick_note_capture(self, audio: np.ndarray, turn_id: int) -> None:
+        if not self._is_turn_active(turn_id):
+            return
+        try:
+            text, stt_ms = self.stt.transcribe(audio, self.settings.sample_rate)
+            cleaned = strip_wake_prefix(text)
+            if not self._is_turn_active(turn_id):
+                return
+            if not cleaned:
+                print(f"[Note | {stt_ms}ms] (空内容，回到待机)")
+                self._emit_activity("未识别到速记内容")
+                self._set_state_for_turn(turn_id, STATE_IDLE)
+                return
+            print(f"[Note | {stt_ms}ms] {cleaned}")
+            intent = match_intent(cleaned, self.settings.app_aliases)
+            if intent.kind == "sleep":
+                print("[Note] 已取消速记")
+                self._emit_activity("已取消语音速记")
+                play_sleep()
+                self._set_state_for_turn(turn_id, STATE_IDLE)
+                return
+            body = intent.target if intent.kind == "quick_note" and intent.target else cleaned
+            self._save_quick_note(turn_id, body)
+        except Exception as exc:
+            print(f"[Error] 语音速记出错: {exc}")
+            if self._is_turn_active(turn_id):
+                play_sleep()
+                self._set_state_for_turn(turn_id, STATE_IDLE)
 
     def _handle_dictation(self, audio: np.ndarray, turn_id: int) -> None:
         if not self._is_turn_active(turn_id):
@@ -469,6 +572,16 @@ class HeyNoteDaemon:
                 self._set_state_for_turn(turn_id, STATE_IDLE)
                 return
 
+            if intent.kind == "quick_note_mode":
+                play_wake()
+                self._drain_audio_queue()
+                self._start_note_capturing()
+                return
+
+            if intent.kind == "quick_note":
+                self._save_quick_note(turn_id, intent.target)
+                return
+
             if intent.kind == "dictate_mode":
                 play_wake()
                 self._drain_audio_queue()
@@ -483,10 +596,45 @@ class HeyNoteDaemon:
                 self._perform_injection(turn_id, intent.target, auto_send=intent.auto_send)
                 return
 
+            llm_user_prompt = cleaned
+            memory_user_text = cleaned
+            if intent.kind == "ask_selection":
+                selected, reason = read_selected_text()
+                if reason == "accessibility_required":
+                    print("[Selection] 缺少辅助功能权限，已打开系统设置。")
+                    self._emit_activity("需要开启辅助功能权限")
+                    self._emit_toast("需要开启辅助功能权限")
+                    self._speak_notice(
+                        turn_id,
+                        "请先在系统设置里开启辅助功能权限，再试一次划词提问。",
+                    )
+                    self._set_state_for_turn(turn_id, STATE_IDLE)
+                    return
+                if not selected:
+                    print("[Selection] 未检测到选中文本")
+                    self._emit_activity("未检测到选中文本")
+                    self._emit_toast("未检测到选中文本")
+                    self._speak_notice(
+                        turn_id,
+                        "好像没有检测到你选中的文字，先划选一下再问我吧。",
+                    )
+                    if not self.stop_event.is_set() and self._is_turn_active(turn_id):
+                        self._enter_followup_after_guard(turn_id, guard_sec=0.35)
+                    return
+                clipped = selected[:4000]
+                print(f"[Selection | {len(selected)} chars] 已读取当前选区")
+                self._emit_activity(f"划词：{clipped[:18]}{'…' if len(clipped) > 18 else ''}")
+                self._emit_state(STATE_THINKING, "已读取选区，思考中…")
+                llm_user_prompt = (
+                    f"用户指令：{cleaned}\n\n"
+                    f"用户当前在屏幕上选中的文本：\n{clipped}"
+                )
+                memory_user_text = f"{cleaned}（选中文本：{clipped[:120]}）"
+
             if self.brain is None:
                 self._speak_notice(
                     turn_id,
-                    "你还没把 DeepSeek 密钥填进配置里，现在只能帮你执行打开软件和语音输入这类本地指令哦。",
+                    "你还没把 DeepSeek 密钥填进配置里，现在只能帮你执行打开软件、速记和语音输入这类本地指令哦。",
                 )
                 self._set_state_for_turn(turn_id, STATE_IDLE)
                 return
@@ -502,9 +650,9 @@ class HeyNoteDaemon:
             bidi_session = self._take_bidi_ws() if use_ws else None
 
             if use_ws:
-                chunks = self.brain.stream_text_chunks(cleaned, self.cancel_event)
+                chunks = self.brain.stream_text_chunks(llm_user_prompt, self.cancel_event)
             else:
-                chunks = self.brain.stream_sentences(cleaned, self.cancel_event)
+                chunks = self.brain.stream_sentences(llm_user_prompt, self.cancel_event)
 
             first_chunk = next(chunks, None)
             llm_first_ms = int((time.perf_counter() - turn_t0) * 1000)
@@ -594,7 +742,7 @@ class HeyNoteDaemon:
                     parts.append(s)
                 spoken = "".join(parts)
 
-            self.brain.commit_assistant_turn(cleaned, spoken, interrupted=interrupted)
+            self.brain.commit_assistant_turn(memory_user_text, spoken, interrupted=interrupted)
             if spoken:
                 self._emit_activity(f"答：{spoken[:22]}{'…' if len(spoken) > 22 else ''}")
 
@@ -635,6 +783,12 @@ class HeyNoteDaemon:
         self.direct_barge_in_enabled = enabled
         self._emit_activity("已开启免唤醒直插话" if enabled else "已关闭免唤醒直插话")
 
+    def set_dictation_polish(self, enabled: bool) -> None:
+        self.dictation_polish_enabled = enabled
+        self._emit_activity(
+            "已开启语音输入润色（DeepSeek）" if enabled else "已关闭语音输入润色（纯本地极速）"
+        )
+
     def trigger_wake_manual(self) -> None:
         state = self._get_state()
         if state in (STATE_SPEAKING, STATE_THINKING):
@@ -648,7 +802,7 @@ class HeyNoteDaemon:
     def trigger_wake_toggle(self) -> None:
         """Toggle handler for Option+Space global hotkey."""
         state = self._get_state()
-        if state in (STATE_LISTENING, STATE_DICTATING):
+        if state in (STATE_LISTENING, STATE_DICTATING, STATE_NOTE_CAPTURING):
             play_sleep()
             self._next_turn_id()
             self.wake.reset()
@@ -674,9 +828,27 @@ class HeyNoteDaemon:
         self._drain_audio_queue()
         self._start_dictating()
 
+    def trigger_quick_note_manual(self) -> None:
+        state = self._get_state()
+        if state in (STATE_SPEAKING, STATE_THINKING):
+            self.cancel_event.set()
+            if self.audio_io is not None:
+                self.audio_io.stop_tts_playback()
+            if self.worker_thread is not None and self.worker_thread.is_alive():
+                self.worker_thread.join(timeout=0.8)
+        play_wake()
+        self._drain_audio_queue()
+        self._start_note_capturing()
+
     def trigger_interrupt_manual(self) -> None:
         state = self._get_state()
-        if state in (STATE_SPEAKING, STATE_THINKING, STATE_LISTENING, STATE_DICTATING):
+        if state in (
+            STATE_SPEAKING,
+            STATE_THINKING,
+            STATE_LISTENING,
+            STATE_DICTATING,
+            STATE_NOTE_CAPTURING,
+        ):
             self._trigger_barge_in("菜单栏手动停止", start_listen=False)
 
     def trigger_open_app(self, app_name: str) -> None:
@@ -745,6 +917,9 @@ class HeyNoteDaemon:
             else f"DeepSeek ({self.settings.deepseek_model}) 未配置 DEEPSEEK_API_KEY，仅本地快指令可用"
         )
         print(f"  大脑: {brain_status}")
+        vocab_src = self.vocab.source_path.name if self.vocab.source_path else "内置默认"
+        polish_label = "已开启" if self.dictation_polish_enabled else "已关闭"
+        print(f"  听写润色: {polish_label}（词表: {vocab_src}, {len(self.vocab.entries)} 词）")
         print("=" * 56)
 
         self._emit_state(STATE_IDLE)
@@ -807,6 +982,24 @@ class HeyNoteDaemon:
                         play_sleep()
                         print("[State] 未检测到语音输入，回到待机。")
                         self._emit_activity("语音输入超时")
+                        self.wake.reset()
+                        self._set_state(STATE_IDLE)
+                elif state == STATE_NOTE_CAPTURING:
+                    status, utterance = self.dictate_vad.accept_chunk(
+                        chunk, initial_timeout=10.0
+                    )
+                    if status == "utterance" and utterance is not None:
+                        turn_id = self._begin_thinking_turn()
+                        self.worker_thread = threading.Thread(
+                            target=self._handle_quick_note_capture,
+                            args=(utterance, turn_id),
+                            daemon=True,
+                        )
+                        self.worker_thread.start()
+                    elif status == "timeout":
+                        play_sleep()
+                        print("[State] 未检测到速记内容，回到待机。")
+                        self._emit_activity("语音速记超时")
                         self.wake.reset()
                         self._set_state(STATE_IDLE)
                 elif state == STATE_THINKING:

@@ -17,9 +17,11 @@ SYSTEM_PROMPT = (
     "1. 默认用 1 到 3 句简洁自然的口语中文回答，不寒暄、不啰嗦。"
     "2. 禁止输出任何 Markdown 符号（不要用星号、井号、列表短横线、代码块、反引号）。"
     "3. 如果用户问某个英文单词怎么读或什么意思，直接用自然中文解释核心意思，并原样给出英文单词（让语音引擎读出标准发音），不要写难以朗读的音标符号。"
-    "4. 你本身具备两项本地能力："
-    "第一，打开 Obsidian、ChatGPT、Antigravity 这三个应用（即使语音识别把名字拼错了，比如 opidia、opidian 就是 Obsidian，anti gravity 就是 Antigravity），此时请只输出对应的标记，不要加任何其他文字：[[OPEN:Obsidian]] 或 [[OPEN:ChatGPT]] 或 [[OPEN:Antigravity]]，除非输出该标记，否则不要声称已打开应用。"
+    "4. 你本身具备四项本地能力："
+    "第一，打开 Obsidian、ChatGPT、Antigravity 这三个应用（即使语音识别把名字拼错了，比如 opidia、opidian、C点儿就是 Obsidian，anti gravity 就是 Antigravity），此时请只输出对应的标记，不要加任何其他文字：[[OPEN:Obsidian]] 或 [[OPEN:ChatGPT]] 或 [[OPEN:Antigravity]]，除非输出该标记，否则不要声称已打开应用。"
     "第二，向当前输入框语音输入文字并发送：如果用户问你能不能输入或发送，直接简短告诉他可以，让他说“帮我输入……并发送”“语音输入”或按 Option 加 D 即可。"
+    "第三，划词即问：如果用户问能不能解释或翻译屏幕上选中的文字，告诉他选中文本后说“解释一下我选中的”或“我选中的这个词怎么读”即可。"
+    "第四，一句话速记进 Obsidian：告诉他说“速记……”或“记一条笔记……”就会自动带时间戳写入笔记文件。"
 )
 
 _STRONG_BREAK_RE = re.compile(r"[。！？!?；;\n]|\]\]")
@@ -70,6 +72,49 @@ class DeepSeekBrain:
 
     def clear_memory(self) -> None:
         self._history.clear()
+
+    def polish_text(
+        self,
+        text: str,
+        system_prompt: str,
+        timeout: float = 8.0,
+    ) -> str:
+        """Statelessly polish ASR dictation text without modifying conversation memory."""
+        cleaned = text.strip()
+        if not cleaned:
+            return ""
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+        }
+        payload: dict[str, object] = {
+            "model": self._model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": cleaned},
+            ],
+            "stream": False,
+            "temperature": 0.3,
+            "max_tokens": max(256, min(1500, len(cleaned) * 2 + 64)),
+        }
+        if self._disable_thinking:
+            payload["thinking"] = {"type": "disabled"}
+
+        resp = self._client.post(
+            self._endpoint,
+            headers=headers,
+            json=payload,
+            timeout=httpx.Timeout(connect=5.0, read=timeout, write=5.0, pool=5.0),
+        )
+        if resp.status_code >= 400:
+            body = resp.text[:300]
+            raise RuntimeError(f"DeepSeek polish HTTP {resp.status_code}: {body}")
+        data = resp.json()
+        choices = data.get("choices") or []
+        if not choices:
+            return ""
+        content = ((choices[0].get("message") or {}).get("content")) or ""
+        return str(content).strip()
 
     def commit_assistant_turn(
         self,

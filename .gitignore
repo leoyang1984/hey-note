@@ -11,3 +11,4 @@ models/
 .DS_Store
 HeyNote.app/
 bin/
+vocabulary.json

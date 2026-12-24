@@ -1,0 +1,41 @@
+{
+  "version": 6,
+  "status": "vocabulary",
+  "entries": [
+    {
+      "term": "Obsidian",
+      "sounds_like": [
+        "C点儿",
+        "C地儿",
+        "西点儿"
+      ]
+    },
+    {
+      "term": "Markdown"
+    },
+    {
+      "term": "DeepSeek"
+    },
+    {
+      "term": "ChatGPT"
+    },
+    {
+      "term": "Antigravity"
+    },
+    {
+      "term": "GitHub"
+    },
+    {
+      "term": "Hex"
+    },
+    {
+      "term": "MCP"
+    },
+    {
+      "term": "RAG"
+    },
+    {
+      "term": "Qwen"
+    }
+  ]
+}

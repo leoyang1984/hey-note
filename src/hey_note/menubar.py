@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import signal
+import subprocess
 import threading
 
 import objc
@@ -28,6 +29,7 @@ from .app import (
     STATE_IDLE,
     STATE_LISTENING,
     STATE_MUTED,
+    STATE_NOTE_CAPTURING,
     STATE_SPEAKING,
     STATE_THINKING,
 )
@@ -36,11 +38,13 @@ from .config import PROJECT_ROOT, Settings
 from .hotkeys import GlobalHotkeyManager
 from .hud import FloatingCapsuleHUD
 from .input_injector import is_accessibility_trusted, open_accessibility_settings
+from .obsidian_note import resolve_note_path
 
 STATE_SYMBOLS = {
     STATE_IDLE: "waveform",
     STATE_LISTENING: "waveform.circle.fill",
     STATE_DICTATING: "keyboard.fill",
+    STATE_NOTE_CAPTURING: "square.and.pencil",
     STATE_THINKING: "ellipsis.circle",
     STATE_SPEAKING: "speaker.wave.2.fill",
     STATE_MUTED: "mic.slash",
@@ -160,6 +164,12 @@ class HeyNoteMenuBarController(NSObject):
         self.dictate_item.setTarget_(self)
         self.menu.addItem_(self.dictate_item)
 
+        self.quick_note_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "语音速记到 Obsidian", "onQuickNote:", ""
+        )
+        self.quick_note_item.setTarget_(self)
+        self.menu.addItem_(self.quick_note_item)
+
         self.interrupt_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
             "打断当前播报", "onInterrupt:", ""
         )
@@ -188,6 +198,15 @@ class HeyNoteMenuBarController(NSObject):
         self.barge_item.setState_(NSOnState)
         self.menu.addItem_(self.barge_item)
 
+        self.polish_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "语音输入自动润色（DeepSeek）", "onTogglePolish:", ""
+        )
+        self.polish_item.setTarget_(self)
+        self.polish_item.setState_(
+            NSOnState if self.settings.dictation_polish_enabled else NSOffState
+        )
+        self.menu.addItem_(self.polish_item)
+
         self.autostart_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
             "开机自动启动", "onToggleAutostart:", ""
         )
@@ -211,6 +230,12 @@ class HeyNoteMenuBarController(NSObject):
             apps_menu.addItem_(item)
         apps_root.setSubmenu_(apps_menu)
         self.menu.addItem_(apps_root)
+
+        self.open_inbox_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "打开速记文件", "onOpenInbox:", ""
+        )
+        self.open_inbox_item.setTarget_(self)
+        self.menu.addItem_(self.open_inbox_item)
 
         self.send_return_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
             "发送键：回车 (Return)", "onSelectReturn:", ""
@@ -353,6 +378,15 @@ class HeyNoteMenuBarController(NSObject):
         enabled = is_autostart_enabled()
         self.autostart_item.setState_(NSOnState if enabled else NSOffState)
 
+        if self.daemon is not None:
+            self.polish_item.setState_(
+                NSOnState if self.daemon.dictation_polish_enabled else NSOffState
+            )
+        else:
+            self.polish_item.setState_(
+                NSOnState if self.settings.dictation_polish_enabled else NSOffState
+            )
+
         if self.daemon is not None and self.daemon.aec_active:
             self.barge_item.setTitle_("免唤醒直插话（硬件 AEC ✓）")
             self.barge_item.setEnabled_(True)
@@ -376,6 +410,10 @@ class HeyNoteMenuBarController(NSObject):
     def onDictate_(self, sender) -> None:
         if self.daemon is not None:
             threading.Thread(target=self.daemon.trigger_dictate_manual, daemon=True).start()
+
+    def onQuickNote_(self, sender) -> None:
+        if self.daemon is not None:
+            threading.Thread(target=self.daemon.trigger_quick_note_manual, daemon=True).start()
 
     def onInterrupt_(self, sender) -> None:
         if self.daemon is not None:
@@ -401,6 +439,28 @@ class HeyNoteMenuBarController(NSObject):
         new_enabled = not self.daemon.direct_barge_in_enabled
         self.daemon.set_direct_barge_in(new_enabled)
         self.barge_item.setState_(NSOnState if new_enabled else NSOffState)
+
+    def onTogglePolish_(self, sender) -> None:
+        if self.daemon is None:
+            return
+        new_enabled = not self.daemon.dictation_polish_enabled
+        self.daemon.set_dictation_polish(new_enabled)
+        self.polish_item.setState_(NSOnState if new_enabled else NSOffState)
+
+    def onOpenInbox_(self, sender) -> None:
+        target_path, _ = resolve_note_path(self.settings.obsidian_inbox_path)
+        try:
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            if not target_path.exists():
+                target_path.write_text("# Hey Note 速记收件箱\n", encoding="utf-8")
+            subprocess.Popen(
+                ["open", str(target_path)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self._update_activity_ui(f"已打开 {target_path.name}")
+        except OSError as exc:
+            self._update_activity_ui(f"打开速记文件失败: {exc}")
 
     def onToggleAutostart_(self, sender) -> None:
         if is_autostart_enabled():
