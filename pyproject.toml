@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hey-note"
+version = "0.1.0"
+description = "Lightweight macOS voice assistant daemon with hey note wake word, SenseVoice STT, OpenRouter brain, and Doubao Seed-TTS 3.0."
+requires-python = ">=3.12"
+dependencies = [
+    "sherpa-onnx>=1.10.0",
+    "sounddevice>=0.5.0",
+    "numpy>=1.26.0",
+    "httpx[socks]>=0.27.0",
+    "sentencepiece>=0.2.0",
+    "pyobjc-framework-Cocoa>=10.0",
+    "pyobjc-framework-Quartz>=10.0",
+]
+
+[project.scripts]
+hey-note = "hey_note.app:main"
+hey-note-bar = "hey_note.menubar:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hey_note"]

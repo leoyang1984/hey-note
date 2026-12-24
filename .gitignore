@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.pyc
+models/
+.tmp_*
+*.mp3
+*.wav
+.DS_Store
+HeyNote.app/

@@ -1,0 +1,161 @@
+"""Configuration and safe .env loader for hey-note."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import os
+from pathlib import Path
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+ENV_FILE = PROJECT_ROOT / ".env"
+
+DEFAULT_KWS_DIR_NAME = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+DEFAULT_STT_DIR_NAME = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
+
+DEFAULT_DOUBAO_BASE_URL = "https://voice.cn-beijing.volces.com"
+DEFAULT_DOUBAO_MODEL_ID = "doubao-seed-tts-3.0"
+DEFAULT_DOUBAO_VOICE = "multi_female_xiaohe_taiwan_v3_uranus_bigtts"
+DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+DEFAULT_DEEPSEEK_MODEL = "deepseek-flash"
+
+
+DEFAULT_APP_ALIASES: dict[str, tuple[str, ...]] = {
+    "Obsidian": (
+        "obsidian",
+        "opsidian",
+        "obsedian",
+        "opidia",
+        "opidian",
+        "obidia",
+        "obidian",
+        "obsidia",
+        "obsid",
+        "ob",
+        "欧布西迪安",
+        "黑曜石",
+        "笔记软件",
+    ),
+    "ChatGPT": (
+        "chatgpt",
+        "chat gpt",
+        "gpt",
+        "openai",
+    ),
+    "Antigravity": (
+        "antigravity",
+        "anti gravity",
+        "anti-gravity",
+        "反重力",
+        "agy",
+    ),
+}
+
+
+def load_dotenv(path: Path = ENV_FILE) -> None:
+    """Load key=value pairs from .env into os.environ without overwriting existing vars."""
+    if not path.is_file():
+        return
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+def is_placeholder(value: str) -> bool:
+    lowered = value.strip().lower()
+    return not lowered or lowered.startswith("your_") or lowered == "changeme"
+
+
+@dataclass(frozen=True)
+class Settings:
+    project_root: Path = PROJECT_ROOT
+    models_dir: Path = PROJECT_ROOT / "models"
+    kws_dir: Path = PROJECT_ROOT / "models" / DEFAULT_KWS_DIR_NAME
+    vad_path: Path = PROJECT_ROOT / "models" / "silero_vad.onnx"
+    stt_dir: Path = PROJECT_ROOT / "models" / DEFAULT_STT_DIR_NAME
+    keywords_file: Path = PROJECT_ROOT / "models" / "hey_note_keywords.txt"
+
+    # Audio parameters
+    sample_rate: int = 16000
+    chunk_samples: int = 1600  # 100ms at 16kHz
+    tts_sample_rate: int = 24000
+    vad_threshold: float = 0.55
+    vad_min_silence_sec: float = 0.85
+    followup_seconds: float = 8.0
+    initial_listen_timeout: float = 6.0
+    max_utterance_seconds: float = 20.0
+
+    # Cloud credentials & models (never printed or logged)
+    doubao_api_key: str = ""
+    doubao_base_url: str = DEFAULT_DOUBAO_BASE_URL
+    doubao_model_id: str = DEFAULT_DOUBAO_MODEL_ID
+    doubao_voice: str = DEFAULT_DOUBAO_VOICE
+
+    deepseek_api_key: str = ""
+    deepseek_base_url: str = DEFAULT_DEEPSEEK_BASE_URL
+    deepseek_model: str = DEFAULT_DEEPSEEK_MODEL
+    deepseek_disable_thinking: bool = True
+
+    # Extensible app launch aliases: canonical app name -> spoken aliases
+    app_aliases: dict[str, tuple[str, ...]] = field(
+        default_factory=lambda: dict(DEFAULT_APP_ALIASES)
+    )
+
+    @property
+    def has_doubao_key(self) -> bool:
+        return not is_placeholder(self.doubao_api_key)
+
+    @property
+    def has_deepseek_key(self) -> bool:
+        return not is_placeholder(self.deepseek_api_key)
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        load_dotenv()
+        def _env_float(name: str, default: float) -> float:
+            raw = os.environ.get(name, "").strip()
+            if not raw:
+                return default
+            try:
+                return float(raw)
+            except ValueError:
+                return default
+
+        return cls(
+            vad_threshold=_env_float("VAD_THRESHOLD", 0.55),
+            vad_min_silence_sec=_env_float("VAD_MIN_SILENCE_SEC", 0.85),
+            doubao_api_key=os.environ.get("DOUBAO_SPEECH_API_KEY", "").strip(),
+            doubao_base_url=(
+                os.environ.get("DOUBAO_SPEECH_BASE_URL", "").strip()
+                or DEFAULT_DOUBAO_BASE_URL
+            ),
+            doubao_model_id=(
+                os.environ.get("DOUBAO_SPEECH_MODEL_ID", "").strip()
+                or DEFAULT_DOUBAO_MODEL_ID
+            ),
+            doubao_voice=(
+                os.environ.get("DOUBAO_SPEECH_VOICE", "").strip()
+                or DEFAULT_DOUBAO_VOICE
+            ),
+            deepseek_api_key=os.environ.get("DEEPSEEK_API_KEY", "").strip(),
+            deepseek_base_url=(
+                os.environ.get("DEEPSEEK_BASE_URL", "").strip()
+                or DEFAULT_DEEPSEEK_BASE_URL
+            ),
+            deepseek_model=(
+                os.environ.get("DEEPSEEK_MODEL", "").strip()
+                or DEFAULT_DEEPSEEK_MODEL
+            ),
+            deepseek_disable_thinking=(
+                os.environ.get("DEEPSEEK_DISABLE_THINKING", "true").strip().lower()
+                not in ("0", "false", "no")
+            ),
+        )

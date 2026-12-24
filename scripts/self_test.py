@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Offline zero-cost self-test for hey-note router, KWS, Silero VAD, and SenseVoice STT."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import subprocess
+import sys
+import wave
+
+import numpy as np
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+
+from hey_note.config import Settings
+from hey_note.router import extract_open_action, match_intent, split_trailing_send
+from hey_note.stt import SenseVoiceSTT
+from hey_note.wake_vad import UtteranceCollector, WakeWordDetector
+
+
+def synthesize_16k_wav(text: str, voice: str, out_wav: Path) -> np.ndarray:
+    aiff = out_wav.with_suffix(".aiff")
+    subprocess.run(["say", "-v", voice, "-o", str(aiff), text], check=True)
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            str(aiff),
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-f",
+            "wav",
+            str(out_wav),
+        ],
+        check=True,
+    )
+    aiff.unlink(missing_ok=True)
+    with wave.open(str(out_wav), "rb") as wf:
+        raw = wf.readframes(wf.getnframes())
+    return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def test_router() -> None:
+    cases = [
+        ("打开 Obsidian", "open_app", "Obsidian"),
+        ("hey note 帮我打开obsidian", "open_app", "Obsidian"),
+        ("帮我打开chatgpt", "open_app", "ChatGPT"),
+        ("启动 chat gpt", "open_app", "ChatGPT"),
+        ("open antigravity", "open_app", "Antigravity"),
+        ("切换到反重力", "open_app", "Antigravity"),
+        ("打开黑曜石", "open_app", "Obsidian"),
+        ("打开opidia。", "open_app", "Obsidian"),
+        ("打开opidian。", "open_app", "Obsidian"),
+        ("打开 obisdian", "open_app", "Obsidian"),
+        ("帮我打开 anti gravity", "open_app", "Antigravity"),
+        ("打开窗户", "none", ""),
+        ("open ob", "open_app", "Obsidian"),
+        ("ubiquitous 怎么读", "none", ""),
+        ("没事了", "sleep", ""),
+        ("退下吧", "sleep", ""),
+        ("清空记忆", "clear_memory", ""),
+    ]
+    for text, exp_kind, exp_target in cases:
+        got = match_intent(text)
+        assert got.kind == exp_kind and got.target == exp_target, (
+            f"Router mismatch for {text!r}: expected ({exp_kind}, {exp_target}), got ({got.kind}, {got.target})"
+        )
+    valid_apps = ("Obsidian", "ChatGPT", "Antigravity")
+    assert extract_open_action("[[OPEN:Obsidian]]", valid_apps) == ("Obsidian", "")
+    assert extract_open_action("[[OPEN:chatgpt]] 马上打开", valid_apps) == ("ChatGPT", "马上打开")
+    assert extract_open_action("[[OPEN:UnknownApp]] 没找到", valid_apps) == (None, "没找到")
+
+    dictation_cases = [
+        ("帮我输入 明天下午三点开会 并发送", "type_text", "明天下午三点开会", True),
+        ("输入 收到谢谢", "type_text", "收到谢谢", False),
+        ("语音输入", "dictate_mode", "", False),
+        ("帮我打字", "dictate_mode", "", False),
+        ("发送", "send_now", "", True),
+        ("点击发送", "send_now", "", True),
+        ("帮我解释一下怎么发送邮件", "none", "", False),
+    ]
+    for text, exp_kind, exp_target, exp_send in dictation_cases:
+        got = match_intent(text)
+        assert (
+            got.kind == exp_kind
+            and got.target == exp_target
+            and got.auto_send == exp_send
+        ), (
+            f"Dictation mismatch for {text!r}: expected "
+            f"({exp_kind}, {exp_target!r}, {exp_send}), got "
+            f"({got.kind}, {got.target!r}, {got.auto_send})"
+        )
+    assert split_trailing_send("明天见，然后发送。") == ("明天见", True)
+    assert split_trailing_send("你好世界") == ("你好世界", False)
+    print(
+        f"[PASS] Router: {len(cases)}/{len(cases)} base + "
+        f"{len(dictation_cases)}/{len(dictation_cases)} dictation + 3/3 action tags matched"
+    )
+
+
+def test_macos_menubar_symbols() -> None:
+    import hey_note.input_injector as injector
+    from hey_note.menubar import STATE_SYMBOLS, make_symbol_image
+
+    assert isinstance(injector.is_accessibility_trusted(), bool)
+    for state, sym in STATE_SYMBOLS.items():
+        img = make_symbol_image(sym, fallback="")
+        assert img is not None, f"SF Symbol missing for state {state}: {sym}"
+    print(f"[PASS] MenuBar: all {len(STATE_SYMBOLS)} SF Symbols & input_injector verified")
+
+
+def test_kws(settings: Settings, tmp_dir: Path) -> None:
+    wav = tmp_dir / "wake_test.wav"
+    audio = synthesize_16k_wav("hey note", "Samantha", wav)
+    # Pad with 0.5s leading and 1.2s trailing silence to match streaming chunk flush
+    stream = np.concatenate([np.zeros(8000, dtype=np.float32), audio, np.zeros(19200, dtype=np.float32)])
+
+    detector = WakeWordDetector(
+        kws_dir=settings.kws_dir,
+        keywords_file=settings.keywords_file,
+        sample_rate=16000,
+    )
+    hit = None
+    chunk_size = 1600
+    for i in range(0, stream.size, chunk_size):
+        hit = detector.accept_chunk(stream[i : i + chunk_size])
+        if hit:
+            break
+    wav.unlink(missing_ok=True)
+    assert hit, "WakeWordDetector did NOT trigger on synthesized 'hey note'"
+    print(f"[PASS] KWS wake word triggered: {hit}")
+
+
+def test_vad_and_stt(settings: Settings, tmp_dir: Path) -> None:
+    wav = tmp_dir / "cmd_test.wav"
+    audio = synthesize_16k_wav("帮我打开 Obsidian", "Tingting", wav)
+    pad = np.zeros(8000, dtype=np.float32)
+    stream = np.concatenate([pad, audio, pad])
+
+    collector = UtteranceCollector(vad_path=settings.vad_path, sample_rate=16000)
+    captured = None
+    chunk_size = 1600
+    for i in range(0, stream.size, chunk_size):
+        status, seg = collector.accept_chunk(stream[i : i + chunk_size], initial_timeout=10.0)
+        if status == "utterance" and seg is not None:
+            captured = seg
+            break
+    if captured is None:
+        captured = collector.flush()
+    wav.unlink(missing_ok=True)
+    assert captured is not None and captured.size > 1600, "Silero VAD failed to detect speech"
+    print(f"[PASS] Silero VAD captured {captured.size / 16000:.2f}s of speech")
+
+    stt = SenseVoiceSTT(stt_dir=settings.stt_dir, num_threads=4)
+    text, ms = stt.transcribe(captured, 16000)
+    print(f"[INFO] SenseVoice STT ({ms}ms): {text!r}")
+    intent = match_intent(text, settings.app_aliases)
+    assert intent.kind == "open_app" and intent.target == "Obsidian", (
+        f"Expected STT -> open_app(Obsidian), got text={text!r}, intent={intent}"
+    )
+    print(f"[PASS] SenseVoice STT -> router open_app(Obsidian) in {ms}ms")
+
+
+def main() -> int:
+    settings = Settings.from_env()
+    tmp_dir = PROJECT_ROOT / ".tmp_selftest"
+    tmp_dir.mkdir(exist_ok=True)
+    try:
+        test_router()
+        test_macos_menubar_symbols()
+        test_kws(settings, tmp_dir)
+        test_vad_and_stt(settings, tmp_dir)
+    finally:
+        for f in tmp_dir.glob("*"):
+            f.unlink(missing_ok=True)
+        if tmp_dir.exists():
+            tmp_dir.rmdir()
+    print("[ALL PASS] Offline self-test completed cleanly.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
