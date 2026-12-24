@@ -124,6 +124,9 @@ def test_router() -> None:
         ("帮我记一下 明天开会", "quick_note", "明天开会"),
         ("明天上午10点整整理文章大纲，请帮我记录。", "quick_note", "明天上午10点整整理文章大纲"),
         ("这个笔记怎么记录？", "none", ""),
+        ("帮我记一下明天开会，再帮我打开 Obsidian", "none", ""),
+        ("打开 Obsidian，然后看看今天记了什么笔记", "none", ""),
+        ("把我选中的英文翻译成中文，记进今天的笔记，再顺手帮我打开 Obsidian。", "none", ""),
         ("我选中的这个词怎么读", "ask_selection", "我选中的这个词怎么读"),
         ("解释一下我选中的这段", "ask_selection", "解释一下我选中的这段"),
         ("翻译所选内容", "ask_selection", "翻译所选内容"),
@@ -348,7 +351,9 @@ def test_polish_and_obsidian(tmp_dir: Path) -> None:
     assert _clean_for_speech("[[NOTE:想做一个双工对话机器人") == ""
     assert _clean_for_speech("好的 [[OPEN:Obsidian]] 我打开了") == "好的 我打开了"
 
-    # ToolExecutor safe dispatch & invalid JSON handling
+    # ToolExecutor safe dispatch, ToolRegistry dynamic schemas, & confirm risk gate
+    from hey_note.tools import ToolExecutor, ToolRegistry, ToolSpec, build_core_registry
+
     saved_notes: list[str] = []
     typed_items: list[tuple[str, bool]] = []
     executor = ToolExecutor(
@@ -357,7 +362,13 @@ def test_polish_and_obsidian(tmp_dir: Path) -> None:
         open_app_fn=lambda a: {"ok": True, "app": a},
         read_selection_fn=lambda: {"ok": True, "text": "hello"},
         type_text_fn=lambda t, s: (typed_items.append((t, s)), {"ok": True, "typed": t, "sent": s})[1],
+        press_send_fn=lambda: {"ok": True},
+        get_frontmost_app_fn=lambda: {"ok": True, "app": "Obsidian"},
     )
+    assert len(executor.names()) == 9
+    assert len(executor.openai_schemas()) == 9
+    caps = executor.describe_capabilities()
+    assert "save_note" in caps and "get_frontmost_app" in caps and "press_send" in caps
     assert executor.execute("save_note", "{bad json")["ok"] is False
     assert executor.execute("save_note", '{"content": "测试条目"}')["ok"] is True
     assert saved_notes == ["测试条目"]
@@ -365,8 +376,28 @@ def test_polish_and_obsidian(tmp_dir: Path) -> None:
     assert executor.execute("open_app", '{"app_name": "Obsidian"}')["ok"] is True
     assert executor.execute("type_text", '{"text": "你好", "send": true}')["ok"] is True
     assert typed_items == [("你好", True)]
+    assert executor.execute("press_send", "{}")["ok"] is True
+    assert executor.execute("get_frontmost_app", "{}") == {"ok": True, "app": "Obsidian"}
     assert executor.execute("enter_note_mode", "{}") == {"ok": True, "mode": "note"}
     assert executor.execute("enter_dictation_mode", "{}") == {"ok": True, "mode": "dictate"}
+
+    # Confirm-level risk gate test (for future high-risk tools)
+    reg = ToolRegistry()
+    ran_flag: list[bool] = []
+    reg.register(
+        ToolSpec(
+            name="danger_op",
+            description="test",
+            parameters={"type": "object", "properties": {}},
+            handler=lambda _a: (ran_flag.append(True), {"ok": True})[1],
+            capability_summary="高危测试动作",
+            risk_level="confirm",
+        )
+    )
+    blocked = reg.execute("danger_op", "{}")
+    assert blocked["ok"] is False and blocked.get("needs_confirmation") is True and not ran_flag
+    allowed = reg.execute("danger_op", "{}", confirmed=True)
+    assert allowed["ok"] is True and ran_flag == [True]
 
     # Safe history trimming must never start with orphaned 'tool' or 'assistant' message
     b = DeepSeekBrain(api_key="dummy", model="deepseek-flash", max_turns=1)

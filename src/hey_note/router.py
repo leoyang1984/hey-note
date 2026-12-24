@@ -147,6 +147,29 @@ _QUICK_NOTE_TAIL_RE = re.compile(
 
 _QUESTION_WORD_RE = re.compile(r"(?:[?？]|怎么|如何|为什么|什么|吗|呢)")
 
+_COMPOUND_CONNECTOR_RE = re.compile(
+    r"(?:然后再|再帮我|再顺手|再顺便|顺手|顺便|并且|同时|接着|然后)"
+)
+_TASK_VERB_GROUPS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:打开|开启|启动|切到|切换到|open|launch)"),
+    re.compile(r"(?:记一下|记下来|记进|存进|写进|速记|记一条|笔记)"),
+    re.compile(r"(?:输入|打字|dictate|type)"),
+    re.compile(r"(?:选中|划选|高亮|翻译|解释|看看|读取|读一下|查一下)"),
+)
+
+
+def _is_compound_request(text: str) -> bool:
+    """Detect multi-step compound commands so they route to the autonomous planner."""
+    if not _COMPOUND_CONNECTOR_RE.search(text):
+        return False
+    # Exclude simple one-shot dictation ending in "然后发送"
+    if re.search(r"^(?:请帮我|帮我|给我|请)?(?:语音输入|输入一下|输入|打字)", text) and re.search(
+        r"(?:然后|并|并且)发送[\s,，。.!！]*$", text
+    ):
+        return False
+    hits = sum(1 for pat in _TASK_VERB_GROUPS if pat.search(text))
+    return hits >= 2
+
 _QUICK_NOTE_PREFIX_RE = re.compile(
     r"^\s*(?:帮我|请帮我|给我)?"
     r"(?:记一条笔记|记一条灵感|记一条|语音速记|速记一下|速记|帮我记一下|记一下|记录灵感|记灵感|存到笔记|存进笔记|写进笔记|quick\s*note|note\s+down)"
@@ -253,6 +276,10 @@ def match_intent(
     # Quick-note mode trigger (exact or natural bare request like "请帮我记录一条笔记" / "借条笔记")
     if compact in _QUICK_NOTE_MODE_EXACT or _QUICK_NOTE_MODE_RE.match(stripped):
         return LocalIntent(kind="quick_note_mode")
+
+    # Compound multi-step requests bypass single-step local fast-paths so the planner handles all steps
+    if _is_compound_request(stripped):
+        return LocalIntent(kind="none")
 
     # One-shot quick note into Obsidian ("速记 明天记得买牛奶" / "记一条笔记 ...")
     note_match = _QUICK_NOTE_PREFIX_RE.match(stripped)

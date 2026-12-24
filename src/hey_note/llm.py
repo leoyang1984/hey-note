@@ -34,19 +34,32 @@ _BASE_SYSTEM_PROMPT = (
     "   - 当用户要求打开写笔记软件/Obsidian、ChatGPT 或 Antigravity 时，调用 open_app 工具。\n"
     "   - 当用户问屏幕上选中的文字/词语时，调用 read_selection 工具。\n"
     "   - 当用户要求向当前输入框输入/打字文字（且已给出具体文字）时，直接调用 type_text 工具。\n"
-    "6. 严守真实边界（零幻觉）：\n"
+    "6. 自主多步规划：\n"
+    "   - 需要调用任何工具时，必须直接发起 tool_calls；严禁只输出“我先读取你选中的文字”“我查一下今天的笔记”“我帮你打开”之类的口头过渡句而不发起工具调用。\n"
+    "   - 如果用户一句话里包含多个步骤（例如“把我选中的英文翻译成中文记进今天笔记，再帮我打开 Obsidian”），请自主拆解并分步调用所需工具（先 read_selection，再 save_note，再 open_app），全部真实返回 \"ok\": true 后再用 1 到 2 句自然口语总结完成结果。\n"
+    "   - 若其中任意一步返回 \"ok\": false，立即停下来如实告诉用户卡在哪一步、原因是什么。\n"
+    "7. 能力边界自检与零幻觉：\n"
+    "   - 你的真实能力严格以文末【当前已注册工具与真实能力边界】清单为准。\n"
+    "   - 若用户要求超出当前工具清单的事（例如发邮件、给某位联系人发微信、删文件、查实时天气/股价等未注册工具），必须先坦诚说明目前缺少对应工具，严禁假装能做，再结合现有工具简短提供可行的替代方案（例如帮你记进笔记或输入到当前窗口）。\n"
     "   - 严禁输出任何 [[NOTE:...]]、[[OPEN:...]]、[[TYPE:...]] 等方括号伪标记。\n"
     "   - 在工具调用真实返回 \"ok\": true 之前，绝对不要口头声称“已记下”“已记好”“已经保存”“已打开”或“已输入”。\n"
     "   - 如果工具返回 \"ok\": false，必须如实、简短地告诉用户失败原因，绝不可假装成功。\n"
-    "7. 语音输入能力：如果用户问能不能向当前输入框打字或发送，简短告诉他直接说“帮我输入……并发送”或按 Option 加 D 即可。"
+    "   - 如果工具返回 \"needs_confirmation\": true，先用一句话向用户确认是否真的要执行该操作。\n"
+    "8. 语音输入能力说明：如果用户问能不能向当前输入框打字或发送，简短告诉他直接说“帮我输入……并发送”或按 Option 加 D 即可。"
 )
 
 
-def build_system_prompt(domain_vocab: str = "") -> str:
+def build_system_prompt(
+    domain_vocab: str = "",
+    capabilities_text: str = "",
+) -> str:
     prompt = _BASE_SYSTEM_PROMPT
+    caps = capabilities_text.strip()
+    if caps:
+        prompt += f"\n\n【当前已注册工具与真实能力边界】\n{caps}"
     cleaned_vocab = domain_vocab.strip()
     if cleaned_vocab:
-        prompt += f"\n8. 用户常见专有名词参考（结合语义纠错，勿生硬乱套）：{cleaned_vocab}。"
+        prompt += f"\n\n【常见专有名词参考（结合语义纠错，勿生硬乱套）】\n{cleaned_vocab}。"
     return prompt
 
 
@@ -102,16 +115,21 @@ class DeepSeekBrain:
         api_key: str,
         model: str,
         base_url: str = DEFAULT_DEEPSEEK_BASE_URL,
-        max_turns: int = 8,
+        max_turns: int = 10,
         disable_thinking: bool = True,
         domain_vocab: str = "",
+        tools_schema: list[dict[str, Any]] | None = None,
+        capabilities_text: str = "",
     ) -> None:
         self._api_key = api_key
         self._model = model
         self._endpoint = f"{base_url.rstrip('/')}/chat/completions"
         self._max_turns = max_turns
         self._disable_thinking = disable_thinking
-        self._system_prompt = build_system_prompt(domain_vocab)
+        self._tools_schema = (
+            list(tools_schema) if tools_schema is not None else list(HEY_NOTE_TOOLS)
+        )
+        self._system_prompt = build_system_prompt(domain_vocab, capabilities_text)
         self._history: list[dict[str, Any]] = []
         self._client = httpx.Client(
             timeout=httpx.Timeout(connect=10.0, read=45.0, write=10.0, pool=10.0),
@@ -207,6 +225,7 @@ class DeepSeekBrain:
         chunk_mode: str = "ws",
         enable_tools: bool = True,
         state: StreamTurnState | None = None,
+        extra_system_note: str = "",
     ) -> Iterator[str]:
         """Stream from current self._history with native tool calling support.
 
@@ -217,6 +236,8 @@ class DeepSeekBrain:
         turn_state = state if state is not None else StreamTurnState()
         messages: list[dict[str, Any]] = [{"role": "system", "content": self._system_prompt}]
         messages.extend(self._history)
+        if extra_system_note:
+            messages.append({"role": "system", "content": extra_system_note})
 
         headers = {
             "Authorization": f"Bearer {self._api_key}",
@@ -227,10 +248,10 @@ class DeepSeekBrain:
             "messages": messages,
             "stream": True,
             "temperature": 0.45,
-            "max_tokens": 260,
+            "max_tokens": 300,
         }
-        if enable_tools:
-            payload["tools"] = HEY_NOTE_TOOLS
+        if enable_tools and self._tools_schema:
+            payload["tools"] = self._tools_schema
         if self._disable_thinking:
             payload["thinking"] = {"type": "disabled"}
 

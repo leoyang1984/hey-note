@@ -31,7 +31,7 @@ from .router import (
 )
 from .sounds import play_done, play_sleep, play_wake
 from .stt import SenseVoiceSTT
-from .tools import ToolExecutor
+from .tools import build_core_registry
 from .tts import DoubaoStreamingTTS
 from .voice_cues import VOICE_CUES, VoiceCuePlayer
 from .wake_vad import UtteranceCollector, WakeWordDetector
@@ -120,6 +120,15 @@ class HeyNoteDaemon:
         self.stt = SenseVoiceSTT(stt_dir=settings.stt_dir, num_threads=4)
         self.vocab = VocabularyStore(settings.vocabulary_path)
 
+        self.registry = build_core_registry(
+            save_note_fn=self._tool_save_note,
+            read_notes_fn=self._tool_read_today_notes,
+            open_app_fn=self._tool_open_app,
+            read_selection_fn=self._tool_read_selection,
+            type_text_fn=self._tool_type_text,
+            press_send_fn=self._tool_press_send,
+            get_frontmost_app_fn=self._tool_get_frontmost_app,
+        )
         self.brain: DeepSeekBrain | None = (
             DeepSeekBrain(
                 api_key=settings.deepseek_api_key,
@@ -127,6 +136,8 @@ class HeyNoteDaemon:
                 base_url=settings.deepseek_base_url,
                 disable_thinking=settings.deepseek_disable_thinking,
                 domain_vocab=self.vocab.domain_vocabulary_str(),
+                tools_schema=self.registry.openai_schemas(),
+                capabilities_text=self.registry.describe_capabilities(),
             )
             if settings.has_deepseek_key
             else None
@@ -147,15 +158,8 @@ class HeyNoteDaemon:
             brain=self.brain,
             min_chars=settings.dictation_polish_min_chars,
         )
-        self.tool_executor = ToolExecutor(
-            save_note_fn=self._tool_save_note,
-            read_notes_fn=self._tool_read_today_notes,
-            open_app_fn=self._tool_open_app,
-            read_selection_fn=self._tool_read_selection,
-            type_text_fn=self._tool_type_text,
-        )
         self.agent: ConversationEngine | None = (
-            ConversationEngine(self.brain, self.tool_executor)
+            ConversationEngine(self.brain, self.registry, max_tool_rounds=5)
             if self.brain is not None
             else None
         )
@@ -602,6 +606,23 @@ class HeyNoteDaemon:
         play_sleep()
         return {"ok": False, "reason": reason}
 
+    def _tool_press_send(self) -> dict[str, object]:
+        ok, reason = press_send_key(use_cmd_enter=self.use_cmd_enter)
+        if ok:
+            print("[Tool:press_send] 已触发发送", flush=True)
+            self._emit_activity("已点击发送")
+            self._emit_toast("已点击发送")
+            return {"ok": True}
+        self._emit_activity("需要开启辅助功能权限" if reason == "accessibility_required" else f"发送失败: {reason}")
+        self._emit_toast("需要开启辅助功能权限" if reason == "accessibility_required" else "发送失败")
+        play_sleep()
+        return {"ok": False, "reason": reason}
+
+    def _tool_get_frontmost_app(self) -> dict[str, object]:
+        app_name = get_frontmost_app_name()
+        print(f"[Tool:get_frontmost_app] {app_name!r}", flush=True)
+        return {"ok": True, "app": app_name or "unknown"}
+
     def _save_quick_note(self, turn_id: int, raw_text: str) -> None:
         if not self._is_turn_active(turn_id):
             return
@@ -851,6 +872,17 @@ class HeyNoteDaemon:
                 return "".join(parts), interrupted_local
 
             def _on_tool_event(name: str, result: dict[str, object]) -> None:
+                step_labels = {
+                    "read_selection": "正在读取选区…",
+                    "read_today_notes": "正在查询今天笔记…",
+                    "save_note": "正在保存笔记…",
+                    "open_app": "正在打开应用…",
+                    "type_text": "正在输入文字…",
+                    "press_send": "正在触发发送…",
+                    "get_frontmost_app": "正在感知前台应用…",
+                }
+                if name in step_labels and result.get("ok"):
+                    self._emit_state(STATE_THINKING, step_labels[name])
                 if name == "save_note" and not result.get("ok"):
                     print(f"[Tool:save_note] 写入失败: {result.get('error')}", flush=True)
                     self._emit_activity(f"速记失败：{result.get('error', '未知错误')}")
@@ -1087,6 +1119,7 @@ class HeyNoteDaemon:
         note_target_label = "自定义 Obsidian 路径" if self.settings.obsidian_inbox_path else "默认收件箱"
         print(f"  速记输出: {note_target_label}（格式: {self.settings.obsidian_note_format}）")
         print(f"  本地提示语音: {self.cues.cached_count()}/{len(VOICE_CUES)} 条已缓存")
+        print(f"  自主规划工具: {len(self.registry.names())} 个已注册")
         print("=" * 56)
 
         self._emit_state(STATE_IDLE)
