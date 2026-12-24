@@ -17,6 +17,10 @@ _WAKE_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
+_LEADING_FILLER_RE = re.compile(
+    r"^(?:呃|嗯|啊|哦|诶|哎|那个|就是说|就是|好的|好|行|对了|对|那|然后)[\s,，。.!！?？:：、]+"
+)
+
 _PUNCT_RE = re.compile(r"[\s,，。.!！?？:：;；、\"'“”‘’()（）\[\]【】]+")
 
 _OPEN_ACTION_RE = re.compile(r"\[\[OPEN:([^\[\]]+)\]\]", re.IGNORECASE)
@@ -133,9 +137,15 @@ _QUICK_NOTE_MODE_EXACT = {
 
 _QUICK_NOTE_MODE_RE = re.compile(
     r"^\s*(?:再|还|还要|继续)?(?:请帮我|帮我|请|我想|我要|给我)?(?:再|继续)?"
-    r"(?:语音速记|速记一下|速记|记一条笔记|记录一条笔记|记一条灵感|记录一条灵感|记一条|记录一条|记笔记|记录笔记|记灵感|记录灵感|借条笔记|写条笔记|记个笔记)"
+    r"(?:语音速记|速记一下|速记|记一条笔记|记录一条笔记|记一条灵感|记录一条灵感|记一条|记录一条|记笔记|记录笔记|记录一下|记一下|记灵感|记录灵感|借条笔记|写条笔记|记个笔记)"
     r"[\s,，。.!！?？:：、]*$"
 )
+
+_QUICK_NOTE_TAIL_RE = re.compile(
+    r"[,，。、\s]*(?:请帮我记录|请帮我进入|帮我记录一下|帮我记录|帮我记一下|帮我记下来|记进笔记|存进笔记|写进笔记)[\s,，。.!！]*$"
+)
+
+_QUESTION_WORD_RE = re.compile(r"(?:[?？]|怎么|如何|为什么|什么|吗|呢)")
 
 _QUICK_NOTE_PREFIX_RE = re.compile(
     r"^\s*(?:帮我|请帮我|给我)?"
@@ -162,6 +172,17 @@ def strip_wake_prefix(text: str) -> str:
     """Strip a leading 'hey note' phrase if user spoke wake word + command in one breath."""
     cleaned = text.strip()
     return _WAKE_PREFIX_RE.sub("", cleaned).strip()
+
+
+def strip_leading_fillers(text: str) -> str:
+    """Repeatedly strip leading spoken fillers like '呃，' or '好的，' while preserving body."""
+    current = text.strip()
+    while current:
+        next_text = _LEADING_FILLER_RE.sub("", current, count=1).strip()
+        if not next_text or next_text == current:
+            break
+        current = next_text
+    return current
 
 
 def _compact(text: str) -> str:
@@ -203,7 +224,7 @@ def match_intent(
 ) -> LocalIntent:
     """Classify text into a local fast-path intent (<1ms, 0 API cost)."""
     aliases = app_aliases if app_aliases is not None else DEFAULT_APP_ALIASES
-    stripped = strip_wake_prefix(text)
+    stripped = strip_leading_fillers(strip_wake_prefix(text))
     if not stripped:
         return LocalIntent(kind="none")
 
@@ -240,6 +261,14 @@ def match_intent(
         if not _compact(raw_body):
             return LocalIntent(kind="quick_note_mode")
         return LocalIntent(kind="quick_note", target=raw_body)
+
+    # Explicit trailing save command ("明天上午10点整整理文章大纲，请帮我记录。")
+    if not _QUESTION_WORD_RE.search(stripped):
+        tail_note_match = _QUICK_NOTE_TAIL_RE.search(stripped)
+        if tail_note_match:
+            body = stripped[: tail_note_match.start()].rstrip(" \t\r\n,，。.!！:：;；、")
+            if _compact(body):
+                return LocalIntent(kind="quick_note", target=body)
 
     # One-shot dictation with inline text ("帮我输入 明天开会 并发送")
     dict_match = _DICTATE_PREFIX_RE.match(stripped)

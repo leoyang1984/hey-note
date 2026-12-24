@@ -101,6 +101,34 @@ HEY_NOTE_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "enter_note_mode",
+            "description": (
+                "激活专心记笔记模式（1.4秒长停顿、最长45秒）并播报“你说吧，我已经准备好记录。”。"
+                "当用户表达想记笔记、准备口述一段灵感、再记一条、存进黑曜石/Obsidian，但还没有说出具体要记录的正文时必须调用。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "enter_dictation_mode",
+            "description": (
+                "激活专心语音输入模式（1.4秒长停顿、最长45秒）并播报“我已经准备好，请说出你要输入的内容。”。"
+                "当用户表达想往当前输入框/对话框输入一段内容、念几句话打字、再输入一段，但还没有说出具体要输入的文字时必须调用。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {},
+            },
+        },
+    },
 ]
 
 
@@ -114,12 +142,16 @@ class ToolExecutor:
         open_app_fn: Callable[[str], dict[str, Any]],
         read_selection_fn: Callable[[], dict[str, Any]],
         type_text_fn: Callable[[str, bool], dict[str, Any]] | None = None,
+        enter_note_mode_fn: Callable[[], dict[str, Any]] | None = None,
+        enter_dictation_mode_fn: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self._save_note_fn = save_note_fn
         self._read_notes_fn = read_notes_fn
         self._open_app_fn = open_app_fn
         self._read_selection_fn = read_selection_fn
         self._type_text_fn = type_text_fn
+        self._enter_note_mode_fn = enter_note_mode_fn
+        self._enter_dictation_mode_fn = enter_dictation_mode_fn
 
     def execute(self, name: str, raw_arguments: str | dict[str, Any]) -> dict[str, Any]:
         if isinstance(raw_arguments, dict):
@@ -162,6 +194,16 @@ class ToolExecutor:
                     return {"ok": False, "error": "empty_text"}
                 send = bool(args.get("send", False))
                 return self._type_text_fn(text, send)
+
+            if name == "enter_note_mode":
+                if self._enter_note_mode_fn is not None:
+                    return self._enter_note_mode_fn()
+                return {"ok": True, "mode": "note"}
+
+            if name == "enter_dictation_mode":
+                if self._enter_dictation_mode_fn is not None:
+                    return self._enter_dictation_mode_fn()
+                return {"ok": True, "mode": "dictate"}
 
             return {"ok": False, "error": f"unknown_tool:{name}"}
         except Exception as exc:

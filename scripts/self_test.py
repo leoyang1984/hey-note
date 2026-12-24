@@ -114,11 +114,16 @@ def test_router() -> None:
         ("再记一条", "quick_note_mode", ""),
         ("还要记一条", "quick_note_mode", ""),
         ("继续记笔记", "quick_note_mode", ""),
+        ("呃，再帮我记录一下。", "quick_note_mode", ""),
+        ("好的，请帮我记录一条笔记。", "quick_note_mode", ""),
         ("我想输入一段内容", "dictate_mode", ""),
+        ("呃，我想输入一段内容。", "dictate_mode", ""),
         ("请帮我在当前的这个输入框中输入一段话", "dictate_mode", ""),
         ("再帮我输入一段", "dictate_mode", ""),
         ("继续输入", "dictate_mode", ""),
         ("帮我记一下 明天开会", "quick_note", "明天开会"),
+        ("明天上午10点整整理文章大纲，请帮我记录。", "quick_note", "明天上午10点整整理文章大纲"),
+        ("这个笔记怎么记录？", "none", ""),
         ("我选中的这个词怎么读", "ask_selection", "我选中的这个词怎么读"),
         ("解释一下我选中的这段", "ask_selection", "解释一下我选中的这段"),
         ("翻译所选内容", "ask_selection", "翻译所选内容"),
@@ -360,6 +365,8 @@ def test_polish_and_obsidian(tmp_dir: Path) -> None:
     assert executor.execute("open_app", '{"app_name": "Obsidian"}')["ok"] is True
     assert executor.execute("type_text", '{"text": "你好", "send": true}')["ok"] is True
     assert typed_items == [("你好", True)]
+    assert executor.execute("enter_note_mode", "{}") == {"ok": True, "mode": "note"}
+    assert executor.execute("enter_dictation_mode", "{}") == {"ok": True, "mode": "dictate"}
 
     # Safe history trimming must never start with orphaned 'tool' or 'assistant' message
     b = DeepSeekBrain(api_key="dummy", model="deepseek-flash", max_turns=1)

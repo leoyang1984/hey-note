@@ -482,6 +482,37 @@ def run_all(settings: Settings) -> int:
             )
         )
 
+        # S11: Novel phrasing bypassing regex must activate enter_note_mode / enter_dictation_mode tools!
+        sb = SandboxEnv(str(base / "s11-{date}.md"), vocab)
+        brain, eng = _make_engine(settings, sb)
+        cancel = threading.Event()
+        out_note = eng.handle_turn("等会儿我口述一段灵感，你帮我存进黑曜石。", cancel_event=cancel, chunk_mode="ws")
+        out_dict = eng.handle_turn("待会儿我念几句话，你帮我填到当前对话框里。", cancel_event=cancel, chunk_mode="ws")
+        brain.close()
+        tools_11 = [e["name"] for e in out_note.tool_events] + [e["name"] for e in out_dict.tool_events]
+        ok = (
+            out_note.next_mode == "note"
+            and out_dict.next_mode == "dictate"
+            and "enter_note_mode" in tools_11
+            and "enter_dictation_mode" in tools_11
+        )
+        results.append(
+            ScenarioResult(
+                "S11_llm_task_mode_activation",
+                ok,
+                tools_11,
+                0,
+                (out_note.llm_first_ms + out_dict.llm_first_ms) // 2,
+                f"note_mode={out_note.next_mode!r}, dict_mode={out_dict.next_mode!r}",
+                [
+                    "  USER: 等会儿我口述一段灵感，你帮我存进黑曜石。",
+                    f"  BOT : {out_note.spoken_text} [next_mode={out_note.next_mode}] ({out_note.llm_first_ms}ms)",
+                    "  USER: 待会儿我念几句话，你帮我填到当前对话框里。",
+                    f"  BOT : {out_dict.spoken_text} [next_mode={out_dict.next_mode}] ({out_dict.llm_first_ms}ms)",
+                ],
+            )
+        )
+
     passed_count = sum(1 for r in results if r.passed)
     print("=" * 88)
     print(f"{'Scenario':<30} {'Result':<6} {'Notes':<6} {'Avg1st':<8} {'Tools'}")

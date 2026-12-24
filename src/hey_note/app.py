@@ -757,6 +757,10 @@ class HeyNoteDaemon:
                 self._play_cue(turn_id, "note_ready", next_mode="note")
                 return
 
+            if intent.kind == "quick_note":
+                self._save_quick_note(turn_id, intent.target)
+                return
+
             if intent.kind == "dictate_mode":
                 self._play_cue(turn_id, "dictate_ready", next_mode="dictate")
                 return
@@ -771,9 +775,6 @@ class HeyNoteDaemon:
 
             # Offline fallback (no DeepSeek API key configured)
             if self.agent is None or self.brain is None:
-                if intent.kind == "quick_note":
-                    self._save_quick_note(turn_id, intent.target)
-                    return
                 self._speak_notice(
                     turn_id,
                     "你还没把 DeepSeek 密钥填进配置里，现在只能帮你执行打开软件、速记和语音输入这类本地指令哦。",
@@ -858,6 +859,12 @@ class HeyNoteDaemon:
 
             def _play_cue_cb(cue_key: str) -> tuple[bool, bool]:
                 self.cancel_event.clear()
+                if cue_key == "note_ready":
+                    self._pending_listen_mode = "note"
+                elif cue_key == "dictate_ready":
+                    self._pending_listen_mode = "dictate"
+                else:
+                    self._pending_listen_mode = "listen"
                 self._set_state_for_turn(turn_id, STATE_SPEAKING)
                 lbl = self.cues.cue_text(cue_key)
                 if lbl:
@@ -891,8 +898,20 @@ class HeyNoteDaemon:
                 self._emit_activity(f"答：{spoken[:22]}{'…' if len(spoken) > 22 else ''}")
 
             if not interrupted and not self.stop_event.is_set() and self._is_turn_active(turn_id):
-                self._enter_followup_after_guard(turn_id, guard_sec=0.35)
+                if outcome.next_mode in ("note", "dictate"):
+                    guard = 0.10 if self.aec_active else 0.22
+                    time.sleep(guard)
+                    if not self.stop_event.is_set() and self._is_turn_active(turn_id):
+                        self._pending_listen_mode = "listen"
+                        self._drain_audio_queue()
+                        if outcome.next_mode == "note":
+                            self._start_note_capturing()
+                        else:
+                            self._start_dictating()
+                else:
+                    self._enter_followup_after_guard(turn_id, guard_sec=0.25)
             elif not self.stop_event.is_set() and self._is_turn_active(turn_id):
+                self._pending_listen_mode = "listen"
                 self._set_state_for_turn(turn_id, STATE_IDLE)
         except Exception as exc:
             print(f"[Error] 处理请求时出错: {exc}")

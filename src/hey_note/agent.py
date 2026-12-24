@@ -23,6 +23,7 @@ class TurnOutcome:
     llm_first_ms: int = 0
     total_ms: int = 0
     did_open_app: bool = False
+    next_mode: str = ""  # "" | "note" | "dictate"
 
 
 class ConversationEngine:
@@ -143,6 +144,36 @@ class ConversationEngine:
                     self._brain.append_assistant_text(
                         "已经输入并发送了。" if sent else "已经输好了。"
                     )
+                    break
+                if tc.name == "enter_note_mode" and res.get("ok") is True:
+                    prompt_text = "你说吧，我已经准备好记录。"
+                    outcome.next_mode = "note"
+                    if play_cue_fn is not None:
+                        played, interrupted = play_cue_fn("note_ready")
+                        if played:
+                            outcome.spoken_text = prompt_text
+                            outcome.interrupted = interrupted
+                            self._brain.append_assistant_text(prompt_text, interrupted=interrupted)
+                            break
+                    spoken, interrupted = _deliver_stream(iter([prompt_text]))
+                    outcome.spoken_text = spoken or prompt_text
+                    outcome.interrupted = interrupted
+                    self._brain.append_assistant_text(outcome.spoken_text, interrupted=interrupted)
+                    break
+                if tc.name == "enter_dictation_mode" and res.get("ok") is True:
+                    prompt_text = "我已经准备好，请说出你要输入的内容。"
+                    outcome.next_mode = "dictate"
+                    if play_cue_fn is not None:
+                        played, interrupted = play_cue_fn("dictate_ready")
+                        if played:
+                            outcome.spoken_text = prompt_text
+                            outcome.interrupted = interrupted
+                            self._brain.append_assistant_text(prompt_text, interrupted=interrupted)
+                            break
+                    spoken, interrupted = _deliver_stream(iter([prompt_text]))
+                    outcome.spoken_text = spoken or prompt_text
+                    outcome.interrupted = interrupted
+                    self._brain.append_assistant_text(outcome.spoken_text, interrupted=interrupted)
                     break
 
         outcome.total_ms = int((time.perf_counter() - turn_t0) * 1000)
