@@ -108,6 +108,11 @@ def test_router() -> None:
         ("帮我记一下 买咖啡豆", "quick_note", "买咖啡豆"),
         ("速记", "quick_note_mode", ""),
         ("记笔记", "quick_note_mode", ""),
+        ("请帮我记录一条笔记", "quick_note_mode", ""),
+        ("借条笔记", "quick_note_mode", ""),
+        ("我想输入一段内容", "dictate_mode", ""),
+        ("请帮我在当前的这个输入框中输入一段话", "dictate_mode", ""),
+        ("帮我记一下 明天开会", "quick_note", "明天开会"),
         ("我选中的这个词怎么读", "ask_selection", "我选中的这个词怎么读"),
         ("解释一下我选中的这段", "ask_selection", "解释一下我选中的这段"),
         ("翻译所选内容", "ask_selection", "翻译所选内容"),
@@ -364,6 +369,21 @@ def test_polish_and_obsidian(tmp_dir: Path) -> None:
     print("[PASS] Polish/Vocabulary/ObsidianNote/Tools: scene routing, volume guard, safe tool memory OK")
 
 
+def test_voice_cues(settings: Settings) -> None:
+    from hey_note.voice_cues import VOICE_CUES, VoiceCuePlayer
+
+    player = VoiceCuePlayer(
+        voice=settings.doubao_voice,
+        project_root=settings.project_root,
+        sample_rate=settings.tts_sample_rate,
+    )
+    assert len(VOICE_CUES) == 8
+    for key in VOICE_CUES:
+        assert player.has_cue(key), f"Missing cached voice cue: {key} (run scripts/generate_voice_cues.py)"
+        assert player.duration_sec(key) > 0.3, f"Cached voice cue too short: {key}"
+    print(f"[PASS] VoiceCues: {player.cached_count()}/{len(VOICE_CUES)} cached Xiaohe 3.0 PCM cues loaded OK")
+
+
 def main() -> int:
     settings = Settings.from_env()
     tmp_dir = PROJECT_ROOT / ".tmp_selftest"
@@ -372,6 +392,7 @@ def main() -> int:
         test_router()
         test_macos_menubar_symbols()
         test_polish_and_obsidian(tmp_dir)
+        test_voice_cues(settings)
         test_aec_bridge()
         test_kws(settings, tmp_dir)
         test_vad_and_stt(settings, tmp_dir)

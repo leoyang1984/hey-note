@@ -107,6 +107,12 @@ _DICTATE_MODE_EXACT = {
     "dictate",
 }
 
+_DICTATE_MODE_RE = re.compile(
+    r"^\s*(?:请帮我|帮我|请|我想|我要|给我)?(?:在(?:当前)?(?:的)?(?:这个)?输入框(?:中|里)?)?"
+    r"(?:语音输入|开始听写|听写模式|输入模式|打字|输入(?:一段|一些|点|个)?(?:内容|话|文字)?)"
+    r"[\s,，。.!！?？:：、]*$"
+)
+
 _DICTATE_PREFIX_RE = re.compile(
     r"^\s*(?:请帮我|帮我|给我|请)?(?:语音输入|输入一下|输入|打字|type|dictate)"
     r"[\s,，:：、]*(.+)$",
@@ -117,11 +123,17 @@ _QUICK_NOTE_MODE_EXACT = {
     "速记",
     "语音速记",
     "记一条笔记",
+    "借条笔记",
     "记笔记",
     "记灵感",
     "记录灵感",
     "quicknote",
 }
+
+_QUICK_NOTE_MODE_RE = re.compile(
+    r"^\s*(?:请帮我|帮我|请|我想|我要|给我)?(?:语音速记|速记一下|速记|记一条笔记|记录一条笔记|记一条灵感|记录一条灵感|记笔记|记录笔记|记灵感|记录灵感|借条笔记|写条笔记|记个笔记)"
+    r"[\s,，。.!！?？:：、]*$"
+)
 
 _QUICK_NOTE_PREFIX_RE = re.compile(
     r"^\s*(?:帮我|请帮我|给我)?"
@@ -205,8 +217,8 @@ def match_intent(
     if len(compact) <= 8 and compact in _SEND_NOW_EXACT:
         return LocalIntent(kind="send_now", auto_send=True)
 
-    # Standalone dictation mode trigger
-    if compact in _DICTATE_MODE_EXACT:
+    # Standalone dictation mode trigger (including natural bare requests like "我想输入一段内容")
+    if compact in _DICTATE_MODE_EXACT or _DICTATE_MODE_RE.match(stripped):
         return LocalIntent(kind="dictate_mode")
 
     # Sleep / cancel check (short utterances only, to avoid false positives in questions)
@@ -215,8 +227,8 @@ def match_intent(
             if compact == phrase or compact.startswith(phrase) or compact.endswith(phrase):
                 return LocalIntent(kind="sleep")
 
-    # Quick-note mode trigger (exact short command)
-    if compact in _QUICK_NOTE_MODE_EXACT:
+    # Quick-note mode trigger (exact or natural bare request like "请帮我记录一条笔记" / "借条笔记")
+    if compact in _QUICK_NOTE_MODE_EXACT or _QUICK_NOTE_MODE_RE.match(stripped):
         return LocalIntent(kind="quick_note_mode")
 
     # One-shot quick note into Obsidian ("速记 明天记得买牛奶" / "记一条笔记 ...")

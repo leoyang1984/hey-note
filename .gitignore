@@ -12,3 +12,4 @@ models/
 HeyNote.app/
 bin/
 vocabulary.json
+assets/voice_cache/

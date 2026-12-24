@@ -47,6 +47,7 @@ class ConversationEngine:
         on_tool_event: Callable[[str, dict[str, Any]], None] | None = None,
         on_before_speak: Callable[[], bool] | None = None,
         on_first_llm_chunk: Callable[[int], None] | None = None,
+        play_cue_fn: Callable[[str], tuple[bool, bool]] | None = None,
     ) -> TurnOutcome:
         turn_t0 = time.perf_counter()
         outcome = TurnOutcome()
@@ -115,7 +116,14 @@ class ConversationEngine:
             if len(results) == 1:
                 tc, res = results[0]
                 if tc.name == "save_note" and res.get("ok") is True:
-                    confirm = "已记进今天的笔记了。"
+                    confirm = "已经整理好，记进今天的笔记了。"
+                    if play_cue_fn is not None:
+                        played, interrupted = play_cue_fn("note_saved")
+                        if played:
+                            outcome.spoken_text = confirm
+                            outcome.interrupted = interrupted
+                            self._brain.append_assistant_text(confirm, interrupted=interrupted)
+                            break
                     spoken, interrupted = _deliver_stream(iter([confirm]))
                     outcome.spoken_text = spoken
                     outcome.interrupted = interrupted
@@ -124,11 +132,16 @@ class ConversationEngine:
                 if tc.name == "open_app" and res.get("ok") is True:
                     app_name = str(res.get("app", ""))
                     outcome.did_open_app = True
+                    if play_cue_fn is not None:
+                        play_cue_fn("app_opened")
                     self._brain.append_assistant_text(f"已为你打开 {app_name}。")
                     break
                 if tc.name == "type_text" and res.get("ok") is True:
+                    sent = bool(res.get("sent"))
+                    if play_cue_fn is not None:
+                        play_cue_fn("dictate_sent" if sent else "dictate_done")
                     self._brain.append_assistant_text(
-                        "已输入并发送。" if res.get("sent") else "已输入到当前输入框。"
+                        "已经输入并发送了。" if sent else "已经输好了。"
                     )
                     break
 

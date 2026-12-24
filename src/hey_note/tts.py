@@ -396,6 +396,68 @@ class DoubaoStreamingTTS:
             except queue.Empty:
                 break
 
+    def synthesize_pcm(self, text: str, timeout: float = 15.0) -> bytes:
+        """Synthesize a short phrase to raw 24 kHz mono int16 LE PCM bytes (for local cue caching)."""
+        cleaned = text.strip()
+        if not cleaned:
+            return b""
+        headers = {
+            "Content-Type": "application/json",
+            "X-Api-Key": self._api_key,
+            "X-Request-Id": str(uuid.uuid4()),
+        }
+        payload = {
+            "text": cleaned,
+            "model_id": self._model_id,
+            "enable_subtitle": False,
+            "output_format": {
+                "format": "pcm",
+                "sample_rate": self._sample_rate,
+            },
+        }
+        out = bytearray()
+        carry = b""
+        with self._client.stream(
+            "POST",
+            self._endpoint,
+            headers=headers,
+            json=payload,
+            timeout=httpx.Timeout(connect=10.0, read=timeout, write=10.0, pool=10.0),
+        ) as resp:
+            if resp.status_code >= 400:
+                body = resp.read().decode("utf-8", errors="replace")[:240]
+                raise RuntimeError(f"Doubao TTS HTTP {resp.status_code}: {body}")
+            for raw_line in resp.iter_lines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith("data:"):
+                    line = line[5:].strip()
+                if not line or line == "[DONE]":
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                event = obj.get("event")
+                if event == "audio" and isinstance(obj.get("audio"), str):
+                    decoded = base64.b64decode(obj["audio"])
+                    if not decoded:
+                        continue
+                    data = carry + decoded
+                    if len(data) % 2:
+                        carry = data[-1:]
+                        data = data[:-1]
+                    else:
+                        carry = b""
+                    if data:
+                        out.extend(data)
+                elif event == "error" or obj.get("error"):
+                    raise RuntimeError(f"Doubao TTS error: {obj}")
+        if not out:
+            raise RuntimeError("Doubao TTS returned empty PCM audio")
+        return bytes(out)
+
     def _stream_doubao_pcm(
         self,
         text: str,
