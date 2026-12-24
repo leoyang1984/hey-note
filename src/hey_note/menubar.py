@@ -181,6 +181,13 @@ class HeyNoteMenuBarController(NSObject):
         self.hud_item.setState_(NSOnState)
         self.menu.addItem_(self.hud_item)
 
+        self.barge_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "免唤醒直插话（硬件 AEC）", "onToggleBargeIn:", ""
+        )
+        self.barge_item.setTarget_(self)
+        self.barge_item.setState_(NSOnState)
+        self.menu.addItem_(self.barge_item)
+
         self.autostart_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
             "开机自动启动", "onToggleAutostart:", ""
         )
@@ -346,6 +353,17 @@ class HeyNoteMenuBarController(NSObject):
         enabled = is_autostart_enabled()
         self.autostart_item.setState_(NSOnState if enabled else NSOffState)
 
+        if self.daemon is not None and self.daemon.aec_active:
+            self.barge_item.setTitle_("免唤醒直插话（硬件 AEC ✓）")
+            self.barge_item.setEnabled_(True)
+            self.barge_item.setState_(
+                NSOnState if self.daemon.direct_barge_in_enabled else NSOffState
+            )
+        else:
+            self.barge_item.setTitle_("免唤醒直插话（等待 AEC）")
+            self.barge_item.setEnabled_(True)
+            self.barge_item.setState_(NSOffState)
+
     # NSMenuDelegate
     def menuWillOpen_(self, menu) -> None:
         self._refresh_system_items()
@@ -376,6 +394,13 @@ class HeyNoteMenuBarController(NSObject):
         new_enabled = not self.hud.enabled
         self.hud.set_enabled(new_enabled)
         self.hud_item.setState_(NSOnState if new_enabled else NSOffState)
+
+    def onToggleBargeIn_(self, sender) -> None:
+        if self.daemon is None:
+            return
+        new_enabled = not self.daemon.direct_barge_in_enabled
+        self.daemon.set_direct_barge_in(new_enabled)
+        self.barge_item.setState_(NSOnState if new_enabled else NSOffState)
 
     def onToggleAutostart_(self, sender) -> None:
         if is_autostart_enabled():

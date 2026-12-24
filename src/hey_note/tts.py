@@ -1,4 +1,4 @@
-"""Streaming Doubao Seed-TTS 3.0 native PCM playback with prefetch queue & 30ms fade-out."""
+"""Doubao Seed-TTS 3.0 streaming playback: Bidirectional WebSocket + HTTP PCM + say fallback."""
 
 from __future__ import annotations
 
@@ -9,12 +9,16 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 import uuid
 
 import httpx
 import numpy as np
 import sounddevice as sd
+from websockets.sync.client import connect as ws_connect
+
+from .audio_bridge import BaseAudioIO
 
 
 def _apply_fade_out(pcm_bytes: bytes, fade_ms: int = 30, sample_rate: int = 24000) -> bytes:
@@ -31,6 +35,92 @@ def _apply_fade_out(pcm_bytes: bytes, fade_ms: int = 30, sample_rate: int = 2400
     return np.clip(samples, -32768, 32767).astype(np.int16).tobytes()
 
 
+class DoubaoBidiWebSocketSession:
+    """Connects to Doubao Seed-TTS 3.0 Bidirectional WebSocket in parallel with LLM startup."""
+
+    def __init__(
+        self,
+        api_key: str,
+        ws_url: str,
+        model_id: str,
+        sample_rate: int = 24000,
+        open_timeout: float = 3.5,
+    ) -> None:
+        self._api_key = api_key
+        self._ws_url = ws_url
+        self._model_id = model_id
+        self._sample_rate = sample_rate
+        self._open_timeout = open_timeout
+        self._ws = None
+        self._ready = threading.Event()
+        self._error: BaseException | None = None
+        self._closed = False
+        self.created_at = time.monotonic()
+        self._thread = threading.Thread(target=self._connect_and_init, daemon=True)
+        self._thread.start()
+
+    def _connect_and_init(self) -> None:
+        try:
+            headers = {
+                "X-Api-Key": self._api_key,
+                "X-Request-Id": str(uuid.uuid4()),
+            }
+            ws = ws_connect(
+                self._ws_url,
+                additional_headers=headers,
+                proxy=None,
+                open_timeout=self._open_timeout,
+                close_timeout=1.0,
+            )
+            if self._closed:
+                ws.close()
+                return
+            ws.send(
+                json.dumps(
+                    {
+                        "event": "init",
+                        "model_id": self._model_id,
+                        "output_format": {"format": "pcm", "sample_rate": self._sample_rate},
+                        "enable_subtitle": False,
+                    }
+                )
+            )
+            raw = ws.recv(timeout=self._open_timeout)
+            msg = json.loads(raw)
+            if msg.get("event") != "ready":
+                raise RuntimeError(f"Doubao WS init unexpected response: {msg}")
+            self._ws = ws
+        except BaseException as exc:
+            self._error = exc
+        finally:
+            self._ready.set()
+
+    def is_usable(self, max_age: float = 25.0) -> bool:
+        if self._closed or (time.monotonic() - self.created_at) > max_age:
+            return False
+        if self._ready.is_set() and (self._error is not None or self._ws is None):
+            return False
+        return True
+
+    def wait_ready(self, timeout: float = 3.5):
+        self._ready.wait(timeout=timeout)
+        if self._error is not None:
+            raise self._error
+        if self._ws is None:
+            raise RuntimeError("Doubao WS session closed or timed out")
+        return self._ws
+
+    def close(self) -> None:
+        self._closed = True
+        ws = self._ws
+        self._ws = None
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                pass
+
+
 class DoubaoStreamingTTS:
     def __init__(
         self,
@@ -45,10 +135,12 @@ class DoubaoStreamingTTS:
         self._model_id = model_id
         self._voice = voice
         self._sample_rate = sample_rate
-        self._endpoint = (
-            f"{self._base_url}/api/v3/text-to-speech/"
-            f"{urllib.parse.quote(self._voice, safe='')}/streaming"
+        encoded_voice = urllib.parse.quote(self._voice, safe="")
+        self._endpoint = f"{self._base_url}/api/v3/text-to-speech/{encoded_voice}/streaming"
+        ws_base = (
+            self._base_url.replace("https://", "wss://").replace("http://", "ws://")
         )
+        self._ws_url = f"{ws_base}/api/v3/text-to-speech/{encoded_voice}/streaming-input"
         self._client = httpx.Client(
             timeout=httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0),
             trust_env=False,
@@ -58,12 +150,230 @@ class DoubaoStreamingTTS:
         self._client.close()
 
     def warmup(self) -> None:
-        """Pre-establish keep-alive TCP/TLS connection to Doubao endpoint."""
+        """Pre-establish keep-alive TCP/TLS connection to Doubao HTTP endpoint."""
         try:
             with self._client.stream("GET", self._base_url, timeout=5.0) as resp:
                 resp.read()
         except Exception:
             pass
+
+    def open_bidi_session(self) -> DoubaoBidiWebSocketSession:
+        """Start connecting a Bidirectional WebSocket TTS session in the background."""
+        return DoubaoBidiWebSocketSession(
+            api_key=self._api_key,
+            ws_url=self._ws_url,
+            model_id=self._model_id,
+            sample_rate=self._sample_rate,
+        )
+
+    def _fallback_say(self, text: str, cancel_event: threading.Event) -> bool:
+        if sys.platform != "darwin":
+            return False
+        proc = subprocess.Popen(
+            ["say", "-v", "Tingting", text],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            while proc.poll() is None:
+                if cancel_event.wait(0.05):
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    return True
+            return False
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+    def speak_chunks_ws(
+        self,
+        chunks: Iterable[str],
+        cancel_event: threading.Event,
+        audio_io: BaseAudioIO | None = None,
+        bidi_session: DoubaoBidiWebSocketSession | None = None,
+        on_text_sent: Callable[[str], None] | None = None,
+        on_first_audio: Callable[[], None] | None = None,
+    ) -> tuple[str, bool]:
+        """Real-time incremental Bidirectional WebSocket TTS streaming.
+        Falls back cleanly to HTTP PCM streaming if WS fails before emitting audio.
+        """
+        buffered_chunks: list[str] = []
+        sent_parts: list[str] = []
+        got_audio = False
+        interrupted = False
+
+        session = bidi_session or self.open_bidi_session()
+        ws = None
+        try:
+            ws = session.wait_ready(timeout=2.5)
+        except Exception as exc:
+            session.close()
+            if cancel_event.is_set():
+                return "", True
+            print(f"[TTS] 双向 WebSocket 连接失败 ({exc})，回退至 HTTP 流式。")
+            return self.speak_stream(
+                chunks,
+                cancel_event,
+                audio_io=audio_io,
+                on_sentence_spoken=on_text_sent,
+                on_first_audio=on_first_audio,
+            )
+
+        if cancel_event.is_set():
+            session.close()
+            return "", True
+
+        if audio_io is not None:
+            audio_io.begin_tts_playback()
+            out_stream = None
+        else:
+            out_stream = sd.RawOutputStream(
+                samplerate=self._sample_rate,
+                channels=1,
+                dtype="int16",
+                blocksize=int(self._sample_rate * 0.04),
+            )
+            out_stream.start()
+
+        sender_done = threading.Event()
+        sender_err: list[BaseException] = []
+
+        def sender() -> None:
+            try:
+                for piece in chunks:
+                    if cancel_event.is_set():
+                        try:
+                            ws.send(json.dumps({"event": "interrupt"}))
+                        except Exception:
+                            pass
+                        return
+                    text = piece.strip()
+                    if not text:
+                        continue
+                    buffered_chunks.append(text)
+                    sent_parts.append(text)
+                    if on_text_sent is not None:
+                        on_text_sent(text)
+                    ws.send(json.dumps({"event": "text", "content": text}))
+                if not cancel_event.is_set():
+                    ws.send(json.dumps({"event": "close"}))
+            except Exception as exc:
+                if not cancel_event.is_set():
+                    sender_err.append(exc)
+            finally:
+                sender_done.set()
+
+        send_thread = threading.Thread(target=sender, daemon=True)
+        send_thread.start()
+
+        carry = b""
+        slice_bytes = int(self._sample_rate * 0.04) * 2
+        try:
+            while True:
+                if cancel_event.is_set():
+                    interrupted = True
+                    break
+                try:
+                    raw = ws.recv(timeout=0.08)
+                except TimeoutError:
+                    continue
+                if isinstance(raw, bytes):
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                event = obj.get("event")
+                if event == "audio" and isinstance(obj.get("audio"), str):
+                    decoded = base64.b64decode(obj["audio"])
+                    if not decoded:
+                        continue
+                    data = carry + decoded
+                    if len(data) % 2:
+                        carry = data[-1:]
+                        data = data[:-1]
+                    else:
+                        carry = b""
+                    if not data:
+                        continue
+                    if not got_audio:
+                        got_audio = True
+                        if on_first_audio is not None:
+                            on_first_audio()
+                    if audio_io is not None:
+                        audio_io.write_tts_pcm(data)
+                    elif out_stream is not None:
+                        for offset in range(0, len(data), slice_bytes):
+                            chunk = data[offset : offset + slice_bytes]
+                            if cancel_event.is_set():
+                                faded = _apply_fade_out(chunk, fade_ms=30, sample_rate=self._sample_rate)
+                                if faded:
+                                    out_stream.write(faded)
+                                interrupted = True
+                                break
+                            out_stream.write(chunk)
+                        if interrupted:
+                            break
+                elif event == "final":
+                    break
+                elif event == "error" or obj.get("error"):
+                    raise RuntimeError(f"Doubao WS error: {obj}")
+
+            if audio_io is not None:
+                if interrupted or cancel_event.is_set():
+                    audio_io.stop_tts_playback()
+                    interrupted = True
+                else:
+                    interrupted = audio_io.finish_tts_playback(cancel_event)
+            elif out_stream is not None:
+                try:
+                    out_stream.stop()
+                    out_stream.close()
+                except Exception:
+                    pass
+                out_stream = None
+        except Exception as exc:
+            if not cancel_event.is_set() and not got_audio:
+                print(f"[TTS] 双向 WebSocket 合成异常 ({exc})，回退至 HTTP 流式。")
+                if audio_io is not None:
+                    audio_io.stop_tts_playback()
+                elif out_stream is not None:
+                    try:
+                        out_stream.close()
+                    except Exception:
+                        pass
+                session.close()
+                send_thread.join(timeout=0.5)
+                fallback_text = "".join(buffered_chunks).strip()
+                if fallback_text:
+                    return self.speak_stream(
+                        [fallback_text],
+                        cancel_event,
+                        audio_io=audio_io,
+                        on_sentence_spoken=None,
+                        on_first_audio=on_first_audio,
+                    )
+                return "", False
+            if not cancel_event.is_set():
+                print(f"[TTS] 双向 WebSocket 接收中断: {exc}")
+        finally:
+            if cancel_event.is_set():
+                try:
+                    ws.send(json.dumps({"event": "interrupt"}))
+                except Exception:
+                    pass
+            session.close()
+            send_thread.join(timeout=1.0)
+            if out_stream is not None:
+                try:
+                    out_stream.close()
+                except Exception:
+                    pass
+
+        return "".join(sent_parts), interrupted
 
     def _put_item(
         self,
@@ -86,36 +396,12 @@ class DoubaoStreamingTTS:
             except queue.Empty:
                 break
 
-    def _fallback_say(self, text: str, cancel_event: threading.Event) -> bool:
-        """Offline fallback using macOS built-in Tingting voice. Returns True if interrupted."""
-        if sys.platform != "darwin":
-            return False
-        proc = subprocess.Popen(
-            ["say", "-v", "Tingting", text],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        try:
-            while proc.poll() is None:
-                if cancel_event.wait(0.05):
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=0.5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                    return True
-            return False
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-
     def _stream_doubao_pcm(
         self,
         text: str,
         pcm_queue: queue.Queue[tuple[str, object]],
         cancel_event: threading.Event,
     ) -> None:
-        """Stream native 24kHz mono int16 PCM chunks from Doubao TTS 3.0 into pcm_queue."""
         headers = {
             "Content-Type": "application/json",
             "X-Api-Key": self._api_key,
@@ -183,12 +469,11 @@ class DoubaoStreamingTTS:
         self,
         sentences: Iterable[str],
         cancel_event: threading.Event,
+        audio_io: BaseAudioIO | None = None,
         on_sentence_spoken: Callable[[str], None] | None = None,
         on_first_audio: Callable[[], None] | None = None,
     ) -> tuple[str, bool]:
-        """Speak sentences via native PCM streaming + prefetch queue (0ms inter-sentence gap).
-        Returns (spoken_text, interrupted).
-        """
+        """HTTP PCM streaming + producer-consumer prefetch queue (fallback path)."""
         pcm_queue: queue.Queue[tuple[str, object]] = queue.Queue(maxsize=64)
 
         def producer() -> None:
@@ -219,49 +504,61 @@ class DoubaoStreamingTTS:
         prod_thread = threading.Thread(target=producer, daemon=True)
         prod_thread.start()
 
-        # ~40ms per slice at 24kHz mono int16 (2 bytes/sample = 1920 bytes)
         slice_bytes = int(self._sample_rate * 0.04) * 2
         spoken_parts: list[str] = []
         interrupted = False
         first_audio_fired = False
 
-        try:
-            with sd.RawOutputStream(
+        if audio_io is not None:
+            audio_io.begin_tts_playback()
+            out_stream = None
+        else:
+            out_stream = sd.RawOutputStream(
                 samplerate=self._sample_rate,
                 channels=1,
                 dtype="int16",
                 blocksize=int(self._sample_rate * 0.04),
-            ) as out_stream:
-                while True:
-                    if cancel_event.is_set():
+            )
+            out_stream.start()
+
+        try:
+            while True:
+                if cancel_event.is_set():
+                    interrupted = True
+                    break
+                try:
+                    kind, payload = pcm_queue.get(timeout=0.05)
+                except queue.Empty:
+                    if not prod_thread.is_alive():
+                        break
+                    continue
+
+                if kind == "done":
+                    break
+                if kind == "sentence_start":
+                    text = str(payload)
+                    spoken_parts.append(text)
+                    if on_sentence_spoken is not None:
+                        on_sentence_spoken(text)
+                    continue
+                if kind == "fallback":
+                    text, err = payload  # type: ignore[misc]
+                    print(f"[TTS] Doubao unavailable ({err}); falling back to macOS say.")
+                    was_cut = self._fallback_say(str(text), cancel_event)
+                    if was_cut or cancel_event.is_set():
                         interrupted = True
                         break
-                    try:
-                        kind, payload = pcm_queue.get(timeout=0.05)
-                    except queue.Empty:
-                        if not prod_thread.is_alive():
-                            break
-                        continue
-
-                    if kind == "done":
-                        break
-                    if kind == "sentence_start":
-                        text = str(payload)
-                        spoken_parts.append(text)
-                        if on_sentence_spoken is not None:
-                            on_sentence_spoken(text)
-                        continue
-                    if kind == "fallback":
-                        text, err = payload  # type: ignore[misc]
-                        print(f"[TTS] Doubao unavailable ({err}); falling back to macOS say.")
-                        was_cut = self._fallback_say(str(text), cancel_event)
-                        if was_cut or cancel_event.is_set():
-                            interrupted = True
-                            break
-                        continue
-                    if kind == "pcm":
-                        data = payload  # type: ignore[assignment]
-                        assert isinstance(data, (bytes, bytearray))
+                    continue
+                if kind == "pcm":
+                    data = payload  # type: ignore[assignment]
+                    assert isinstance(data, (bytes, bytearray))
+                    if audio_io is not None:
+                        if not first_audio_fired:
+                            first_audio_fired = True
+                            if on_first_audio is not None:
+                                on_first_audio()
+                        audio_io.write_tts_pcm(bytes(data))
+                    elif out_stream is not None:
                         for offset in range(0, len(data), slice_bytes):
                             chunk = bytes(data[offset : offset + slice_bytes])
                             if not chunk:
@@ -279,8 +576,21 @@ class DoubaoStreamingTTS:
                             out_stream.write(chunk)
                         if interrupted:
                             break
+
+            if audio_io is not None:
+                if interrupted or cancel_event.is_set():
+                    audio_io.stop_tts_playback()
+                    interrupted = True
+                else:
+                    interrupted = audio_io.finish_tts_playback(cancel_event)
         finally:
             self._drain_queue(pcm_queue)
             prod_thread.join(timeout=1.0)
+            if out_stream is not None:
+                try:
+                    out_stream.stop()
+                    out_stream.close()
+                except Exception:
+                    pass
 
         return "".join(spoken_parts), interrupted

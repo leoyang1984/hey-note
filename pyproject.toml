@@ -15,6 +15,7 @@ dependencies = [
     "sentencepiece>=0.2.0",
     "pyobjc-framework-Cocoa>=10.0",
     "pyobjc-framework-Quartz>=10.0",
+    "websockets>=14.0",
 ]
 
 [project.scripts]

@@ -1,17 +1,17 @@
-"""Main voice daemon for hey-note (CLI & macOS menu bar)."""
+"""Main voice daemon for hey-note (CLI & macOS menu bar) with Hardware AEC & Bidi WS."""
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 import itertools
 import queue
-import sys
 import threading
 import time
 
 import numpy as np
-import sounddevice as sd
 
+from .audio_bridge import BaseAudioIO, create_audio_io
 from .config import Settings
 from .input_injector import paste_text_and_maybe_send, press_send_key
 from .llm import DeepSeekBrain
@@ -56,16 +56,22 @@ class HeyNoteDaemon:
         self._on_state_change = on_state_change
         self._on_activity = on_activity
         self._on_toast = on_toast
-        self.audio_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=200)
         self.stop_event = threading.Event()
         self.cancel_event = threading.Event()
         self.state_lock = threading.Lock()
         self.state = STATE_IDLE
         self.muted = False
         self.use_cmd_enter = False
+        self.direct_barge_in_enabled = True
         self.followup_mode = False
         self._turn_id = 0
+        self._speaking_started_at = 0.0
+        self._barge_preroll: deque[np.ndarray] = deque(maxlen=8)  # 0.8s @ 100ms
+        self._barge_speech_streak = 0
         self.worker_thread: threading.Thread | None = None
+        self.audio_io: BaseAudioIO | None = None
+        self._prewarmed_ws = None
+        self._ws_lock = threading.Lock()
 
         print("[Init] 正在加载本地唤醒模型 (hey note)...")
         self.wake = WakeWordDetector(
@@ -88,6 +94,14 @@ class HeyNoteDaemon:
             threshold=settings.vad_threshold,
             min_silence_duration=1.4,
             max_speech_duration=45.0,
+        )
+        # Dedicated barge-in VAD for wake-word-free direct interruption (requires AEC)
+        self.barge_vad = UtteranceCollector(
+            vad_path=settings.vad_path,
+            sample_rate=settings.sample_rate,
+            threshold=settings.barge_in_vad_threshold,
+            min_silence_duration=0.4,
+            min_speech_duration=0.2,
         )
         print("[Init] 正在加载 SenseVoice-small 本地识别模型...")
         self.stt = SenseVoiceSTT(stt_dir=settings.stt_dir, num_threads=4)
@@ -113,6 +127,10 @@ class HeyNoteDaemon:
             if settings.has_doubao_key
             else None
         )
+
+    @property
+    def aec_active(self) -> bool:
+        return self.audio_io is not None and self.audio_io.aec_enabled
 
     def _emit_state(self, state: str, label: str | None = None) -> None:
         if self._on_state_change is not None:
@@ -142,6 +160,10 @@ class HeyNoteDaemon:
             else:
                 self.state = new_state
             effective = self.state
+            if effective == STATE_SPEAKING:
+                self._speaking_started_at = time.monotonic()
+                self._barge_speech_streak = 0
+                self._barge_preroll.clear()
         self._emit_state(effective, label)
 
     def _get_state(self) -> str:
@@ -166,6 +188,10 @@ class HeyNoteDaemon:
             else:
                 self.state = new_state
             effective = self.state
+            if effective == STATE_SPEAKING:
+                self._speaking_started_at = time.monotonic()
+                self._barge_speech_streak = 0
+                self._barge_preroll.clear()
         self._emit_state(effective)
         return True
 
@@ -177,15 +203,50 @@ class HeyNoteDaemon:
         self._emit_state(STATE_THINKING)
         return turn_id
 
+    def _prewarm_bidi_ws(self) -> None:
+        if self.tts is None or not self.settings.doubao_use_websocket:
+            return
+        with self._ws_lock:
+            if self._prewarmed_ws is not None and self._prewarmed_ws.is_usable():
+                return
+            if self._prewarmed_ws is not None:
+                self._prewarmed_ws.close()
+            self._prewarmed_ws = self.tts.open_bidi_session()
+
+    def _take_bidi_ws(self):
+        if self.tts is None or not self.settings.doubao_use_websocket:
+            return None
+        with self._ws_lock:
+            ws = self._prewarmed_ws
+            self._prewarmed_ws = None
+        if ws is not None and ws.is_usable():
+            return ws
+        if ws is not None:
+            ws.close()
+        return self.tts.open_bidi_session()
+
+    def _discard_bidi_ws(self) -> None:
+        with self._ws_lock:
+            ws = self._prewarmed_ws
+            self._prewarmed_ws = None
+        if ws is not None:
+            ws.close()
+
     def _warmup_connections(self) -> None:
         if self.brain is not None:
             threading.Thread(target=self.brain.warmup, daemon=True).start()
         if self.tts is not None:
             threading.Thread(target=self.tts.warmup, daemon=True).start()
+        self._prewarm_bidi_ws()
 
-    def _enter_followup_after_guard(self, turn_id: int, guard_sec: float = 0.35) -> None:
-        # Short guard window so Mac mini chime/speaker reverberation doesn't trigger follow-up VAD
-        time.sleep(guard_sec)
+    def _drain_audio_queue(self) -> None:
+        if self.audio_io is not None:
+            self.audio_io.drain_mic_queue()
+
+    def _enter_followup_after_guard(self, turn_id: int, guard_sec: float = 0.25) -> None:
+        # With hardware AEC, only a brief guard is needed; without AEC, give room reverb time to decay
+        effective_guard = 0.12 if self.aec_active else guard_sec
+        time.sleep(effective_guard)
         if not self.stop_event.is_set() and self._is_turn_active(turn_id):
             if self.muted:
                 self._set_state_for_turn(turn_id, STATE_MUTED)
@@ -193,35 +254,28 @@ class HeyNoteDaemon:
                 self._drain_audio_queue()
                 self._start_listening(followup=True)
 
-    def _drain_audio_queue(self) -> None:
-        while True:
-            try:
-                self.audio_queue.get_nowait()
-            except queue.Empty:
-                break
-
-    def _audio_callback(self, indata, frames, time_info, status) -> None:
-        chunk = np.copy(indata[:, 0])
-        try:
-            self.audio_queue.put_nowait(chunk)
-        except queue.Full:
-            try:
-                self.audio_queue.get_nowait()
-                self.audio_queue.put_nowait(chunk)
-            except queue.Empty:
-                pass
-
-    def _start_listening(self, followup: bool = False) -> None:
+    def _start_listening(
+        self,
+        followup: bool = False,
+        preroll: list[np.ndarray] | None = None,
+    ) -> None:
         self._next_turn_id()
         self.followup_mode = followup
         self.wake.reset()
         self.vad.reset()
+        self.barge_vad.reset()
+        self._barge_speech_streak = 0
+        if preroll:
+            for chunk in preroll:
+                self.vad.accept_chunk(chunk, initial_timeout=self.settings.initial_listen_timeout)
         self._set_state(
             STATE_LISTENING,
             f"追问中…（{self.settings.followup_seconds:.0f}秒内可直接说）" if followup else None,
         )
         if followup:
             print(f"[State] 追问窗口已开启（{self.settings.followup_seconds:.0f}秒内可直接继续说）...")
+        elif preroll:
+            print("[State] 直接插话 -> 正在继续听你说...")
         else:
             print("[State] 正在听你说...")
 
@@ -234,18 +288,26 @@ class HeyNoteDaemon:
         print("[State] 语音输入模式已开启，请说话（说完自动粘贴；结尾说“并发送”可直接发送）...")
         self._emit_activity("等待语音输入…")
 
-    def _trigger_barge_in(self, reason: str, start_listen: bool = True) -> None:
+    def _trigger_barge_in(
+        self,
+        reason: str,
+        start_listen: bool = True,
+        play_chime: bool = True,
+        preroll: list[np.ndarray] | None = None,
+    ) -> None:
         print(f"[Interrupt] {reason} -> 立即打断播报")
         self._next_turn_id()
         self.cancel_event.set()
-        if start_listen:
+        if self.audio_io is not None:
+            self.audio_io.stop_tts_playback()
+        if start_listen and play_chime:
             play_wake()
         if self.worker_thread is not None and self.worker_thread.is_alive():
-            self.worker_thread.join(timeout=1.0)
+            self.worker_thread.join(timeout=0.8)
         self.wake.reset()
         self._drain_audio_queue()
         if start_listen:
-            self._start_listening(followup=False)
+            self._start_listening(followup=False, preroll=preroll)
         else:
             self._set_state(STATE_IDLE)
 
@@ -256,7 +318,7 @@ class HeyNoteDaemon:
         self.cancel_event.clear()
         if not self._set_state_for_turn(turn_id, STATE_SPEAKING):
             return
-        self.tts.speak_stream([text], self.cancel_event)
+        self.tts.speak_stream([text], self.cancel_event, audio_io=self.audio_io)
 
     def _perform_injection(
         self,
@@ -431,12 +493,24 @@ class HeyNoteDaemon:
 
             self.cancel_event.clear()
             self.wake.reset()
+            self.barge_vad.reset()
 
+            use_ws = self.tts is not None and self.settings.doubao_use_websocket
             turn_t0 = time.perf_counter()
-            sentences = self.brain.stream_sentences(cleaned, self.cancel_event)
-            first_chunk = next(sentences, None)
+
+            # Reuse pre-warmed Doubao Bidirectional WebSocket opened at wake time!
+            bidi_session = self._take_bidi_ws() if use_ws else None
+
+            if use_ws:
+                chunks = self.brain.stream_text_chunks(cleaned, self.cancel_event)
+            else:
+                chunks = self.brain.stream_sentences(cleaned, self.cancel_event)
+
+            first_chunk = next(chunks, None)
             llm_first_ms = int((time.perf_counter() - turn_t0) * 1000)
             if not self._is_turn_active(turn_id) or self.cancel_event.is_set():
+                if bidi_session is not None:
+                    bidi_session.close()
                 return
 
             if first_chunk is not None:
@@ -445,6 +519,8 @@ class HeyNoteDaemon:
                 )
                 if action_app is not None:
                     self.cancel_event.set()
+                    if bidi_session is not None:
+                        bidi_session.close()
                     ok = execute_open_app(action_app)
                     if ok:
                         print(f"[LLM->Local | {llm_first_ms}ms] 已打开 {action_app}")
@@ -458,39 +534,59 @@ class HeyNoteDaemon:
                         play_sleep()
                         self._set_state_for_turn(turn_id, STATE_IDLE)
                     return
-                if not remaining:
-                    sentence_stream = sentences
-                else:
-                    sentence_stream = itertools.chain([remaining], sentences)
+                stream = chunks if not remaining else itertools.chain([remaining], chunks)
             else:
-                sentence_stream = iter(())
+                stream = iter(())
 
             if not self._set_state_for_turn(turn_id, STATE_SPEAKING):
+                if bidi_session is not None:
+                    bidi_session.close()
                 return
 
             first_audio_ms: list[int] = []
+            subtitle_buf = ""
 
             def _on_first_audio() -> None:
                 if not first_audio_ms:
                     ms = int((time.perf_counter() - turn_t0) * 1000)
                     first_audio_ms.append(ms)
-                    print(f"[Timing] LLM首句={llm_first_ms}ms | 首声={ms}ms", flush=True)
+                    mode = "WS" if use_ws else "HTTP"
+                    print(f"[Timing|{mode}] LLM首块={llm_first_ms}ms | 首声={ms}ms", flush=True)
 
-            def _on_sentence_spoken(sentence: str) -> None:
-                print(f"[Hey Note] {sentence}", flush=True)
-                self._emit_state(STATE_SPEAKING, sentence)
+            def _on_text_chunk(piece: str) -> None:
+                nonlocal subtitle_buf
+                subtitle_buf += piece
+                if len(subtitle_buf) > 42:
+                    subtitle_buf = subtitle_buf[-36:]
+                self._emit_state(STATE_SPEAKING, subtitle_buf)
 
             if self.tts is not None:
-                spoken, interrupted = self.tts.speak_stream(
-                    sentence_stream,
-                    self.cancel_event,
-                    on_sentence_spoken=_on_sentence_spoken,
-                    on_first_audio=_on_first_audio,
-                )
+                if use_ws:
+                    spoken, interrupted = self.tts.speak_chunks_ws(
+                        stream,
+                        self.cancel_event,
+                        audio_io=self.audio_io,
+                        bidi_session=bidi_session,
+                        on_text_sent=_on_text_chunk,
+                        on_first_audio=_on_first_audio,
+                    )
+                else:
+                    spoken, interrupted = self.tts.speak_stream(
+                        stream,
+                        self.cancel_event,
+                        audio_io=self.audio_io,
+                        on_sentence_spoken=lambda s: (
+                            print(f"[Hey Note] {s}", flush=True),
+                            self._emit_state(STATE_SPEAKING, s),
+                        ),
+                        on_first_audio=_on_first_audio,
+                    )
+                if spoken:
+                    print(f"[Hey Note] {spoken}", flush=True)
             else:
                 parts: list[str] = []
                 interrupted = False
-                for s in sentence_stream:
+                for s in stream:
                     if self.cancel_event.is_set() or not self._is_turn_active(turn_id):
                         interrupted = True
                         break
@@ -519,6 +615,8 @@ class HeyNoteDaemon:
         if muted:
             self._next_turn_id()
             self.cancel_event.set()
+            if self.audio_io is not None:
+                self.audio_io.stop_tts_playback()
             self.wake.reset()
             self._set_state(STATE_MUTED)
             self._emit_activity("已暂停语音唤醒")
@@ -532,6 +630,10 @@ class HeyNoteDaemon:
         self.use_cmd_enter = use_cmd_enter
         label = "⌘ + 回车" if use_cmd_enter else "回车 (Return)"
         self._emit_activity(f"发送键已切换为 {label}")
+
+    def set_direct_barge_in(self, enabled: bool) -> None:
+        self.direct_barge_in_enabled = enabled
+        self._emit_activity("已开启免唤醒直插话" if enabled else "已关闭免唤醒直插话")
 
     def trigger_wake_manual(self) -> None:
         state = self._get_state()
@@ -564,8 +666,10 @@ class HeyNoteDaemon:
         state = self._get_state()
         if state in (STATE_SPEAKING, STATE_THINKING):
             self.cancel_event.set()
+            if self.audio_io is not None:
+                self.audio_io.stop_tts_playback()
             if self.worker_thread is not None and self.worker_thread.is_alive():
-                self.worker_thread.join(timeout=1.0)
+                self.worker_thread.join(timeout=0.8)
         play_wake()
         self._drain_audio_queue()
         self._start_dictating()
@@ -595,8 +699,13 @@ class HeyNoteDaemon:
     def stop(self) -> None:
         self.stop_event.set()
         self.cancel_event.set()
+        self._discard_bidi_ws()
+        if self.audio_io is not None:
+            self.audio_io.stop_tts_playback()
 
     def _stdin_watcher(self) -> None:
+        import sys
+
         if not sys.stdin.isatty():
             return
         while not self.stop_event.is_set():
@@ -616,9 +725,19 @@ class HeyNoteDaemon:
                 self._start_listening(followup=False)
 
     def run(self, enable_stdin: bool = True) -> None:
-        print("=" * 52)
-        print('Hey Note 已启动（说 "hey note" 唤醒；按回车也可手动唤醒/打断；Ctrl+C 退出）')
+        self.audio_io = create_audio_io(self.settings)
+
+        print("=" * 56)
+        print('Hey Note 已启动（说 "hey note" 或按 ⌥ Space 唤醒；⌥ D 语音输入）')
         print(f"  音色: {self.settings.doubao_voice} ({'已就绪' if self.tts else '未配置'})")
+        tts_mode = "双向 WebSocket 增量流式" if self.settings.doubao_use_websocket else "HTTP 原生 PCM 流式"
+        print(f"  语音传输: {tts_mode}")
+        aec_mode = (
+            "硬件级回声消除 (VoiceProcessingIO · 支持免唤醒直插话)"
+            if self.aec_active
+            else "标准声卡模式 (sounddevice)"
+        )
+        print(f"  音频通道: {aec_mode}")
         thinking_label = "思考已关" if self.settings.deepseek_disable_thinking else "思考已开"
         brain_status = (
             f"DeepSeek ({self.settings.deepseek_model}, {thinking_label}) 已就绪"
@@ -626,7 +745,7 @@ class HeyNoteDaemon:
             else f"DeepSeek ({self.settings.deepseek_model}) 未配置 DEEPSEEK_API_KEY，仅本地快指令可用"
         )
         print(f"  大脑: {brain_status}")
-        print("=" * 52)
+        print("=" * 56)
 
         self._emit_state(STATE_IDLE)
         if enable_stdin:
@@ -635,78 +754,102 @@ class HeyNoteDaemon:
         self._warmup_connections()
 
         try:
-            with sd.InputStream(
-                samplerate=self.settings.sample_rate,
-                channels=1,
-                dtype="float32",
-                blocksize=self.settings.chunk_samples,
-                callback=self._audio_callback,
-            ):
-                while not self.stop_event.is_set():
-                    try:
-                        chunk = self.audio_queue.get(timeout=0.1)
-                    except queue.Empty:
-                        continue
+            while not self.stop_event.is_set():
+                chunk = self.audio_io.read_mic_chunk(timeout=0.1)
+                if chunk is None:
+                    continue
 
-                    state = self._get_state()
-                    if state == STATE_MUTED:
-                        continue
-                    if state == STATE_IDLE:
-                        hit = self.wake.accept_chunk(chunk)
-                        if hit:
-                            print(f"[Wake] 检测到唤醒词: {hit}")
-                            play_wake()
-                            self._warmup_connections()
-                            self._drain_audio_queue()
-                            self._start_listening(followup=False)
-                    elif state == STATE_LISTENING:
-                        timeout = (
-                            self.settings.followup_seconds
-                            if self.followup_mode
-                            else self.settings.initial_listen_timeout
+                state = self._get_state()
+                if state == STATE_MUTED:
+                    continue
+                if state == STATE_IDLE:
+                    hit = self.wake.accept_chunk(chunk)
+                    if hit:
+                        print(f"[Wake] 检测到唤醒词: {hit}")
+                        play_wake()
+                        self._warmup_connections()
+                        self._drain_audio_queue()
+                        self._start_listening(followup=False)
+                elif state == STATE_LISTENING:
+                    timeout = (
+                        self.settings.followup_seconds
+                        if self.followup_mode
+                        else self.settings.initial_listen_timeout
+                    )
+                    status, utterance = self.vad.accept_chunk(chunk, initial_timeout=timeout)
+                    if status == "utterance" and utterance is not None:
+                        turn_id = self._begin_thinking_turn()
+                        self.worker_thread = threading.Thread(
+                            target=self._handle_utterance,
+                            args=(utterance, turn_id),
+                            daemon=True,
                         )
-                        status, utterance = self.vad.accept_chunk(chunk, initial_timeout=timeout)
-                        if status == "utterance" and utterance is not None:
-                            turn_id = self._begin_thinking_turn()
-                            self.worker_thread = threading.Thread(
-                                target=self._handle_utterance,
-                                args=(utterance, turn_id),
-                                daemon=True,
-                            )
-                            self.worker_thread.start()
-                        elif status == "timeout":
-                            if not self.followup_mode:
-                                play_sleep()
-                            print("[State] 未检测到说话，回到待机。")
-                            self.wake.reset()
-                            self._set_state(STATE_IDLE)
-                    elif state == STATE_DICTATING:
-                        status, utterance = self.dictate_vad.accept_chunk(
-                            chunk, initial_timeout=10.0
-                        )
-                        if status == "utterance" and utterance is not None:
-                            turn_id = self._begin_thinking_turn()
-                            self.worker_thread = threading.Thread(
-                                target=self._handle_dictation,
-                                args=(utterance, turn_id),
-                                daemon=True,
-                            )
-                            self.worker_thread.start()
-                        elif status == "timeout":
+                        self.worker_thread.start()
+                    elif status == "timeout":
+                        if not self.followup_mode:
                             play_sleep()
-                            print("[State] 未检测到语音输入，回到待机。")
-                            self._emit_activity("语音输入超时")
-                            self.wake.reset()
-                            self._set_state(STATE_IDLE)
-                    elif state in (STATE_THINKING, STATE_SPEAKING):
-                        hit = self.wake.accept_chunk(chunk)
-                        if hit:
-                            self._trigger_barge_in(f"检测到唤醒词 {hit}")
+                        print("[State] 未检测到说话，回到待机。")
+                        self.wake.reset()
+                        self._set_state(STATE_IDLE)
+                elif state == STATE_DICTATING:
+                    status, utterance = self.dictate_vad.accept_chunk(
+                        chunk, initial_timeout=10.0
+                    )
+                    if status == "utterance" and utterance is not None:
+                        turn_id = self._begin_thinking_turn()
+                        self.worker_thread = threading.Thread(
+                            target=self._handle_dictation,
+                            args=(utterance, turn_id),
+                            daemon=True,
+                        )
+                        self.worker_thread.start()
+                    elif status == "timeout":
+                        play_sleep()
+                        print("[State] 未检测到语音输入，回到待机。")
+                        self._emit_activity("语音输入超时")
+                        self.wake.reset()
+                        self._set_state(STATE_IDLE)
+                elif state == STATE_THINKING:
+                    hit = self.wake.accept_chunk(chunk)
+                    if hit:
+                        self._trigger_barge_in(f"检测到唤醒词 {hit}")
+                elif state == STATE_SPEAKING:
+                    self._barge_preroll.append(chunk)
+                    # Always keep wake-word interrupt working as a reliable trigger
+                    hit = self.wake.accept_chunk(chunk)
+                    if hit:
+                        self._trigger_barge_in(f"检测到唤醒词 {hit}")
+                        continue
+                    # Wake-word-free direct barge-in when hardware AEC is active
+                    if (
+                        self.aec_active
+                        and self.direct_barge_in_enabled
+                        and (time.monotonic() - self._speaking_started_at) >= 0.35
+                    ):
+                        rms = float(np.sqrt(np.mean(chunk * chunk)))
+                        is_speech = (
+                            rms >= self.settings.barge_in_min_rms
+                            and self.barge_vad.is_speech_chunk(chunk)
+                        )
+                        if is_speech:
+                            self._barge_speech_streak += 1
+                            if self._barge_speech_streak >= 3:
+                                preroll_copy = list(self._barge_preroll)
+                                self._trigger_barge_in(
+                                    f"免唤醒直接插话 (rms={rms:.3f})",
+                                    start_listen=True,
+                                    play_chime=False,
+                                    preroll=preroll_copy,
+                                )
+                        else:
+                            self._barge_speech_streak = 0
         except KeyboardInterrupt:
             print("\n[Exit] 正在退出 Hey Note...")
         finally:
             self.stop_event.set()
             self.cancel_event.set()
+            if self.audio_io is not None:
+                self.audio_io.close()
             if self.brain is not None:
                 self.brain.close()
             if self.tts is not None:

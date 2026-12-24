@@ -146,6 +146,32 @@ def test_macos_menubar_symbols() -> None:
     print(f"[PASS] MenuBar/HUD/Hotkeys/Autostart: {len(STATE_SYMBOLS)} SF Symbols & unit checks passed")
 
 
+def test_aec_bridge() -> None:
+    import threading
+    from hey_note.audio_bridge import AECAudioBridge, find_audio_bridge_binary
+
+    bridge_bin = find_audio_bridge_binary(PROJECT_ROOT)
+    assert bridge_bin is not None, "HeyNoteAudioBridge binary missing; run scripts/build_app.py first"
+    bridge = AECAudioBridge(bridge_bin)
+    try:
+        bridge.start()
+        chunk = bridge.read_mic_chunk(timeout=2.0)
+        assert chunk is not None and chunk.shape == (1600,), f"Unexpected AEC mic chunk: {None if chunk is None else chunk.shape}"
+        # Send 40ms of silence PCM, signal end of turn, and verify done event fires
+        bridge.begin_tts_playback()
+        bridge.write_tts_pcm(bytes(960 * 2))
+        ev = threading.Event()
+        cancelled = bridge.finish_tts_playback(ev)
+        assert cancelled is False
+        # Also verify immediate stop command works cleanly
+        bridge.begin_tts_playback()
+        bridge.write_tts_pcm(bytes(4800 * 2))
+        bridge.stop_tts_playback()
+        print(f"[PASS] Hardware AEC Bridge ({bridge_bin.name}): ready, mic chunk {chunk.shape}, play/stop OK")
+    finally:
+        bridge.close()
+
+
 def test_kws(settings: Settings, tmp_dir: Path) -> None:
     wav = tmp_dir / "wake_test.wav"
     audio = synthesize_16k_wav("hey note", "Samantha", wav)
@@ -205,6 +231,7 @@ def main() -> int:
     try:
         test_router()
         test_macos_menubar_symbols()
+        test_aec_bridge()
         test_kws(settings, tmp_dir)
         test_vad_and_stt(settings, tmp_dir)
     finally:

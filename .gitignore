@@ -10,3 +10,4 @@ models/
 *.wav
 .DS_Store
 HeyNote.app/
+bin/

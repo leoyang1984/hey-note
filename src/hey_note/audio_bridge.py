@@ -1,0 +1,362 @@
+"""Unified Audio IO abstraction: macOS VoiceProcessingIO AEC bridge + sounddevice fallback."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from pathlib import Path
+import queue
+import struct
+import subprocess
+import sys
+import threading
+
+import numpy as np
+import sounddevice as sd
+
+from .config import PROJECT_ROOT, Settings
+
+_FRAME_HEADER = struct.Struct("<BI")
+_PKT_READY = ord("R")
+_PKT_MIC = ord("M")
+_PKT_DONE = ord("D")
+_PKT_LOG = ord("L")
+_CMD_PLAY = ord("P")
+_CMD_END = ord("E")
+_CMD_STOP = ord("S")
+_CMD_QUIT = ord("Q")
+
+
+def find_audio_bridge_binary(project_root: Path = PROJECT_ROOT) -> Path | None:
+    """Prefer the bridge signed inside HeyNote.app so TCC attributes mic access cleanly."""
+    candidates = [
+        project_root / "HeyNote.app" / "Contents" / "MacOS" / "HeyNoteAudioBridge",
+        project_root / "bin" / "HeyNoteAudioBridge",
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+class BaseAudioIO(ABC):
+    aec_enabled: bool = False
+
+    @abstractmethod
+    def start(self) -> None: ...
+
+    @abstractmethod
+    def read_mic_chunk(self, timeout: float = 0.1) -> np.ndarray | None: ...
+
+    @abstractmethod
+    def drain_mic_queue(self) -> None: ...
+
+    @abstractmethod
+    def begin_tts_playback(self) -> None: ...
+
+    @abstractmethod
+    def write_tts_pcm(self, pcm_24k_int16: bytes) -> None: ...
+
+    @abstractmethod
+    def finish_tts_playback(self, cancel_event: threading.Event) -> bool: ...
+
+    @abstractmethod
+    def stop_tts_playback(self) -> None: ...
+
+    @abstractmethod
+    def close(self) -> None: ...
+
+
+class AECAudioBridge(BaseAudioIO):
+    """Spawns native Swift AVAudioEngine VoiceProcessingIO bridge for hardware-level AEC."""
+
+    def __init__(self, binary_path: Path, tts_sample_rate: int = 24000) -> None:
+        self._binary_path = binary_path
+        self._tts_sample_rate = tts_sample_rate
+        self.aec_enabled = True
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._write_lock = threading.Lock()
+        self._mic_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=200)
+        self._ready_event = threading.Event()
+        self._playback_done_event = threading.Event()
+        self._reader_thread: threading.Thread | None = None
+        self._stderr_thread: threading.Thread | None = None
+        self._stopping = False
+        self._last_error = ""
+
+    def _send_cmd(self, cmd_type: int, payload: bytes = b"") -> None:
+        proc = self._proc
+        if proc is None or proc.stdin is None or proc.poll() is not None:
+            return
+        header = _FRAME_HEADER.pack(cmd_type, len(payload))
+        with self._write_lock:
+            try:
+                proc.stdin.write(header)
+                if payload:
+                    proc.stdin.write(payload)
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError):
+                pass
+
+    def _read_exact(self, stream, n: int) -> bytes | None:
+        if n == 0:
+            return b""
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = stream.read(n - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _reader_loop(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            return
+        try:
+            while not self._stopping:
+                header = self._read_exact(proc.stdout, _FRAME_HEADER.size)
+                if header is None:
+                    break
+                pkt_type, length = _FRAME_HEADER.unpack(header)
+                payload = self._read_exact(proc.stdout, length)
+                if payload is None:
+                    break
+                if pkt_type == _PKT_READY:
+                    self._ready_event.set()
+                elif pkt_type == _PKT_MIC:
+                    samples = np.frombuffer(payload, dtype=np.float32).copy()
+                    try:
+                        self._mic_queue.put_nowait(samples)
+                    except queue.Full:
+                        try:
+                            self._mic_queue.get_nowait()
+                            self._mic_queue.put_nowait(samples)
+                        except queue.Empty:
+                            pass
+                elif pkt_type == _PKT_DONE:
+                    self._playback_done_event.set()
+                elif pkt_type == _PKT_LOG:
+                    msg = payload.decode("utf-8", errors="replace").strip()
+                    if msg:
+                        print(f"[AECBridge] {msg}")
+        finally:
+            self._playback_done_event.set()
+
+    def _stderr_loop(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stderr is None:
+            return
+        for raw in proc.stderr:
+            line = raw.decode("utf-8", errors="replace").strip()
+            if line:
+                self._last_error = line
+                print(f"[AECBridge stderr] {line}")
+
+    def start(self) -> None:
+        if not self._binary_path.is_file():
+            raise FileNotFoundError(f"Audio bridge binary not found: {self._binary_path}")
+        self._stopping = False
+        self._ready_event.clear()
+        self._playback_done_event.set()
+        self._proc = subprocess.Popen(
+            [str(self._binary_path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        self._reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
+        self._reader_thread.start()
+        self._stderr_thread = threading.Thread(target=self._stderr_loop, daemon=True)
+        self._stderr_thread.start()
+
+        if not self._ready_event.wait(timeout=3.5):
+            detail = self._last_error or "timeout waiting for VoiceProcessingIO ready"
+            self.close()
+            raise RuntimeError(f"AECAudioBridge failed to start: {detail}")
+
+    def read_mic_chunk(self, timeout: float = 0.1) -> np.ndarray | None:
+        try:
+            return self._mic_queue.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def drain_mic_queue(self) -> None:
+        while True:
+            try:
+                self._mic_queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def begin_tts_playback(self) -> None:
+        self._playback_done_event.clear()
+
+    def write_tts_pcm(self, pcm_24k_int16: bytes) -> None:
+        if pcm_24k_int16:
+            self._send_cmd(_CMD_PLAY, pcm_24k_int16)
+
+    def finish_tts_playback(self, cancel_event: threading.Event) -> bool:
+        self._send_cmd(_CMD_END)
+        while not self._playback_done_event.is_set():
+            if cancel_event.is_set():
+                self.stop_tts_playback()
+                return True
+            self._playback_done_event.wait(timeout=0.02)
+        return cancel_event.is_set()
+
+    def stop_tts_playback(self) -> None:
+        self._send_cmd(_CMD_STOP)
+        self._playback_done_event.wait(timeout=0.2)
+
+    def close(self) -> None:
+        self._stopping = True
+        proc = self._proc
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                self._send_cmd(_CMD_QUIT)
+                proc.wait(timeout=0.8)
+            except Exception:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    proc.kill()
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        self._proc = None
+
+
+class SoundDeviceAudioIO(BaseAudioIO):
+    """Standard non-AEC fallback using sounddevice input & output streams."""
+
+    def __init__(
+        self,
+        sample_rate: int = 16000,
+        chunk_samples: int = 1600,
+        tts_sample_rate: int = 24000,
+    ) -> None:
+        self._sample_rate = sample_rate
+        self._chunk_samples = chunk_samples
+        self._tts_sample_rate = tts_sample_rate
+        self.aec_enabled = False
+        self._mic_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=200)
+        self._in_stream: sd.InputStream | None = None
+        self._out_stream: sd.RawOutputStream | None = None
+        self._out_lock = threading.Lock()
+
+    def _mic_cb(self, indata, frames, time_info, status) -> None:
+        chunk = np.copy(indata[:, 0])
+        try:
+            self._mic_queue.put_nowait(chunk)
+        except queue.Full:
+            try:
+                self._mic_queue.get_nowait()
+                self._mic_queue.put_nowait(chunk)
+            except queue.Empty:
+                pass
+
+    def start(self) -> None:
+        self._in_stream = sd.InputStream(
+            samplerate=self._sample_rate,
+            channels=1,
+            dtype="float32",
+            blocksize=self._chunk_samples,
+            callback=self._mic_cb,
+        )
+        self._in_stream.start()
+
+    def read_mic_chunk(self, timeout: float = 0.1) -> np.ndarray | None:
+        try:
+            return self._mic_queue.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def drain_mic_queue(self) -> None:
+        while True:
+            try:
+                self._mic_queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def begin_tts_playback(self) -> None:
+        with self._out_lock:
+            if self._out_stream is not None:
+                try:
+                    self._out_stream.close()
+                except Exception:
+                    pass
+            self._out_stream = sd.RawOutputStream(
+                samplerate=self._tts_sample_rate,
+                channels=1,
+                dtype="int16",
+                blocksize=int(self._tts_sample_rate * 0.04),
+            )
+            self._out_stream.start()
+
+    def write_tts_pcm(self, pcm_24k_int16: bytes) -> None:
+        if not pcm_24k_int16:
+            return
+        with self._out_lock:
+            if self._out_stream is not None:
+                self._out_stream.write(pcm_24k_int16)
+
+    def finish_tts_playback(self, cancel_event: threading.Event) -> bool:
+        with self._out_lock:
+            if self._out_stream is not None:
+                try:
+                    self._out_stream.stop()
+                    self._out_stream.close()
+                except Exception:
+                    pass
+                self._out_stream = None
+        return cancel_event.is_set()
+
+    def stop_tts_playback(self) -> None:
+        with self._out_lock:
+            if self._out_stream is not None:
+                try:
+                    self._out_stream.abort()
+                    self._out_stream.close()
+                except Exception:
+                    pass
+                self._out_stream = None
+
+    def close(self) -> None:
+        self.stop_tts_playback()
+        if self._in_stream is not None:
+            try:
+                self._in_stream.stop()
+                self._in_stream.close()
+            except Exception:
+                pass
+            self._in_stream = None
+
+
+def create_audio_io(settings: Settings) -> BaseAudioIO:
+    """Create hardware-AEC audio bridge when enabled and available; else fallback cleanly."""
+    if sys.platform == "darwin" and settings.enable_hardware_aec:
+        bridge_bin = find_audio_bridge_binary(settings.project_root)
+        if bridge_bin is not None:
+            bridge = AECAudioBridge(bridge_bin, tts_sample_rate=settings.tts_sample_rate)
+            try:
+                bridge.start()
+                print(f"[Audio] 硬件级回声消除已启用 ({bridge_bin.name})")
+                return bridge
+            except Exception as exc:
+                print(f"[Audio] 硬件 AEC 启动失败 ({exc})，自动回退至标准声卡模式。")
+        else:
+            print("[Audio] 未找到 HeyNoteAudioBridge，自动使用标准声卡模式。")
+
+    fallback = SoundDeviceAudioIO(
+        sample_rate=settings.sample_rate,
+        chunk_samples=settings.chunk_samples,
+        tts_sample_rate=settings.tts_sample_rate,
+    )
+    fallback.start()
+    return fallback

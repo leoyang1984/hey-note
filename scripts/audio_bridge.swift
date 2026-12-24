@@ -1,0 +1,289 @@
+import AVFoundation
+import Darwin
+import Foundation
+
+// Binary framing protocol (little-endian):
+//   Header: [type: UInt8, length: UInt32] (5 bytes)
+//   Bridge -> Python (stdout):
+//     'R' (0x52), len 0: Engine + VoiceProcessingIO AEC ready
+//     'M' (0x4D), len 6400: 1600 Float32 mono samples @ 16 kHz (100 ms AEC-cleaned mic)
+//     'D' (0x44), len 0: TTS playback drained or stopped
+//     'L' (0x4C), len N: UTF-8 diagnostic log message
+//   Python -> Bridge (stdin):
+//     'P' (0x50), len N: Int16 LE mono PCM @ 24 kHz to schedule for playback
+//     'E' (0x45), len 0: End of turn (emit 'D' once all scheduled buffers finish playing)
+//     'S' (0x53), len 0: Immediate barge-in stop (25 ms ramp down + stop + emit 'D')
+//     'Q' (0x51), len 0: Quit cleanly
+
+let stdoutLock = NSLock()
+let stateLock = NSLock()
+
+var pendingBuffers: Int = 0
+var endOfTurn: Bool = false
+var stopGeneration: UInt64 = 0
+var isRunning: Bool = true
+
+func writeAll(_ fd: Int32, _ ptr: UnsafeRawPointer, _ count: Int) {
+    var written = 0
+    while written < count {
+        let n = Darwin.write(fd, ptr.advanced(by: written), count - written)
+        if n <= 0 {
+            if errno == EINTR { continue }
+            break
+        }
+        written += n
+    }
+}
+
+func sendPacket(type: UInt8, payload: UnsafeRawPointer?, length: Int) {
+    var header = [UInt8](repeating: 0, count: 5)
+    header[0] = type
+    var leLen = UInt32(length).littleEndian
+    withUnsafeBytes(of: &leLen) { raw in
+        for i in 0..<4 { header[1 + i] = raw[i] }
+    }
+    stdoutLock.lock()
+    header.withUnsafeBytes { raw in
+        if let base = raw.baseAddress {
+            writeAll(STDOUT_FILENO, base, 5)
+        }
+    }
+    if let payload = payload, length > 0 {
+        writeAll(STDOUT_FILENO, payload, length)
+    }
+    stdoutLock.unlock()
+}
+
+func sendLog(_ msg: String) {
+    let data = Array(msg.utf8)
+    data.withUnsafeBytes { raw in
+        sendPacket(type: 0x4C, payload: raw.baseAddress, length: data.count)
+    }
+}
+
+func readExact(_ fd: Int32, _ count: Int) -> [UInt8]? {
+    if count == 0 { return [] }
+    var buf = [UInt8](repeating: 0, count: count)
+    var offset = 0
+    while offset < count {
+        let n = buf.withUnsafeMutableBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return -1 }
+            return Darwin.read(fd, base.advanced(by: offset), count - offset)
+        }
+        if n == 0 { return nil } // EOF
+        if n < 0 {
+            if errno == EINTR { continue }
+            return nil
+        }
+        offset += n
+    }
+    return buf
+}
+
+let engine = AVAudioEngine()
+let inputNode = engine.inputNode
+let player = AVAudioPlayerNode()
+engine.attach(player)
+
+// Connect player with explicit 24 kHz mono Float32 format BEFORE enabling VoiceProcessing
+// to avoid CoreAudio error -10875 on macOS.
+guard let playFormat = AVAudioFormat(
+    commonFormat: .pcmFormatFloat32,
+    sampleRate: 24000,
+    channels: 1,
+    interleaved: false
+) else {
+    fputs("[AudioBridge] Failed to create playFormat\n", stderr)
+    exit(1)
+}
+engine.connect(player, to: engine.mainMixerNode, format: playFormat)
+
+var aecEnabled = false
+do {
+    try inputNode.setVoiceProcessingEnabled(true)
+    aecEnabled = inputNode.isVoiceProcessingEnabled
+} catch {
+    fputs("[AudioBridge] setVoiceProcessingEnabled failed: \(error)\n", stderr)
+    exit(2)
+}
+
+let inFmt = inputNode.outputFormat(forBus: 0)
+guard let monoInFmt = AVAudioFormat(
+    commonFormat: .pcmFormatFloat32,
+    sampleRate: inFmt.sampleRate,
+    channels: 1,
+    interleaved: false
+),
+let targetFmt = AVAudioFormat(
+    commonFormat: .pcmFormatFloat32,
+    sampleRate: 16000,
+    channels: 1,
+    interleaved: false
+),
+let converter = AVAudioConverter(from: monoInFmt, to: targetFmt) else {
+    fputs("[AudioBridge] Failed to initialize AVAudioConverter from \(inFmt)\n", stderr)
+    exit(3)
+}
+
+var micAccumulator = [Float]()
+micAccumulator.reserveCapacity(3200)
+let chunkSamples = 1600
+
+inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
+    let frameCount = buffer.frameLength
+    if frameCount == 0 { return }
+    guard let srcCh = buffer.floatChannelData?[0] else { return }
+    guard let monoBuf = AVAudioPCMBuffer(pcmFormat: monoInFmt, frameCapacity: frameCount) else { return }
+    monoBuf.frameLength = frameCount
+    if let dstCh = monoBuf.floatChannelData?[0] {
+        memcpy(dstCh, srcCh, Int(frameCount) * MemoryLayout<Float>.size)
+    }
+
+    let ratio = 16000.0 / inFmt.sampleRate
+    let outCap = AVAudioFrameCount(max(1, Int(ceil(Double(frameCount) * ratio)) + 16))
+    guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: outCap) else { return }
+
+    var didProvide = false
+    var convError: NSError?
+    let status = converter.convert(to: outBuf, error: &convError) { _, outStatus in
+        if didProvide {
+            outStatus.pointee = .noDataNow
+            return nil
+        }
+        didProvide = true
+        outStatus.pointee = .haveData
+        return monoBuf
+    }
+    if status == .error || convError != nil {
+        return
+    }
+    let outFrames = Int(outBuf.frameLength)
+    if outFrames > 0, let outCh = outBuf.floatChannelData?[0] {
+        micAccumulator.append(contentsOf: UnsafeBufferPointer(start: outCh, count: outFrames))
+        while micAccumulator.count >= chunkSamples {
+            let slice = Array(micAccumulator.prefix(chunkSamples))
+            micAccumulator.removeFirst(chunkSamples)
+            slice.withUnsafeBytes { raw in
+                sendPacket(type: 0x4D, payload: raw.baseAddress, length: raw.count)
+            }
+        }
+    }
+}
+
+do {
+    engine.prepare()
+    try engine.start()
+    player.play()
+} catch {
+    fputs("[AudioBridge] AVAudioEngine start failed: \(error)\n", stderr)
+    exit(4)
+}
+
+sendLog("aec_enabled=\(aecEnabled) in_sr=\(Int(inFmt.sampleRate)) in_ch=\(inFmt.channelCount)")
+sendPacket(type: 0x52, payload: nil, length: 0)
+
+let cmdThread = Thread {
+    while isRunning {
+        guard let header = readExact(STDIN_FILENO, 5) else {
+            isRunning = false
+            break
+        }
+        let cmdType = header[0]
+        var leLen: UInt32 = 0
+        withUnsafeMutableBytes(of: &leLen) { raw in
+            for i in 0..<4 { raw[i] = header[1 + i] }
+        }
+        let length = Int(UInt32(littleEndian: leLen))
+        guard let payload = readExact(STDIN_FILENO, length) else {
+            isRunning = false
+            break
+        }
+
+        switch cmdType {
+        case 0x50: // 'P' - schedule 24kHz mono Int16 PCM
+            let sampleCount = length / 2
+            if sampleCount <= 0 { continue }
+            guard let pcmBuf = AVAudioPCMBuffer(
+                pcmFormat: playFormat,
+                frameCapacity: AVAudioFrameCount(sampleCount)
+            ), let ch = pcmBuf.floatChannelData?[0] else {
+                continue
+            }
+            pcmBuf.frameLength = AVAudioFrameCount(sampleCount)
+            payload.withUnsafeBytes { raw in
+                let i16 = raw.bindMemory(to: Int16.self)
+                for i in 0..<sampleCount {
+                    ch[i] = Float(Int16(littleEndian: i16[i])) / 32768.0
+                }
+            }
+
+            stateLock.lock()
+            let gen = stopGeneration
+            pendingBuffers += 1
+            stateLock.unlock()
+
+            if !player.isPlaying {
+                player.play()
+            }
+            player.scheduleBuffer(pcmBuf, completionCallbackType: .dataPlayedBack) { _ in
+                var emitDone = false
+                stateLock.lock()
+                if gen == stopGeneration {
+                    pendingBuffers = max(0, pendingBuffers - 1)
+                    if endOfTurn && pendingBuffers == 0 {
+                        endOfTurn = false
+                        emitDone = true
+                    }
+                }
+                stateLock.unlock()
+                if emitDone {
+                    sendPacket(type: 0x44, payload: nil, length: 0)
+                }
+            }
+
+        case 0x45: // 'E' - end of turn
+            var emitDone = false
+            stateLock.lock()
+            if pendingBuffers == 0 {
+                endOfTurn = false
+                emitDone = true
+            } else {
+                endOfTurn = true
+            }
+            stateLock.unlock()
+            if emitDone {
+                sendPacket(type: 0x44, payload: nil, length: 0)
+            }
+
+        case 0x53: // 'S' - immediate barge-in stop with smooth 25 ms fade-out
+            stateLock.lock()
+            stopGeneration &+= 1
+            pendingBuffers = 0
+            endOfTurn = false
+            stateLock.unlock()
+
+            for step in 1...5 {
+                engine.mainMixerNode.outputVolume = Float(5 - step) / 5.0
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            player.stop()
+            engine.mainMixerNode.outputVolume = 1.0
+            player.play()
+            sendPacket(type: 0x44, payload: nil, length: 0)
+
+        case 0x51: // 'Q' - quit
+            isRunning = false
+
+        default:
+            break
+        }
+    }
+    CFRunLoopStop(CFRunLoopGetMain())
+}
+cmdThread.start()
+
+CFRunLoopRun()
+
+player.stop()
+inputNode.removeTap(onBus: 0)
+engine.stop()

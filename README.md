@@ -9,7 +9,8 @@ Lightweight macOS menu bar voice assistant with local `"hey note"` wake word det
 - **STT (local, ~40–55 ms on M1)**: `SenseVoice-small int8` via `sherpa-onnx` for Chinese/English mixed speech recognition.
 - **Fast local router**: Instant zero-cost routing for opening apps (`Obsidian`, `ChatGPT`, `Antigravity`), dictation/send, sleep, and memory reset, plus phonetic fuzzy matching and LLM `[[OPEN:...]]` fallback tags.
 - **Brain**: Direct `DeepSeek` Chat Completions streaming API (`deepseek-flash` with `thinking: {"type": "disabled"}`) and truncated-turn memory when interrupted.
-- **Voice output**: Direct `Doubao Seed-TTS 3.0` native `24 kHz` mono `int16` PCM streaming with producer-consumer sentence prefetching, background TLS warmup on wake, `30 ms` fade-out barge-in interruption, and macOS `say` offline fallback.
+- **Hardware AEC & direct barge-in**: Native Swift `AVAudioEngine` (`VoiceProcessingIO`) bridge (`HeyNoteAudioBridge`) owns both mic capture and TTS playback for true echo cancellation on external speakers + USB condenser mics, enabling wake-word-free barge-in with an `0.8s` pre-roll buffer (graceful `sounddevice` fallback).
+- **Voice output**: Direct `Doubao Seed-TTS 3.0` **Bidirectional WebSocket** (`wss://.../streaming-input`) opened in parallel with DeepSeek for incremental word-safe text-to-audio streaming (`24 kHz` mono `int16` PCM), with smooth `25–30 ms` fade-out interruption and automatic HTTP PCM → macOS `say` fallback.
 - **Native macOS shell**: PyObjC `NSStatusBar` menu bar app (`HeyNote.app`, `LSUIElement=true`) with SF Symbol state indicators, non-activating floating capsule HUD, global hotkeys (`⌥ Space` / `⌥ D`), LaunchAgent login autostart toggle, and Accessibility clipboard-preserving text injection (`Cmd+V` + optional `Return` / `⌘+Return`, restoring previous clipboard contents).
 
 ## Repository Structure
@@ -24,13 +25,15 @@ hey-note/
 ├── Docs/
 │   └── ROADMAP.md        # Phased development plan and acceptance checklist
 ├── scripts/
-│   ├── build_app.py      # Builds ad-hoc signed HeyNote.app menu bar bundle
+│   ├── audio_bridge.swift# Native Swift AVAudioEngine VoiceProcessingIO AEC bridge
+│   ├── build_app.py      # Builds signed HeyNote.app & HeyNoteAudioBridge
 │   ├── download_models.py# Downloads Sherpa-ONNX KWS, VAD, SenseVoice models
 │   ├── self_test.py      # Offline verification (router, SF Symbols, KWS, VAD, STT)
 │   └── test_tts.py       # Standalone Doubao Seed-TTS 3.0 smoke test
 └── src/hey_note/
     ├── __init__.py
     ├── app.py            # State machine daemon & public UI controls
+    ├── audio_bridge.py   # Hardware AEC subprocess wrapper + sounddevice fallback
     ├── autostart.py      # macOS LaunchAgent login-autostart toggle
     ├── config.py         # .env loader, Settings, and spoken app aliases
     ├── hotkeys.py        # Global hotkeys via Quartz CGEventTap (⌥ Space / ⌥ D)

@@ -89,6 +89,9 @@ class Settings:
     tts_sample_rate: int = 24000
     vad_threshold: float = 0.55
     vad_min_silence_sec: float = 0.85
+    enable_hardware_aec: bool = True
+    barge_in_vad_threshold: float = 0.65
+    barge_in_min_rms: float = 0.012
     followup_seconds: float = 8.0
     initial_listen_timeout: float = 6.0
     max_utterance_seconds: float = 20.0
@@ -98,6 +101,7 @@ class Settings:
     doubao_base_url: str = DEFAULT_DOUBAO_BASE_URL
     doubao_model_id: str = DEFAULT_DOUBAO_MODEL_ID
     doubao_voice: str = DEFAULT_DOUBAO_VOICE
+    doubao_use_websocket: bool = True
 
     deepseek_api_key: str = ""
     deepseek_base_url: str = DEFAULT_DEEPSEEK_BASE_URL
@@ -129,9 +133,18 @@ class Settings:
             except ValueError:
                 return default
 
+        def _env_bool(name: str, default: bool) -> bool:
+            raw = os.environ.get(name, "").strip().lower()
+            if not raw:
+                return default
+            return raw not in ("0", "false", "no", "off")
+
         return cls(
             vad_threshold=_env_float("VAD_THRESHOLD", 0.55),
             vad_min_silence_sec=_env_float("VAD_MIN_SILENCE_SEC", 0.85),
+            enable_hardware_aec=_env_bool("ENABLE_HARDWARE_AEC", True),
+            barge_in_vad_threshold=_env_float("BARGE_IN_VAD_THRESHOLD", 0.65),
+            barge_in_min_rms=_env_float("BARGE_IN_MIN_RMS", 0.012),
             doubao_api_key=os.environ.get("DOUBAO_SPEECH_API_KEY", "").strip(),
             doubao_base_url=(
                 os.environ.get("DOUBAO_SPEECH_BASE_URL", "").strip()
@@ -145,6 +158,7 @@ class Settings:
                 os.environ.get("DOUBAO_SPEECH_VOICE", "").strip()
                 or DEFAULT_DOUBAO_VOICE
             ),
+            doubao_use_websocket=_env_bool("DOUBAO_USE_WEBSOCKET", True),
             deepseek_api_key=os.environ.get("DEEPSEEK_API_KEY", "").strip(),
             deepseek_base_url=(
                 os.environ.get("DEEPSEEK_BASE_URL", "").strip()

@@ -17,6 +17,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 APP_DIR = PROJECT_ROOT / "HeyNote.app"
 CONTENTS_DIR = APP_DIR / "Contents"
 MACOS_DIR = CONTENTS_DIR / "MacOS"
+BIN_DIR = PROJECT_ROOT / "bin"
+AUDIO_BRIDGE_SRC = PROJECT_ROOT / "scripts" / "audio_bridge.swift"
 VENV_PYTHON = PROJECT_ROOT / ".venv" / "bin" / "python3"
 LOG_PATH = Path.home() / "Library" / "Logs" / "hey-note.log"
 
@@ -157,6 +159,28 @@ def main() -> int:
         )
     finally:
         tmp_swift.unlink(missing_ok=True)
+
+    # Build native hardware-AEC audio bridge (VoiceProcessingIO) into bin/ and HeyNote.app
+    if AUDIO_BRIDGE_SRC.is_file():
+        BIN_DIR.mkdir(parents=True, exist_ok=True)
+        bridge_bin = BIN_DIR / "HeyNoteAudioBridge"
+        app_bridge_bin = MACOS_DIR / "HeyNoteAudioBridge"
+        subprocess.run(
+            [
+                "/usr/bin/swiftc",
+                "-O",
+                "-framework",
+                "AVFoundation",
+                "-framework",
+                "Foundation",
+                "-o",
+                str(bridge_bin),
+                str(AUDIO_BRIDGE_SRC),
+            ],
+            check=True,
+        )
+        shutil.copy2(bridge_bin, app_bridge_bin)
+        print(f"Built audio bridge: {bridge_bin}")
 
     subprocess.run(
         ["codesign", "--force", "--deep", "--sign", "-", str(APP_DIR)],

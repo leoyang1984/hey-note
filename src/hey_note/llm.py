@@ -25,11 +25,14 @@ SYSTEM_PROMPT = (
 _STRONG_BREAK_RE = re.compile(r"[。！？!?；;\n]|\]\]")
 _CLAUSE_BREAK_RE = re.compile(r"[，,：:、]")
 _MARKDOWN_CLEAN_RE = re.compile(r"[*#`~_]+")
+_HAS_SPEAKABLE_RE = re.compile(r"[\w\u4e00-\u9fff]", re.UNICODE)
 
 
 def _clean_for_speech(text: str) -> str:
     cleaned = _MARKDOWN_CLEAN_RE.sub("", text)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not _HAS_SPEAKABLE_RE.search(cleaned):
+        return ""
     return cleaned
 
 
@@ -186,6 +189,111 @@ class DeepSeekBrain:
                             if sentence:
                                 emitted_first = True
                                 yield sentence
+                            continue
+                    break
+
+        if not cancel_event.is_set():
+            tail = _clean_for_speech(buf)
+            if tail:
+                yield tail
+
+    def stream_text_chunks(
+        self,
+        user_text: str,
+        cancel_event: threading.Event,
+    ) -> Iterator[str]:
+        """Yield fine-grained word-safe text chunks for Doubao Bidirectional WebSocket TTS."""
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+        messages.extend(self._history)
+        messages.append({"role": "user", "content": user_text.strip()})
+
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+        }
+        payload: dict[str, object] = {
+            "model": self._model,
+            "messages": messages,
+            "stream": True,
+            "temperature": 0.6,
+            "max_tokens": 200,
+        }
+        if self._disable_thinking:
+            payload["thinking"] = {"type": "disabled"}
+
+        buf = ""
+        checked_action = False
+        punct_re = re.compile(r"[。！？!?；;，,：:、\n]")
+
+        with self._client.stream(
+            "POST",
+            self._endpoint,
+            headers=headers,
+            json=payload,
+        ) as resp:
+            if resp.status_code >= 400:
+                body = resp.read().decode("utf-8", errors="replace")[:300]
+                raise RuntimeError(f"DeepSeek HTTP {resp.status_code}: {body}")
+
+            for raw_line in resp.iter_lines():
+                if cancel_event.is_set():
+                    return
+                line = raw_line.strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                delta = (choices[0].get("delta") or {}).get("content") or ""
+                if not delta:
+                    continue
+
+                buf += delta
+
+                # Wait briefly if the output might be an [[OPEN:...]] action tag
+                if not checked_action:
+                    stripped = buf.lstrip()
+                    if not stripped:
+                        continue
+                    if stripped.startswith("["):
+                        if "]]" in stripped or len(stripped) >= 32:
+                            checked_action = True
+                            yield _clean_for_speech(buf)
+                            buf = ""
+                        continue
+                    checked_action = True
+
+                while buf:
+                    m = punct_re.search(buf)
+                    if m:
+                        cut = m.end()
+                        piece = _clean_for_speech(buf[:cut])
+                        buf = buf[cut:]
+                        if piece:
+                            yield piece
+                        continue
+                    if len(buf) >= 10:
+                        cut = len(buf)
+                        if buf[-1].isascii() and (buf[-1].isalnum() or buf[-1] in "-'"):
+                            boundary = -1
+                            for idx in range(len(buf) - 1, 3, -1):
+                                ch = buf[idx]
+                                if ch.isspace() or (not ch.isascii()):
+                                    boundary = idx + (0 if ch.isspace() else 1)
+                                    break
+                            cut = boundary if boundary >= 4 else 0
+                        if cut >= 4:
+                            piece = _clean_for_speech(buf[:cut])
+                            buf = buf[cut:]
+                            if piece:
+                                yield piece
                             continue
                     break
 

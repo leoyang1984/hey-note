@@ -158,6 +158,26 @@ class UtteranceCollector:
 
         return "listening", None
 
+    def is_speech_chunk(self, samples: np.ndarray) -> bool:
+        """Feed chunk into Silero VAD and return True if speech is currently active."""
+        audio = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if audio.size == 0:
+            return False
+        merged = np.concatenate([self._remainder, audio]) if self._remainder.size else audio
+        offset = 0
+        detected = False
+        while offset + self._window_size <= merged.size:
+            frame = merged[offset : offset + self._window_size]
+            self._vad.accept_waveform(frame)
+            if self._vad.is_speech_detected():
+                detected = True
+            offset += self._window_size
+        self._remainder = merged[offset:]
+        # Drain queued segments so internal buffer never grows during long playback
+        while not self._vad.empty():
+            self._vad.pop()
+        return detected or self._vad.is_speech_detected()
+
     def flush(self) -> np.ndarray | None:
         """Flush buffered audio (useful for offline testing)."""
         if self._remainder.size > 0:

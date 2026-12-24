@@ -18,7 +18,8 @@
 - [x] 本地 `SenseVoice-small int8` 语音识别（M1 实测约 `35–55 ms`）
 - [x] 本地零延迟快路由：`Obsidian` / `ChatGPT` / `Antigravity` 启动（含谐音模糊匹配 + `[[OPEN:...]]` 双层兜底）
 - [x] `DeepSeek deepseek-flash` 直连流式对话（默认关闭思考模式）+ 截断记忆
-- [x] `Doubao Seed-TTS 3.0` 原生 `24 kHz` PCM 流式播放 + 句间预取 + TLS 预热 + `30 ms` 淡出打断
+- [x] `Doubao Seed-TTS 3.0` 双向 WebSocket 增量流式播放（`wss://.../streaming-input`）+ 并行建连 + HTTP PCM / macOS `say` 自动回退
+- [x] macOS 硬件级回声消除 AEC（`AVAudioEngine` `VoiceProcessingIO` Swift 桥接）+ `0.8s` Pre-roll 免唤醒词直接插话打断
 - [x] macOS 顶部菜单栏常驻应用（`HeyNote.app`）+ 6 种 SF Symbol 状态图标
 - [x] 无痕剪贴板语音输入与发送（支持 `输入 ... 并发送`、`语音输入` 长听写、`发送` 及 `Return` / `⌘+Return` 切换）
 - [x] 极简非激活悬浮小胶囊 HUD（`NSPanel` 玻璃胶囊，实时显示聆听/听写/思考/播报字幕与完成提示）
@@ -86,22 +87,11 @@
 
 目标：在 M1 16 GB 机器上把交互延迟与打断体验逼近原生商业实时助手。
 
-### 3.1 macOS 硬件级回声消除 AEC（免唤醒词直接插话）
-- **痛点**：外放扬声器 + 敏感桌面电容麦（如 Razer Seiren Mini）容易回流自激，当前播报时需再次喊 `hey note` 打断。
-- **方案**：
-  - 编写轻量 Swift 音频桥接进程（`AVAudioEngine` + `VoiceProcessingIO`），让麦克风采集与 TTS 播放经过同一系统硬件级 AEC 管道。
-  - 输出稳定回声消除后的 `16 kHz` 单声道 PCM 给 Python 主循环，在 `SPEAKING` 状态下直接用 `Silero VAD` 连续人声阈值（`250–400 ms`）触发自然打断，无需再喊唤醒词。
-- **验收标准**：
-  - Mac mini 正常音量外放时，AI 播报不会误打断自己。
-  - 人在播报中途正常开口说话，`<= 400 ms` 内淡出停播并无缝切入聆听。
+### 3.1 macOS 硬件级回声消除 AEC（免唤醒词直接插话）（已完成）
+- **状态**：已实现 `scripts/audio_bridge.swift`（`AVAudioEngine` + `VoiceProcessingIO`）与 `src/hey_note/audio_bridge.py`，支持 `0.8s` Pre-roll 免唤醒直接插话与菜单栏实时开关（未就绪时自动回退至 `sounddevice`）。
 
-### 3.2 豆包 TTS 3.0 双向 WebSocket 流式接入
-- **痛点**：当前 HTTP 单向流式每句需独立发起一次 POST 请求，首声约 `1.65 s`。
-- **方案**：
-  - 升级 `tts.py` 接入 Doubao Seed-TTS 3.0 官方双向 WebSocket 接口，保持长连接并将 `DeepSeek` 流式 token/分句实时推送到服务端合成。
-  - 保留当前 HTTP 流式与 macOS `say` 作为分级回退。
-- **验收标准**：
-  - 端到端热连接首声延迟目标压低至 **`~1.0–1.2 s`**。
+### 3.2 豆包 TTS 3.0 双向 WebSocket 流式接入（已完成）
+- **状态**：已实现 `DoubaoBidiWebSocketSession`（并行建连 + 增量文本实时推送，连接异常时自动回退 HTTP 原生 PCM / macOS `say`）。
 
 ---
 
