@@ -85,7 +85,7 @@
 目标：保持极简核心的同时，提供清晰、可控的长期扩展边界。
 
 ### 4.1 开放工具与技能白名单（本地脚本 / MCP 轻量接入）
-- **状态**：**底座已完成**——已实现声明式 `ToolRegistry`（9 个原子工具、动态能力清单生成、`read / write / confirm` 风险闸门）、多步自主规划循环（最多 5 轮）及 13 场景 User-Agent 评测；后续可直接挂入 `search_recent_notes`、`get_current_time`、本地脚本与轻量 MCP 工具。
+- **状态**：**底座与首批工具已完成**——已实现声明式 `ToolRegistry`（**13 个原子工具**：含 `get_current_time`、`search_recent_notes`、`open_url`、`set_system_volume`、动态能力清单生成、`read / write / confirm` 风险闸门）、多步自主规划循环（最多 5 轮）及 16 场景 User-Agent 评测；后续可按需接入本地自定义脚本与轻量 MCP 工具。
 
 ### 4.2 极简纯文本个人记忆（`memory.md`）
 - **方案**：

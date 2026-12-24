@@ -127,6 +127,7 @@ def test_router() -> None:
         ("帮我记一下明天开会，再帮我打开 Obsidian", "none", ""),
         ("打开 Obsidian，然后看看今天记了什么笔记", "none", ""),
         ("把我选中的英文翻译成中文，记进今天的笔记，再顺手帮我打开 Obsidian。", "none", ""),
+        ("把音量调到 40，顺便告诉我现在几点了", "none", ""),
         ("我选中的这个词怎么读", "ask_selection", "我选中的这个词怎么读"),
         ("解释一下我选中的这段", "ask_selection", "解释一下我选中的这段"),
         ("翻译所选内容", "ask_selection", "翻译所选内容"),
@@ -330,14 +331,41 @@ def test_polish_and_obsidian(tmp_dir: Path) -> None:
     assert heading_text == "\n## 09:05:00\n\n第一条想法\n\n## 14:30:00\n\n第二条想法\n"
 
     # Read back notes & strip trailing command phrase
-    from hey_note.obsidian_note import read_today_notes, strip_note_command_tail
+    from hey_note.obsidian_note import (
+        read_today_notes,
+        search_recent_notes,
+        strip_note_command_tail,
+    )
     from hey_note.llm import DeepSeekBrain, ToolCall, _clean_for_speech
-    from hey_note.tools import ToolExecutor
+    from hey_note.system_tools import get_current_time_info, validate_http_url
+    from hey_note.tools import ToolExecutor, ToolRegistry, ToolSpec
 
     r_path, r_text, r_exists = read_today_notes(heading_tpl, now=t1)
     assert r_path == ph1 and r_exists is True and "第一条想法" in r_text and "第二条想法" in r_text
     assert strip_note_command_tail("今天的天气很好，请帮我进入。") == "今天的天气很好"
     assert strip_note_command_tail("明天上午十点开会，帮我记一下") == "明天上午十点开会"
+
+    # Search recent notes
+    s_dir = tmp_dir / "search_notes"
+    s_tpl = str(s_dir / "{date}.md")
+    append_quick_note("Hex 词表优化：避免词表抢词", s_tpl, now=datetime(2026, 12, 23, 10, 0), note_format="heading")
+    append_quick_note("双工对话架构笔记", s_tpl, now=datetime(2026, 12, 24, 11, 0), note_format="heading")
+    sr = search_recent_notes("Hex", s_tpl, days=3, now=datetime(2026, 12, 24, 18, 0))
+    assert sr["ok"] is True and sr["count"] == 1 and "Hex" in sr["matches"][0]["snippet"]
+    sr_all = search_recent_notes("", s_tpl, days=3, now=datetime(2026, 12, 24, 18, 0))
+    assert sr_all["ok"] is True and sr_all["count"] == 2
+
+    # URL validation & time helper
+    assert validate_http_url("https://github.com") == "https://github.com"
+    assert validate_http_url("github.com") == "https://github.com"
+    for bad_url in ("file:///etc/passwd", "javascript:alert(1)", "not a url"):
+        try:
+            validate_http_url(bad_url)
+            raise AssertionError(f"Should reject unsafe URL: {bad_url}")
+        except ValueError:
+            pass
+    t_info = get_current_time_info(datetime(2026, 12, 24, 18, 35))
+    assert t_info["ok"] is True and t_info["date"] == "2026-12-24" and t_info["time"] == "18:35" and t_info["weekday"] == "星期四"
 
     # Unmounted volume guard must fail fast before mkdir
     vol_prefix = "/" + "Volumes"
@@ -352,10 +380,10 @@ def test_polish_and_obsidian(tmp_dir: Path) -> None:
     assert _clean_for_speech("好的 [[OPEN:Obsidian]] 我打开了") == "好的 我打开了"
 
     # ToolExecutor safe dispatch, ToolRegistry dynamic schemas, & confirm risk gate
-    from hey_note.tools import ToolExecutor, ToolRegistry, ToolSpec, build_core_registry
-
     saved_notes: list[str] = []
     typed_items: list[tuple[str, bool]] = []
+    opened_urls: list[str] = []
+    volume_ops: list[tuple[str, int | None]] = []
     executor = ToolExecutor(
         save_note_fn=lambda c: (saved_notes.append(c), {"ok": True, "saved_content": c})[1],
         read_notes_fn=lambda: {"ok": True, "exists": True, "content": "x"},
@@ -364,11 +392,22 @@ def test_polish_and_obsidian(tmp_dir: Path) -> None:
         type_text_fn=lambda t, s: (typed_items.append((t, s)), {"ok": True, "typed": t, "sent": s})[1],
         press_send_fn=lambda: {"ok": True},
         get_frontmost_app_fn=lambda: {"ok": True, "app": "Obsidian"},
+        get_time_fn=lambda: {"ok": True, "date": "2026-12-24", "time": "18:35", "weekday": "星期四"},
+        search_notes_fn=lambda q, d: {"ok": True, "query": q, "days": d, "count": 0, "matches": []},
+        open_url_fn=lambda u: (opened_urls.append(u), {"ok": True, "url": u})[1],
+        set_volume_fn=lambda a, l: (volume_ops.append((a, l)), {"ok": True, "action": a, "volume": l or 50, "muted": False})[1],
     )
-    assert len(executor.names()) == 9
-    assert len(executor.openai_schemas()) == 9
+    assert len(executor.names()) == 13
+    assert len(executor.openai_schemas()) == 13
     caps = executor.describe_capabilities()
-    assert "save_note" in caps and "get_frontmost_app" in caps and "press_send" in caps
+    for name in ("save_note", "get_frontmost_app", "press_send", "get_current_time", "search_recent_notes", "open_url", "set_system_volume"):
+        assert name in caps
+    assert executor.execute("get_current_time", "{}")["weekday"] == "星期四"
+    assert executor.execute("search_recent_notes", '{"query":"Hex","days":2}')["days"] == 2
+    assert executor.execute("open_url", '{"url":"https://github.com"}')["ok"] is True
+    assert opened_urls == ["https://github.com"]
+    assert executor.execute("set_system_volume", '{"action":"set","level":40}')["volume"] == 40
+    assert volume_ops == [("set", 40)]
     assert executor.execute("save_note", "{bad json")["ok"] is False
     assert executor.execute("save_note", '{"content": "测试条目"}')["ok"] is True
     assert saved_notes == ["测试条目"]
@@ -441,10 +480,8 @@ def main() -> int:
         test_kws(settings, tmp_dir)
         test_vad_and_stt(settings, tmp_dir)
     finally:
-        for f in tmp_dir.glob("*"):
-            f.unlink(missing_ok=True)
-        if tmp_dir.exists():
-            tmp_dir.rmdir()
+        import shutil
+        shutil.rmtree(tmp_dir, ignore_errors=True)
     print("[ALL PASS] Offline self-test completed cleanly.")
     return 0
 

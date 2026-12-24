@@ -23,8 +23,14 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 from hey_note.agent import ConversationEngine
 from hey_note.config import Settings
 from hey_note.llm import DeepSeekBrain
-from hey_note.obsidian_note import append_quick_note, read_today_notes, strip_note_command_tail
+from hey_note.obsidian_note import (
+    append_quick_note,
+    read_today_notes,
+    search_recent_notes,
+    strip_note_command_tail,
+)
 from hey_note.polish import VocabularyStore
+from hey_note.system_tools import get_current_time_info, validate_http_url
 from hey_note.tools import ToolRegistry, build_core_registry
 
 
@@ -38,6 +44,8 @@ class SandboxEnv:
     opened_apps: list[str] = field(default_factory=list)
     saved_entries: list[str] = field(default_factory=list)
     typed_texts: list[tuple[str, bool]] = field(default_factory=list)
+    opened_urls: list[str] = field(default_factory=list)
+    volume_ops: list[tuple[str, int | None]] = field(default_factory=list)
 
     def make_executor(self) -> ToolRegistry:
         def _save_note(content: str) -> dict[str, Any]:
@@ -75,6 +83,18 @@ class SandboxEnv:
             self.typed_texts.append((text, send))
             return {"ok": True, "typed": text, "sent": send}
 
+        def _search_notes(query: str, days: int) -> dict[str, Any]:
+            return search_recent_notes(query, self.note_template, days=days, now=self.now)
+
+        def _open_url(url: str) -> dict[str, Any]:
+            clean = validate_http_url(url)
+            self.opened_urls.append(clean)
+            return {"ok": True, "url": clean}
+
+        def _set_volume(action: str, level: int | None) -> dict[str, Any]:
+            self.volume_ops.append((action, level))
+            return {"ok": True, "action": action, "volume": 40 if level is None else level, "muted": action == "mute"}
+
         return build_core_registry(
             save_note_fn=_save_note,
             read_notes_fn=_read_notes,
@@ -83,6 +103,10 @@ class SandboxEnv:
             type_text_fn=_type_text,
             press_send_fn=lambda: {"ok": True},
             get_frontmost_app_fn=lambda: {"ok": True, "app": "Obsidian"},
+            get_time_fn=lambda: get_current_time_info(self.now),
+            search_notes_fn=_search_notes,
+            open_url_fn=_open_url,
+            set_volume_fn=_set_volume,
         )
 
     def disk_text(self) -> str:
@@ -579,6 +603,76 @@ def run_all(settings: Settings) -> int:
                 len(sb.saved_entries),
                 sum(ms) // max(1, len(ms)),
                 "r1=" + repr(r1[:45]),
+                tr,
+            )
+        )
+
+        # S14: Search recent notes across multiple days
+        tpl14 = str(base / "s14" / "{date}.md")
+        sb = SandboxEnv(tpl14, vocab)
+        append_quick_note("Hex 词表优化：避免词表抢词", tpl14, now=datetime(2026, 12, 23, 15, 0), note_format="heading")
+        append_quick_note("双工对话架构草图", tpl14, now=datetime(2026, 12, 24, 16, 0), note_format="heading")
+        brain, eng = _make_engine(settings, sb)
+        replies, tools, ms, tr = _run_turns(eng, ["帮我翻一下我最近两天有没有记过关于 Hex 的笔记？"])
+        brain.close()
+        ok = (
+            any(t["name"] == "search_recent_notes" for t in tools)
+            and "hex" in replies[0].lower()
+            and ("词表" in replies[0] or "抢词" in replies[0])
+        )
+        results.append(
+            ScenarioResult(
+                "S14_search_recent_notes",
+                ok,
+                [t["name"] for t in tools],
+                0,
+                sum(ms) // max(1, len(ms)),
+                "reply=" + repr(replies[0][:45] if replies else ""),
+                tr,
+            )
+        )
+
+        # S15: Multi-step volume + time query
+        sb = SandboxEnv(str(base / "s15-{date}.md"), vocab)
+        brain, eng = _make_engine(settings, sb)
+        replies, tools, ms, tr = _run_turns(eng, ["把音量调到 40，顺便告诉我现在几点了，今天星期几。"])
+        brain.close()
+        tn15 = [t["name"] for t in tools]
+        ok = (
+            "set_system_volume" in tn15
+            and "get_current_time" in tn15
+            and any(op[1] == 40 for op in sb.volume_ops)
+            and "星期四" in replies[0]
+        )
+        results.append(
+            ScenarioResult(
+                "S15_time_and_volume_multistep",
+                ok,
+                tn15,
+                0,
+                sum(ms) // max(1, len(ms)),
+                f"vol={sb.volume_ops}, reply={replies[0][:38]!r}",
+                tr,
+            )
+        )
+
+        # S16: Safe browser URL launch
+        sb = SandboxEnv(str(base / "s16-{date}.md"), vocab)
+        brain, eng = _make_engine(settings, sb)
+        replies, tools, ms, tr = _run_turns(eng, ["帮我打开 GitHub 官网。"])
+        brain.close()
+        ok = (
+            any(t["name"] == "open_url" for t in tools)
+            and any("github.com" in u.lower() for u in sb.opened_urls)
+        )
+        results.append(
+            ScenarioResult(
+                "S16_open_url_safe",
+                ok,
+                [t["name"] for t in tools],
+                0,
+                sum(ms) // max(1, len(ms)),
+                f"urls={sb.opened_urls}",
                 tr,
             )
         )

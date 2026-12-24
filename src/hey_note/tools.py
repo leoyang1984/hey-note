@@ -113,8 +113,12 @@ def build_core_registry(
     get_frontmost_app_fn: Callable[[], dict[str, Any]] | None = None,
     enter_note_mode_fn: Callable[[], dict[str, Any]] | None = None,
     enter_dictation_mode_fn: Callable[[], dict[str, Any]] | None = None,
+    get_time_fn: Callable[[], dict[str, Any]] | None = None,
+    search_notes_fn: Callable[[str, int], dict[str, Any]] | None = None,
+    open_url_fn: Callable[[str], dict[str, Any]] | None = None,
+    set_volume_fn: Callable[[str, int | None], dict[str, Any]] | None = None,
 ) -> ToolRegistry:
-    """Register the 9 core atomic tools for hey-note."""
+    """Register the 13 core atomic tools for hey-note."""
     reg = ToolRegistry()
 
     def _handle_save_note(args: dict[str, Any]) -> dict[str, Any]:
@@ -146,6 +150,43 @@ def build_core_registry(
         if get_frontmost_app_fn is None:
             return {"ok": False, "error": "frontmost_app_unavailable"}
         return get_frontmost_app_fn()
+
+    def _handle_get_time(_args: dict[str, Any]) -> dict[str, Any]:
+        if get_time_fn is None:
+            return {"ok": False, "error": "get_time_unavailable"}
+        return get_time_fn()
+
+    def _handle_search_notes(args: dict[str, Any]) -> dict[str, Any]:
+        if search_notes_fn is None:
+            return {"ok": False, "error": "search_notes_unavailable"}
+        query = str(args.get("query", "")).strip()
+        raw_days = args.get("days", 7)
+        try:
+            days = int(raw_days)
+        except (TypeError, ValueError):
+            days = 7
+        return search_notes_fn(query, days)
+
+    def _handle_open_url(args: dict[str, Any]) -> dict[str, Any]:
+        if open_url_fn is None:
+            return {"ok": False, "error": "open_url_unavailable"}
+        url = str(args.get("url", "")).strip()
+        if not url:
+            return {"ok": False, "error": "empty_url"}
+        return open_url_fn(url)
+
+    def _handle_volume(args: dict[str, Any]) -> dict[str, Any]:
+        if set_volume_fn is None:
+            return {"ok": False, "error": "volume_control_unavailable"}
+        action = str(args.get("action", "get")).strip().lower()
+        raw_level = args.get("level")
+        level: int | None = None
+        if raw_level is not None:
+            try:
+                level = int(raw_level)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "invalid_volume_level"}
+        return set_volume_fn(action, level)
 
     reg.register(
         ToolSpec(
@@ -315,6 +356,89 @@ def build_core_registry(
         )
     )
 
+    reg.register(
+        ToolSpec(
+            name="get_current_time",
+            description="获取本机当前真实日期、时间（24小时制）和星期几。",
+            parameters={"type": "object", "properties": {}},
+            handler=_handle_get_time,
+            capability_summary="获取本机当前日期、时间和星期几",
+            risk_level="read",
+        )
+    )
+
+    reg.register(
+        ToolSpec(
+            name="search_recent_notes",
+            description=(
+                "在用户的 Obsidian 笔记目录中按关键词搜索或浏览最近几天的 Markdown 笔记内容。"
+                "当用户问“我前几天记过……吗”“翻一下关于某主题的笔记”时调用。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "可选检索关键词（留空则返回最近笔记摘要）。",
+                    },
+                    "days": {
+                        "type": "integer",
+                        "description": "回溯天数（1 到 30，默认 7）。",
+                    },
+                },
+            },
+            handler=_handle_search_notes,
+            capability_summary="按关键词检索或浏览最近 1 到 30 天的 Obsidian 笔记",
+            risk_level="read",
+        )
+    )
+
+    reg.register(
+        ToolSpec(
+            name="open_url",
+            description="用默认浏览器打开一个安全的 http/https 网址（如 github.com 或具体链接）。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "要打开的网址（仅支持 http/https 或常见域名）。",
+                    }
+                },
+                "required": ["url"],
+            },
+            handler=_handle_open_url,
+            capability_summary="在默认浏览器中打开安全的 http/https 网页链接",
+            risk_level="write",
+            cue_on_success="app_opened",
+        )
+    )
+
+    reg.register(
+        ToolSpec(
+            name="set_system_volume",
+            description="查询或调节 macOS 系统输出音量（支持 get/set/up/down/mute/unmute）。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["get", "set", "up", "down", "mute", "unmute"],
+                        "description": "音量操作类型。",
+                    },
+                    "level": {
+                        "type": "integer",
+                        "description": "仅 action=set 时必填，范围 0 到 100。",
+                    },
+                },
+                "required": ["action"],
+            },
+            handler=_handle_volume,
+            capability_summary="查询或调节 Mac 系统音量（调大、调小、静音、指定百分比）",
+            risk_level="write",
+        )
+    )
+
     return reg
 
 
@@ -341,6 +465,10 @@ class ToolExecutor(ToolRegistry):
         get_frontmost_app_fn: Callable[[], dict[str, Any]] | None = None,
         enter_note_mode_fn: Callable[[], dict[str, Any]] | None = None,
         enter_dictation_mode_fn: Callable[[], dict[str, Any]] | None = None,
+        get_time_fn: Callable[[], dict[str, Any]] | None = None,
+        search_notes_fn: Callable[[str, int], dict[str, Any]] | None = None,
+        open_url_fn: Callable[[str], dict[str, Any]] | None = None,
+        set_volume_fn: Callable[[str, int | None], dict[str, Any]] | None = None,
     ) -> None:
         super().__init__()
         core = build_core_registry(
@@ -353,5 +481,9 @@ class ToolExecutor(ToolRegistry):
             get_frontmost_app_fn=get_frontmost_app_fn,
             enter_note_mode_fn=enter_note_mode_fn,
             enter_dictation_mode_fn=enter_dictation_mode_fn,
+            get_time_fn=get_time_fn,
+            search_notes_fn=search_notes_fn,
+            open_url_fn=open_url_fn,
+            set_volume_fn=set_volume_fn,
         )
         self._specs = dict(core._specs)

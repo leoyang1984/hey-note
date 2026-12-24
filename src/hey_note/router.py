@@ -155,6 +155,7 @@ _TASK_VERB_GROUPS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:记一下|记下来|记进|存进|写进|速记|记一条|笔记)"),
     re.compile(r"(?:输入|打字|dictate|type)"),
     re.compile(r"(?:选中|划选|高亮|翻译|解释|看看|读取|读一下|查一下)"),
+    re.compile(r"(?:音量|声音|静音|几点|星期|日期|搜索|翻一下|找一下)"),
 )
 
 

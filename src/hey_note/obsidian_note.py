@@ -64,6 +64,106 @@ def read_today_notes(
     return target_path, text, True
 
 
+_FILENAME_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
+_ENTRY_SPLIT_RE = re.compile(r"(?=^##\s+|\n-\s+\d{2}:\d{2}\s+)", re.MULTILINE)
+
+
+def search_recent_notes(
+    query: str = "",
+    configured_path: str = "",
+    days: int = 7,
+    now: datetime | None = None,
+    max_files: int = 20,
+    max_chars: int = 2400,
+) -> dict[str, object]:
+    """Search or list recent Obsidian Markdown notes in the configured note directory."""
+    ts = now or datetime.now()
+    base_dir = resolve_note_path(configured_path, now=ts)[0].parent
+    _check_volume_mounted(base_dir)
+    if not base_dir.is_dir():
+        return {
+            "ok": True,
+            "directory": base_dir.name,
+            "days": max(1, min(30, int(days))),
+            "query": query.strip(),
+            "count": 0,
+            "matches": [],
+        }
+
+    clamped_days = max(1, min(30, int(days)))
+    cutoff_date = ts.date().toordinal() - (clamped_days - 1)
+    cutoff_ts = ts.timestamp() - clamped_days * 86400
+
+    candidates: list[tuple[float, Path]] = []
+    for path in base_dir.iterdir():
+        if not path.is_file() or path.name.startswith(".") or path.suffix.lower() != ".md":
+            continue
+        m_date = _FILENAME_DATE_RE.search(path.name)
+        in_window = False
+        sort_key = 0.0
+        if m_date:
+            try:
+                file_date = datetime.strptime(m_date.group(1), "%Y-%m-%d").date()
+                if file_date.toordinal() >= cutoff_date and file_date.toordinal() <= ts.date().toordinal() + 1:
+                    in_window = True
+                    sort_key = float(file_date.toordinal())
+            except ValueError:
+                pass
+        if not in_window:
+            try:
+                mtime = path.stat().st_mtime
+                if mtime >= cutoff_ts:
+                    in_window = True
+                    sort_key = mtime / 86400.0
+            except OSError:
+                continue
+        if in_window:
+            candidates.append((sort_key, path))
+
+    candidates.sort(key=lambda item: (item[0], item[1].name), reverse=True)
+    needle = query.strip().lower()
+    tokens = [tok for tok in re.split(r"[\s,，。、/]+", needle) if tok]
+
+    matches: list[dict[str, str]] = []
+    used_chars = 0
+    for _score, path in candidates[:max_files]:
+        if used_chars >= max_chars:
+            break
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if not text:
+            continue
+
+        if not tokens:
+            snippet = text[-300:] if len(text) > 300 else text
+            matches.append({"file": path.name, "snippet": snippet})
+            used_chars += len(snippet)
+            continue
+
+        blocks = [b.strip() for b in _ENTRY_SPLIT_RE.split(text) if b.strip()]
+        for block in blocks:
+            low = block.lower()
+            if needle in low or all(tok in low for tok in tokens):
+                snippet = block[:320]
+                matches.append({"file": path.name, "snippet": snippet})
+                used_chars += len(snippet)
+                if used_chars >= max_chars or len(matches) >= 8:
+                    break
+        if len(matches) >= 8:
+            break
+
+    return {
+        "ok": True,
+        "directory": base_dir.name,
+        "days": clamped_days,
+        "query": query.strip(),
+        "count": len(matches),
+        "matches": matches,
+    }
+
+
 def append_quick_note(
     content: str,
     configured_path: str = "",

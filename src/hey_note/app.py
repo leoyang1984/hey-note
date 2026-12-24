@@ -20,8 +20,18 @@ from .input_injector import (
     read_selected_text,
 )
 from .llm import DeepSeekBrain
-from .obsidian_note import append_quick_note, read_today_notes, strip_note_command_tail
+from .obsidian_note import (
+    append_quick_note,
+    read_today_notes,
+    search_recent_notes,
+    strip_note_command_tail,
+)
 from .polish import DictationPolisher, VocabularyStore, get_frontmost_app_name
+from .system_tools import (
+    control_system_volume,
+    execute_open_url,
+    get_current_time_info,
+)
 from .router import (
     execute_open_app,
     extract_open_action,
@@ -128,6 +138,10 @@ class HeyNoteDaemon:
             type_text_fn=self._tool_type_text,
             press_send_fn=self._tool_press_send,
             get_frontmost_app_fn=self._tool_get_frontmost_app,
+            get_time_fn=self._tool_get_current_time,
+            search_notes_fn=self._tool_search_recent_notes,
+            open_url_fn=self._tool_open_url,
+            set_volume_fn=self._tool_set_system_volume,
         )
         self.brain: DeepSeekBrain | None = (
             DeepSeekBrain(
@@ -623,6 +637,47 @@ class HeyNoteDaemon:
         print(f"[Tool:get_frontmost_app] {app_name!r}", flush=True)
         return {"ok": True, "app": app_name or "unknown"}
 
+    def _tool_get_current_time(self) -> dict[str, object]:
+        info = get_current_time_info()
+        print(f"[Tool:get_current_time] {info['date']} {info['time']} {info['weekday']}", flush=True)
+        return info
+
+    def _tool_search_recent_notes(self, query: str, days: int) -> dict[str, object]:
+        res = search_recent_notes(
+            query=query,
+            configured_path=self.settings.obsidian_inbox_path,
+            days=days,
+        )
+        print(
+            f"[Tool:search_recent_notes] query={query!r} days={days} count={res.get('count', 0)}",
+            flush=True,
+        )
+        return res
+
+    def _tool_open_url(self, url: str) -> dict[str, object]:
+        res = execute_open_url(url)
+        if res.get("ok"):
+            print(f"[Tool:open_url] 已打开 {res.get('url')}", flush=True)
+            self._emit_activity(f"已打开网页：{res.get('url')}")
+            self._emit_toast("已打开网页")
+            play_done()
+        else:
+            print(f"[Tool:open_url] 打开失败: {res.get('error')}", flush=True)
+            play_sleep()
+        return res
+
+    def _tool_set_system_volume(self, action: str, level: int | None) -> dict[str, object]:
+        res = control_system_volume(action, level)
+        if res.get("ok"):
+            state_lbl = "已静音" if res.get("muted") else f"音量 {res.get('volume')}%"
+            print(f"[Tool:set_system_volume] {state_lbl}", flush=True)
+            self._emit_activity(state_lbl)
+            self._emit_toast(state_lbl)
+        else:
+            print(f"[Tool:set_system_volume] 失败: {res.get('error')}", flush=True)
+            play_sleep()
+        return res
+
     def _save_quick_note(self, turn_id: int, raw_text: str) -> None:
         if not self._is_turn_active(turn_id):
             return
@@ -875,11 +930,15 @@ class HeyNoteDaemon:
                 step_labels = {
                     "read_selection": "正在读取选区…",
                     "read_today_notes": "正在查询今天笔记…",
+                    "search_recent_notes": "正在检索最近笔记…",
                     "save_note": "正在保存笔记…",
                     "open_app": "正在打开应用…",
+                    "open_url": "正在打开网页…",
                     "type_text": "正在输入文字…",
                     "press_send": "正在触发发送…",
                     "get_frontmost_app": "正在感知前台应用…",
+                    "get_current_time": "正在读取当前时间…",
+                    "set_system_volume": "正在调节音量…",
                 }
                 if name in step_labels and result.get("ok"):
                     self._emit_state(STATE_THINKING, step_labels[name])

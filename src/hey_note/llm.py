@@ -226,6 +226,7 @@ class DeepSeekBrain:
         enable_tools: bool = True,
         state: StreamTurnState | None = None,
         extra_system_note: str = "",
+        tool_choice: str | None = None,
     ) -> Iterator[str]:
         """Stream from current self._history with native tool calling support.
 
@@ -252,6 +253,8 @@ class DeepSeekBrain:
         }
         if enable_tools and self._tools_schema:
             payload["tools"] = self._tools_schema
+            if tool_choice:
+                payload["tool_choice"] = tool_choice
         if self._disable_thinking:
             payload["thinking"] = {"type": "disabled"}
 

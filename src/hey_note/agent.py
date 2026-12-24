@@ -96,6 +96,7 @@ class ConversationEngine:
                     if did_nudge_tool
                     else ""
                 ),
+                tool_choice="required" if did_nudge_tool else None,
             )
 
             first_piece = next(gen, None)
@@ -195,6 +196,11 @@ class ConversationEngine:
                         if play_cue_fn is not None:
                             play_cue_fn("app_opened")
                         self._brain.append_assistant_text(f"已为你打开 {app_name}。")
+                        break
+                    if tc.name == "open_url":
+                        if play_cue_fn is not None:
+                            play_cue_fn("app_opened")
+                        self._brain.append_assistant_text("已为你打开网页。")
                         break
                     if tc.name == "type_text":
                         sent = bool(res.get("sent"))
