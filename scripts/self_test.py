@@ -125,6 +125,12 @@ def test_router() -> None:
         ("帮我在终端里输入一段话", "dictate_mode", "", False),
         ("再输一段", "dictate_mode", "", False),
         ("帮我输出一段文字", "dictate_mode", "", False),
+        ("然后重新输入。", "dictate_mode", "", False),
+        ("重新输入", "dictate_mode", "", False),
+        ("重输", "dictate_mode", "", False),
+        ("现在准备好输入。", "dictate_mode", "", False),
+        ("帮我重新输入一段内容", "dictate_mode", "", False),
+        ("重新听写", "dictate_mode", "", False),
         ("发送", "send_now", "", True),
         ("点击发送", "send_now", "", True),
         ("帮我发出去", "send_now", "", True),
@@ -145,13 +151,22 @@ def test_router() -> None:
     assert split_trailing_send("你好世界然后发出去") == ("你好世界", True)
     assert split_trailing_send("你好世界") == ("你好世界", False)
 
-    from hey_note.agent import _has_explicit_send_intent, _looks_multistep
+    from hey_note.agent import (
+        _MODE_HANDOFF_NARRATION_RE,
+        _SHORT_FILLER_OPENING_RE,
+        _has_explicit_send_intent,
+        _looks_multistep,
+    )
 
     assert _has_explicit_send_intent("提交并推送到 GitHub") is False
     assert _has_explicit_send_intent("收到谢谢，然后发出去") is True
     assert _has_explicit_send_intent("帮我输入明天开会并发送") is True
     assert _looks_multistep("帮我输入收到谢谢，然后发出去") is False
     assert _looks_multistep("把我选中的英文翻译成中文，记进今天的笔记，再顺手帮我打开 Obsidian") is True
+    assert _SHORT_FILLER_OPENING_RE.match("好的，") is not None
+    assert _MODE_HANDOFF_NARRATION_RE.match("好的，长停顿输入模式已经开启，请说内容。") is not None
+    assert _MODE_HANDOFF_NARRATION_RE.match("输入模式已就绪，请说内容。") is not None
+    assert _MODE_HANDOFF_NARRATION_RE.match("好的，今天天气不错。") is None
 
     phase2_cases = [
         ("速记 明天记得给客户回电话", "quick_note", "明天记得给客户回电话"),
@@ -191,10 +206,56 @@ def test_router() -> None:
             f"got ({got.kind}, {got.target!r})"
         )
 
+    undo_cases = [
+        ("撤回", "undo_input", ""),
+        ("撤销", "undo_input", ""),
+        ("撤回输入", "undo_input", ""),
+        ("帮我撤回刚才那句", "undo_input", ""),
+        ("把刚才那句撤回", "undo_input", ""),
+        ("把刚才那句删掉", "undo_input", ""),
+        ("删掉刚才那句", "undo_input", ""),
+        ("删掉刚才的", "undo_input", ""),
+        ("撤回一下", "undo_input", ""),
+        ("撤销刚才的输入", "undo_input", ""),
+        ("撤销上次输出。", "undo_input", ""),
+        ("撤回上一次的输入", "undo_input", ""),
+        ("撤销刚才打的字", "undo_input", ""),
+        ("把刚才那段话撤回", "undo_input", ""),
+        ("把上次输出删掉", "undo_input", ""),
+        ("undo", "undo_input", ""),
+        ("undo typing", "undo_input", ""),
+        ("撤回重说", "undo_input", "redictate"),
+        ("撤销重说", "undo_input", "redictate"),
+        ("删掉重说", "undo_input", "redictate"),
+        ("把刚才的删掉重说", "undo_input", "redictate"),
+        ("撤销刚才的输入重说", "undo_input", "redictate"),
+        ("撤回，然后重新输入", "undo_input", "redictate"),
+        ("帮我撤回重新说", "undo_input", "redictate"),
+        ("undo and redictate", "undo_input", "redictate"),
+        ("帮我输入 撤回", "type_text", "撤回"),
+        ("微信消息怎么撤回", "none", ""),
+        ("怎么撤销提交", "none", ""),
+        ("撤销上次提交", "none", ""),
+        ("把刚才那句改成以清单形式列出", "none", ""),
+        ("不要撤回", "none", ""),
+        ("删掉这个文件", "none", ""),
+        ("撤回邮件", "none", ""),
+        ("算了", "sleep", ""),
+        ("取消", "sleep", ""),
+        ("重新开始", "clear_memory", ""),
+    ]
+    for text, exp_kind, exp_target in undo_cases:
+        got = match_intent(text)
+        assert got.kind == exp_kind and got.target == exp_target, (
+            f"Undo router mismatch for {text!r}: expected ({exp_kind}, {exp_target!r}), "
+            f"got ({got.kind}, {got.target!r})"
+        )
+
     print(
         f"[PASS] Router: {len(cases)}/{len(cases)} base + "
         f"{len(dictation_cases)}/{len(dictation_cases)} dictation + "
-        f"{len(phase2_cases)}/{len(phase2_cases)} phase2 + 3/3 action tags matched"
+        f"{len(phase2_cases)}/{len(phase2_cases)} phase2 + "
+        f"{len(undo_cases)}/{len(undo_cases)} undo + 3/3 action tags matched"
     )
 
 
@@ -483,17 +544,20 @@ def test_polish_and_obsidian(tmp_dir: Path) -> None:
         read_selection_fn=lambda: {"ok": True, "text": "hello"},
         type_text_fn=lambda t, s: (typed_items.append((t, s)), {"ok": True, "typed": t, "sent": s})[1],
         press_send_fn=lambda: {"ok": True},
+        undo_last_input_fn=lambda: {"ok": True, "undone_text": "你好"},
         get_frontmost_app_fn=lambda: {"ok": True, "app": "Obsidian"},
         get_time_fn=lambda: {"ok": True, "date": "2026-12-24", "time": "18:35", "weekday": "星期四"},
         search_notes_fn=lambda q, d: {"ok": True, "query": q, "days": d, "count": 0, "matches": []},
         open_url_fn=lambda u: (opened_urls.append(u), {"ok": True, "url": u})[1],
         set_volume_fn=lambda a, l: (volume_ops.append((a, l)), {"ok": True, "action": a, "volume": l or 50, "muted": False})[1],
     )
-    assert len(executor.names()) == 13
-    assert len(executor.openai_schemas()) == 13
+    assert len(executor.names()) == 14
+    assert len(executor.openai_schemas()) == 14
+    assert "undo_last_input" in executor.names()
     caps = executor.describe_capabilities()
-    for name in ("save_note", "get_frontmost_app", "press_send", "get_current_time", "search_recent_notes", "open_url", "set_system_volume"):
+    for name in ("save_note", "get_frontmost_app", "press_send", "undo_last_input", "get_current_time", "search_recent_notes", "open_url", "set_system_volume"):
         assert name in caps
+    assert executor.execute("undo_last_input", "{}")["ok"] is True
     assert executor.execute("get_current_time", "{}")["weekday"] == "星期四"
     assert executor.execute("search_recent_notes", '{"query":"Hex","days":2}')["days"] == 2
     assert executor.execute("open_url", '{"url":"https://github.com"}')["ok"] is True
@@ -640,6 +704,52 @@ def test_polish_and_obsidian(tmp_dir: Path) -> None:
     print("[PASS] Polish/Vocabulary/ObsidianNote/Tools: scene routing, volume guard, safe tool memory OK")
 
 
+def test_input_undo_guards() -> None:
+    from hey_note.input_injector import LastInjectionTracker, is_terminal_app
+
+    for term_name in ("Terminal", "终端", "iTerm2", "Ghostty", "Warp", "WezTerm", "Alacritty", "kitty"):
+        assert is_terminal_app(term_name), f"Expected terminal app: {term_name}"
+    for ok_name in ("Obsidian", "ChatGPT", "Antigravity", "WeChat", "Safari", ""):
+        assert not is_terminal_app(ok_name), f"Unexpected terminal app: {ok_name}"
+
+    now = [100.0]
+    tracker = LastInjectionTracker(undo_window_sec=25.0, now_fn=lambda: now[0])
+    assert tracker.check_undo("Obsidian") == (False, "none", None)
+
+    tracker.record("Obsidian", "你好", "你好。", sent=False)
+    allowed, reason, rec = tracker.check_undo("obsidian")
+    assert allowed is True and reason == "ok" and rec is not None and rec.final_text == "你好。"
+    popped = tracker.consume_undo()
+    assert popped is not None and popped.raw_text == "你好"
+    assert tracker.check_undo("Obsidian") == (False, "none", None)
+
+    tracker.record("Obsidian", "已发", "已发。", sent=True)
+    allowed, reason, _rec = tracker.check_undo("Obsidian")
+    assert allowed is False and reason == "already_sent"
+
+    tracker.record("Obsidian", "待发", "待发。", sent=False)
+    tracker.mark_sent()
+    allowed, reason, _rec = tracker.check_undo("Obsidian")
+    assert allowed is False and reason == "already_sent"
+
+    tracker.record("Obsidian", "切窗", "切窗。", sent=False)
+    allowed, reason, _rec = tracker.check_undo("Safari")
+    assert allowed is False and reason == "app_changed"
+
+    tracker.record("Ghostty", "ls", "ls", sent=False)
+    allowed, reason, _rec = tracker.check_undo("Ghostty")
+    assert allowed is False and reason == "terminal_unsupported"
+
+    tracker.record("Obsidian", "终端", "终端。", sent=False)
+    allowed, reason, _rec = tracker.check_undo("终端")
+    assert allowed is False and reason == "terminal_unsupported"
+
+    tracker.record("Obsidian", "过期", "过期。", sent=False)
+    now[0] += 30.0
+    assert tracker.check_undo("Obsidian") == (False, "none", None)
+    print("[PASS] Input undo guards: terminal detection & 4-gate tracker OK")
+
+
 def test_voice_cues(settings: Settings) -> None:
     from hey_note.voice_cues import VOICE_CUES, VoiceCuePlayer
 
@@ -648,7 +758,7 @@ def test_voice_cues(settings: Settings) -> None:
         project_root=settings.project_root,
         sample_rate=settings.tts_sample_rate,
     )
-    assert len(VOICE_CUES) == 9
+    assert len(VOICE_CUES) == 10
     for key in VOICE_CUES:
         assert player.has_cue(key), f"Missing cached voice cue: {key} (run scripts/generate_voice_cues.py)"
         assert player.duration_sec(key) > 0.3, f"Cached voice cue too short: {key}"
@@ -661,6 +771,7 @@ def main() -> int:
     tmp_dir.mkdir(exist_ok=True)
     try:
         test_router()
+        test_input_undo_guards()
         test_macos_menubar_symbols()
         test_polish_and_obsidian(tmp_dir)
         test_voice_cues(settings)

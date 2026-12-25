@@ -2,14 +2,134 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 import ctypes
 import subprocess
 import sys
+import threading
 import time
 
+_KEYCODE_Z = 6
 _KEYCODE_C = 8
 _KEYCODE_V = 9
 _KEYCODE_RETURN = 36
+
+DEFAULT_UNDO_WINDOW_SEC = 25.0
+
+_TERMINAL_APP_EXACT = frozenset(
+    {
+        "terminal",
+        "终端",
+        "iterm",
+        "iterm2",
+        "warp",
+        "ghostty",
+        "com.mitchellh.ghostty",
+        "alacritty",
+        "kitty",
+        "wezterm",
+        "foot",
+        "hyper",
+        "tabby",
+        "rio",
+        "cmux",
+    }
+)
+_TERMINAL_APP_SUBSTRINGS = (
+    "iterm",
+    "ghostty",
+    "alacritty",
+    "wezterm",
+    "terminal",
+    "终端",
+)
+
+
+def is_terminal_app(app_name: str) -> bool:
+    """Return True if app_name matches a known terminal emulator where Cmd+Z cannot undo paste."""
+    lowered = app_name.strip().lower()
+    if not lowered:
+        return False
+    return lowered in _TERMINAL_APP_EXACT or any(
+        sub in lowered for sub in _TERMINAL_APP_SUBSTRINGS
+    )
+
+
+@dataclass(frozen=True)
+class InjectionRecord:
+    app_name: str
+    timestamp: float
+    sent: bool
+    raw_text: str
+    final_text: str
+
+
+class LastInjectionTracker:
+    """Tracks the most recent voice injection for single-shot, guarded Cmd+Z undo."""
+
+    def __init__(
+        self,
+        undo_window_sec: float = DEFAULT_UNDO_WINDOW_SEC,
+        now_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.undo_window_sec = undo_window_sec
+        self._now = now_fn
+        self._lock = threading.Lock()
+        self._record: InjectionRecord | None = None
+
+    def record(
+        self,
+        app_name: str,
+        raw_text: str,
+        final_text: str,
+        sent: bool,
+    ) -> None:
+        with self._lock:
+            self._record = InjectionRecord(
+                app_name=app_name.strip(),
+                timestamp=self._now(),
+                sent=sent,
+                raw_text=raw_text,
+                final_text=final_text,
+            )
+
+    def mark_sent(self) -> None:
+        with self._lock:
+            if self._record is not None:
+                self._record = InjectionRecord(
+                    app_name=self._record.app_name,
+                    timestamp=self._now(),
+                    sent=True,
+                    raw_text=self._record.raw_text,
+                    final_text=self._record.final_text,
+                )
+
+    def check_undo(self, current_app: str) -> tuple[bool, str, InjectionRecord | None]:
+        with self._lock:
+            rec = self._record
+            if rec is None or (self._now() - rec.timestamp) > self.undo_window_sec:
+                self._record = None
+                return False, "none", None
+            if rec.sent:
+                return False, "already_sent", rec
+            if is_terminal_app(current_app) or is_terminal_app(rec.app_name):
+                return False, "terminal_unsupported", rec
+            prev = rec.app_name.strip().lower()
+            cur = current_app.strip().lower()
+            if prev and cur and cur != prev:
+                return False, "app_changed", rec
+            return True, "ok", rec
+
+    def consume_undo(self) -> InjectionRecord | None:
+        with self._lock:
+            rec = self._record
+            self._record = None
+            return rec
+
+    def clear(self) -> None:
+        with self._lock:
+            self._record = None
 
 _ACCESSIBILITY_SETTINGS_URL = (
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
@@ -116,6 +236,18 @@ def press_send_key(use_cmd_enter: bool = False) -> tuple[bool, str]:
         return False, "accessibility_required"
     try:
         send_key_combo(_KEYCODE_RETURN, command=use_cmd_enter)
+        return True, "ok"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def press_undo_key() -> tuple[bool, str]:
+    """Send Cmd+Z to the currently focused input."""
+    if not is_accessibility_trusted():
+        open_accessibility_settings(prompt=True)
+        return False, "accessibility_required"
+    try:
+        send_key_combo(_KEYCODE_Z, command=True)
         return True, "ok"
     except Exception as exc:
         return False, str(exc)

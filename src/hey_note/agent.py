@@ -24,8 +24,16 @@ _MULTISTEP_CONNECTOR_RE = re.compile(
 _NARRATION_ONLY_RE = re.compile(
     r"^(?:好的?[，,。\s]*)?我(?:先|来|这就|马上|现在就?)(?:去)?(?:帮?你)?(?:读取|查一下|查看|查|看看|看|读一下|读|打开|记下|保存|写进|输入)"
 )
+_SHORT_FILLER_OPENING_RE = re.compile(
+    r"^(?:好的?|没问题|可以|行|嗯|收到)[，,。！!\s]*$"
+)
 _MODE_HANDOFF_NARRATION_RE = re.compile(
-    r"^(?:好的?[，,。\s]*)?(?:请说|你说吧|你念吧|没问题|可以).*(?:输入|打进去|打字|记录|记下来|内容)"
+    r"^(?:好的?[，,。\s]*|没问题[，,。\s]*|可以[，,。\s]*|行[，,。\s]*)?"
+    r"(?:"
+    r"(?:请说|你说吧|你念吧|直接说).*(?:输入|打进去|打字|记录|记下来|内容)"
+    r"|.*(?:(?:长停顿|语音)?(?:输入|听写|记笔记|速记)模式(?:已经?|已)?(?:开启|打开|就绪|准备好))"
+    r"|.*(?:已经?准备好(?:输入|听写|记录|记笔记))"
+    r")"
 )
 _EXPLICIT_SEND_INTENT_RE = re.compile(
     r"(?:发送|发出去|回车|按回车|点发送|send|enter)",
@@ -232,24 +240,30 @@ class ConversationEngine:
 
             # Plain text response (planning complete or pure conversation)
             if first_piece is not None:
-                # Guard against LLM narrating an intent ("我先读取..." / "好的，你念吧，我帮你打进去") without invoking a tool
-                if (
-                    not outcome.tool_events
-                    and not did_nudge_tool
-                    and (
-                        _NARRATION_ONLY_RE.match(first_piece.strip())
-                        or _MODE_HANDOFF_NARRATION_RE.match(first_piece.strip())
-                    )
-                ):
-                    for _ in gen:
-                        if cancel_event.is_set():
-                            break
-                    if not state.tool_calls and len(state.full_text) <= 40:
-                        did_nudge_tool = True
-                        continue
-                    stream = iter([state.full_text]) if state.full_text else iter(())
+                # Guard against LLM narrating an intent ("我先读取..." / "好的，长停顿输入模式已经开启，请说内容。")
+                # without invoking a tool. In chunk_mode="ws", the first chunk may be just "好的，".
+                buffered = [first_piece]
+                if not outcome.tool_events and not did_nudge_tool:
+                    if _SHORT_FILLER_OPENING_RE.match(first_piece.strip()):
+                        second_piece = next(gen, None)
+                        if second_piece is not None:
+                            buffered.append(second_piece)
+                    probe = "".join(buffered).strip()
+                    if (
+                        _NARRATION_ONLY_RE.match(probe)
+                        or _MODE_HANDOFF_NARRATION_RE.match(probe)
+                    ):
+                        for _ in gen:
+                            if cancel_event.is_set():
+                                break
+                        if not state.tool_calls and len(state.full_text) <= 50:
+                            did_nudge_tool = True
+                            continue
+                        stream = iter([state.full_text]) if state.full_text else iter(())
+                    else:
+                        stream = itertools.chain(buffered, gen)
                 else:
-                    stream = itertools.chain([first_piece], gen)
+                    stream = itertools.chain(buffered, gen)
                 spoken, interrupted = _deliver_stream(stream)
                 outcome.spoken_text = spoken
                 outcome.interrupted = interrupted

@@ -18,16 +18,17 @@
 - [x] 本地 `SenseVoice-small int8` 语音识别（M1 实测约 `40–90 ms`）
 - [x] 本地零延迟快路由：`Obsidian` / `ChatGPT` / `Antigravity` 启动、查时间、调音量/静音、一句话速记/输入、`退出`/休眠秒回待机（带误触发防护）
 - [x] `DeepSeek deepseek-flash` 直连流式对话（默认关思考极速模式，支持 `认真想想/深度思考` 按需开启思考）+ 安全截断记忆
-- [x] `Doubao Seed-TTS 3.0` 双向 WebSocket 增量流式播放（追问预热 + 6 字首块流式 + HTTP PCM / macOS `say` 自动回退）+ **9 条本地预缓存小何 3.0 PCM 提示音**（`<30ms`、0 token）
+- [x] `Doubao Seed-TTS 3.0` 双向 WebSocket 增量流式播放（追问预热 + 6 字首块流式 + HTTP PCM / macOS `say` 自动回退）+ **10 条本地预缓存小何 3.0 PCM 提示音**（`<30ms`、0 token）
 - [x] macOS 硬件级回声消除 AEC（`AVAudioEngine` `VoiceProcessingIO` Swift 桥接）+ `0.8s` Pre-roll 免唤醒词直接插话打断 + `3.5s` 卡死看门狗
 - [x] macOS 顶部菜单栏常驻应用（`HeyNote.app`）+ 7 态 SF Symbol 图标 + 非激活悬浮小胶囊 HUD
 - [x] 无痕剪贴板语音输入与发送（支持 `输入 ... 然后发出去`、`语音输入` 长听写、`发送`、物理修饰键释放等待、确定性防误发送护栏及 `Return` / `⌘+Return` 切换）
+- [x] 四重护栏语音听写撤回（`撤回` / `撤回重说` 发送单次 `⌘Z`：校验 25s 时间窗、未发送状态、前台 App 一致、非终端窗口，成功消费后防连撤）
 - [x] 全局快捷键（`⌥ Space` 唤醒/打断切换、`⌥ D` 一键语音输入，`CGEventTap` 吞掉按键防误输入）
 - [x] 菜单栏一键开关开机自启（macOS `LaunchAgent`，含外部硬盘挂载等待）
 - [x] 场景化语音输入去口癖润色（复用 `hex-config` 四场景 Prompt、`<8` 字跳过、反词表抢词 + 兼容 Hex v6 `vocabulary.json` + ASCII 命令不补中文句号）
 - [x] 划词即问（无痕备份/还原完整剪贴板，`Cmd+C` 读取选区直接提问 DeepSeek）
 - [x] 一句话与长停顿语音速记直写 Obsidian Markdown（支持固定收件箱、`{date}` 每日笔记模板与 `heading` 格式）
-- [x] 声明式 `ToolRegistry`（13 个内置原子工具 + 多步自主规划 + 动态能力边界）+ `custom_tools.json` / stdio MCP 扩展槽 + `confirm` 语音确认闸门
+- [x] 声明式 `ToolRegistry`（14 个内置原子工具 + 多步自主规划 + 动态能力边界）+ `custom_tools.json` / stdio MCP 扩展槽 + `confirm` 语音确认闸门
 - [x] 极简纯文本个人记忆（`memory.md` + 菜单栏编辑/热重载）与按需深度思考切换（`认真想想...`）
 
 ---
@@ -86,7 +87,7 @@
 目标：保持极简核心的同时，提供清晰、可控的长期扩展边界。
 
 ### 4.1 开放工具与技能白名单（本地脚本 / MCP 轻量接入）
-- **状态**：**已完成**——已实现声明式 `ToolRegistry`（13 个内置原子工具、动态能力清单生成、`read / write / confirm` 风险闸门 + 端到端语音确认/取消交互）、`custom_tools.json` 安全命令扩展（`shell=False`）、纯标准库 stdio `MCP` 客户端（`allow_tools` 白名单 + 默认 `confirm` 保护 + 菜单栏热重载）以及多变体 KWS + 双语 `SenseVoice` 唤醒兜底。
+- **状态**：**已完成**——已实现声明式 `ToolRegistry`（14 个内置原子工具、动态能力清单生成、`read / write / confirm` 风险闸门 + 端到端语音确认/取消交互）、`custom_tools.json` 安全命令扩展（`shell=False`）、纯标准库 stdio `MCP` 客户端（`allow_tools` 白名单 + 默认 `confirm` 保护 + 菜单栏热重载）以及多变体 KWS + 双语 `SenseVoice` 唤醒兜底。
 
 ### 4.2 极简纯文本个人记忆（`memory.md`）
 - **状态**：**已完成**——已实现 `src/hey_note/memory.py`（默认读取根目录 gitignored `memory.md`，提供 `memory.example.md` 模板，`1200` 字符上限保护，支持 `MEMORY_PATH` 环境变量与菜单栏编辑/一键热重载）。
@@ -104,4 +105,4 @@
 - [x] `4.1 工具白名单 / MCP` / `4.2 memory.md` / `4.3 按需深度思考`
 - [ ] **`1.2b` 可配置指令表（`commands.yaml`）**：自定义 App 别名、常用网址与系统动作热重载
 - [ ] **生态扩展（基于现有 `custom_tools.json` / MCP）**：按需接入提醒事项、日历、邮件草稿、天气、搜索等工具
-- [ ] **可选增强**：屏幕截图多模态视觉提问、听写撤销（`⌘Z`）、终端应用强制确认发送
+- [ ] **可选增强**：屏幕截图多模态视觉提问、终端应用强制确认发送

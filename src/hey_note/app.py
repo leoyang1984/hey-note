@@ -16,8 +16,10 @@ from .audio_bridge import BaseAudioIO, create_audio_io
 from .config import Settings
 from .extensions import ExtensionLoadReport, load_extensions_into_registry
 from .input_injector import (
+    LastInjectionTracker,
     paste_text_and_maybe_send,
     press_send_key,
+    press_undo_key,
     read_selected_text,
 )
 from .llm import DeepSeekBrain
@@ -91,6 +93,7 @@ class HeyNoteDaemon:
         self.direct_barge_in_enabled = True
         self.dictation_polish_enabled = settings.dictation_polish_enabled
         self.followup_mode = False
+        self.last_injection = LastInjectionTracker()
         self._turn_id = 0
         self._speaking_started_at = 0.0
         self._pending_listen_mode = "listen"
@@ -472,6 +475,10 @@ class HeyNoteDaemon:
         if not body and auto_send:
             ok, reason = press_send_key(use_cmd_enter=self.use_cmd_enter)
             if ok:
+                self.last_injection.mark_sent()
+                if self.brain is not None:
+                    self.brain.append_user_message("发送")
+                    self.brain.append_assistant_text("已触发发送。")
                 print("[Input] 已触发发送")
                 self._emit_activity("已点击发送")
                 self._emit_toast("已点击发送")
@@ -517,6 +524,19 @@ class HeyNoteDaemon:
             use_cmd_enter=self.use_cmd_enter,
         )
         if ok:
+            self.last_injection.record(
+                app_name=app_name,
+                raw_text=body,
+                final_text=final_body,
+                sent=auto_send,
+            )
+            if self.brain is not None:
+                self.brain.append_user_message(
+                    f"语音输入{'并发送' if auto_send else ''}：{final_body}"
+                )
+                self.brain.append_assistant_text(
+                    "已经输入并发送了。" if auto_send else "已经输好了。"
+                )
             snippet = final_body if len(final_body) <= 22 else final_body[:22] + "…"
             if auto_send:
                 print(f"[Input] 已输入并发送: {final_body}")
@@ -526,9 +546,9 @@ class HeyNoteDaemon:
                 if not interrupted and self._is_turn_active(turn_id):
                     self._set_state_for_turn(turn_id, STATE_IDLE)
             else:
-                print(f"[Input] 已输入: {final_body}（8秒内说“发送”即可发出）")
+                print(f"[Input] 已输入: {final_body}（8秒内可说“发送”或“撤回”）")
                 self._emit_activity(f"已输入：{snippet}")
-                self._emit_toast("已输入（说“发送”可发出）")
+                self._emit_toast("已输入（说“发送”发出，“撤回”撤销）")
                 interrupted = self._play_cue(turn_id, "dictate_done")
                 if not interrupted and self._is_turn_active(turn_id):
                     if from_dictate or not self.muted:
@@ -547,6 +567,75 @@ class HeyNoteDaemon:
         else:
             print(f"[Input] 输入失败: {reason}")
             self._emit_activity(f"输入失败: {reason}")
+            play_sleep()
+            self._set_state_for_turn(turn_id, STATE_IDLE)
+
+    def _perform_undo(self, turn_id: int, redictate: bool = False) -> None:
+        current_app = get_frontmost_app_name()
+        allowed, guard_reason, _rec = self.last_injection.check_undo(current_app)
+        if not allowed:
+            messages = {
+                "already_sent": ("已发送，无法撤回", "刚才那段已经发出去了，没法撤回哦。"),
+                "terminal_unsupported": ("终端不支持撤回", "终端窗口不支持撤回，请手动删掉。"),
+                "app_changed": ("已切换窗口，取消撤回", "你已经切换了窗口，为了安全就不帮你撤回了。"),
+            }
+            toast, speech = messages.get(
+                guard_reason,
+                ("没有可撤回的输入", "现在没有可以撤回的语音输入。"),
+            )
+            print(f"[Input] 拒绝撤回 ({guard_reason}, current_app={current_app!r})")
+            if self.brain is not None:
+                self.brain.append_user_message("撤回重说" if redictate else "撤回上次输入")
+                self.brain.append_assistant_text(speech)
+            self._emit_activity(toast)
+            self._emit_toast(toast)
+            if self.tts is not None:
+                self._speak_notice(turn_id, speech)
+            else:
+                play_sleep()
+            self._set_state_for_turn(turn_id, STATE_IDLE)
+            return
+
+        ok, reason = press_undo_key()
+        if ok:
+            undone_rec = self.last_injection.consume_undo()
+            if self.brain is not None:
+                user_msg = "撤回重说" if redictate else "撤回上次输入"
+                if undone_rec and undone_rec.final_text:
+                    suffix = "，并已进入重新输入模式。" if redictate else "。"
+                    assistant_msg = f"已撤回刚才输入的「{undone_rec.final_text}」{suffix}"
+                else:
+                    assistant_msg = "已撤回上次输入，并已进入重新输入模式。" if redictate else "已撤回上次输入。"
+                self.brain.append_user_message(user_msg)
+                self.brain.append_assistant_text(assistant_msg)
+            if redictate:
+                print("[Input] 已撤回上次输入，进入重新语音输入")
+                self._emit_activity("已撤回，请重新说…")
+                self._emit_toast("已撤回，请重新说")
+                self._play_cue(turn_id, "dictate_ready", next_mode="dictate")
+            else:
+                print("[Input] 已撤回上次输入")
+                self._emit_activity("已撤回上次输入")
+                self._emit_toast("已撤回上次输入")
+                interrupted = self._play_cue(turn_id, "dictate_undone")
+                if not interrupted and self._is_turn_active(turn_id):
+                    if not self.muted:
+                        self._enter_followup_after_guard(turn_id, guard_sec=0.25)
+                    else:
+                        self._set_state_for_turn(turn_id, STATE_IDLE)
+        elif reason == "accessibility_required":
+            print("[Input] 缺少辅助功能权限，已打开系统设置。")
+            self._emit_activity("需要开启辅助功能权限")
+            self._emit_toast("需要开启辅助功能权限")
+            self._speak_notice(
+                turn_id,
+                "请先在系统设置里开启辅助功能权限，再试一次语音输入。",
+            )
+            self._set_state_for_turn(turn_id, STATE_IDLE)
+        else:
+            print(f"[Input] 撤回失败: {reason}")
+            self._emit_activity(f"撤回失败: {reason}")
+            self._emit_toast("撤回失败")
             play_sleep()
             self._set_state_for_turn(turn_id, STATE_IDLE)
 
@@ -631,10 +720,16 @@ class HeyNoteDaemon:
             use_cmd_enter=self.use_cmd_enter,
         )
         if ok:
+            self.last_injection.record(
+                app_name=app_name,
+                raw_text=text,
+                final_text=final_body,
+                sent=send,
+            )
             snippet = final_body if len(final_body) <= 22 else final_body[:22] + "…"
             print(f"[Tool:type_text] 已输入(send={send}): {final_body}", flush=True)
             self._emit_activity(f"已{'发送' if send else '输入'}：{snippet}")
-            self._emit_toast("已输入并发送" if send else "已输入（说“发送”可发出）")
+            self._emit_toast("已输入并发送" if send else "已输入（说“发送”发出，“撤回”撤销）")
             return {"ok": True, "typed": final_body, "sent": send}
         self._emit_activity("需要开启辅助功能权限" if reason == "accessibility_required" else f"输入失败: {reason}")
         self._emit_toast("需要开启辅助功能权限" if reason == "accessibility_required" else "输入失败")
@@ -644,6 +739,7 @@ class HeyNoteDaemon:
     def _tool_press_send(self) -> dict[str, object]:
         ok, reason = press_send_key(use_cmd_enter=self.use_cmd_enter)
         if ok:
+            self.last_injection.mark_sent()
             print("[Tool:press_send] 已触发发送", flush=True)
             self._emit_activity("已点击发送")
             self._emit_toast("已点击发送")
@@ -651,6 +747,37 @@ class HeyNoteDaemon:
         self._emit_activity("需要开启辅助功能权限" if reason == "accessibility_required" else f"发送失败: {reason}")
         self._emit_toast("需要开启辅助功能权限" if reason == "accessibility_required" else "发送失败")
         play_sleep()
+        return {"ok": False, "reason": reason}
+
+    def _tool_undo_last_input(self) -> dict[str, object]:
+        current_app = get_frontmost_app_name()
+        allowed, guard_reason, rec = self.last_injection.check_undo(current_app)
+        if not allowed:
+            messages = {
+                "already_sent": ("已发送，无法撤回", "刚才那段已经发出去了，没法撤回哦。"),
+                "terminal_unsupported": ("终端不支持撤回", "终端窗口不支持撤回，请手动删掉。"),
+                "app_changed": ("已切换窗口，取消撤回", "你已经切换了窗口，为了安全就不帮你撤回了。"),
+            }
+            toast, speech = messages.get(
+                guard_reason,
+                ("没有可撤回的输入", "现在没有可以撤回的语音输入。"),
+            )
+            print(f"[Tool:undo_last_input] 拒绝撤回 ({guard_reason}, current_app={current_app!r})", flush=True)
+            self._emit_activity(toast)
+            self._emit_toast(toast)
+            return {"ok": False, "reason": guard_reason, "message": speech}
+
+        ok, reason = press_undo_key()
+        if ok:
+            self.last_injection.consume_undo()
+            # Brief settle so a chained type_text in the same ReAct turn doesn't race with Cmd+Z
+            time.sleep(0.12)
+            print("[Tool:undo_last_input] 已撤回上次输入", flush=True)
+            self._emit_activity("已撤回上次输入")
+            self._emit_toast("已撤回上次输入")
+            return {"ok": True, "undone_text": rec.final_text if rec else ""}
+        self._emit_activity("需要开启辅助功能权限" if reason == "accessibility_required" else f"撤回失败: {reason}")
+        self._emit_toast("需要开启辅助功能权限" if reason == "accessibility_required" else "撤回失败")
         return {"ok": False, "reason": reason}
 
     def _tool_get_frontmost_app(self) -> dict[str, object]:
@@ -815,6 +942,7 @@ class HeyNoteDaemon:
             read_selection_fn=self._tool_read_selection,
             type_text_fn=self._tool_type_text,
             press_send_fn=self._tool_press_send,
+            undo_last_input_fn=self._tool_undo_last_input,
             get_frontmost_app_fn=self._tool_get_frontmost_app,
             get_time_fn=self._tool_get_current_time,
             search_notes_fn=self._tool_search_recent_notes,
@@ -1032,6 +1160,10 @@ class HeyNoteDaemon:
                     self._perform_injection(turn_id, "", auto_send=True)
                     return
 
+                if intent.kind == "undo_input":
+                    self._perform_undo(turn_id, redictate=(intent.target == "redictate"))
+                    return
+
                 if intent.kind == "type_text":
                     self._perform_injection(turn_id, intent.target, auto_send=intent.auto_send)
                     return
@@ -1135,6 +1267,7 @@ class HeyNoteDaemon:
                     "open_url": "正在打开网页…",
                     "type_text": "正在输入文字…",
                     "press_send": "正在触发发送…",
+                    "undo_last_input": "正在撤回上次输入…",
                     "get_frontmost_app": "正在感知前台应用…",
                     "get_current_time": "正在读取当前时间…",
                     "set_system_volume": "正在调节音量…",

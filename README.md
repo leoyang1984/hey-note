@@ -8,9 +8,9 @@ Lightweight macOS menu bar full-duplex voice assistant with local Chinese `"你�
 - **VAD (local, ~0.6 MB)**: 4 dedicated `silero_vad.onnx` pipelines for normal conversation (`0.60s`), long dictation/note capture (`1.4s`, up to `45s`), direct barge-in (`0.4s`), and idle wake fallback (`0.45s`).
 - **STT (local, ~40–90 ms on M1)**: `SenseVoice-small int8` via `sherpa-onnx` for Chinese/English mixed speech recognition.
 - **Fast local router (`<1 ms`, 0 API cost)**: Deterministic routing for app launch (`Obsidian`, `ChatGPT`, `Antigravity`), current time/date, macOS volume/mute (single `osascript`), one-shot/mode dictation (`然后发出去`), Obsidian quick notes, selection Q&A detection, instant sleep (`退出` / `退下` with false-trigger guards), and memory reset; compound multi-step requests automatically route to the planner.
-- **Autonomous brain & personal memory**: Direct `DeepSeek` Chat Completions streaming API (`deepseek-flash`, thinking disabled by default for speed) driving a declarative `ToolRegistry` (13 built-in atomic tools, up to 5-round ReAct loop, dynamic capability boundaries, `read / write / confirm` risk gate with 45s voice confirmation). Supports **on-demand deep thinking** (`认真想想` / `深度思考`), local gitignored plain-text **personal memory** (`memory.md`), and `hex-config`-inspired 4-scene dictation polishing (`chat` / `notes` / `code` / `general`, Hex v6 `vocabulary.json`, ASCII CLI commands protected from trailing `。`).
+- **Autonomous brain & personal memory**: Direct `DeepSeek` Chat Completions streaming API (`deepseek-flash`, thinking disabled by default for speed) driving a declarative `ToolRegistry` (14 built-in atomic tools, up to 5-round ReAct loop, dynamic capability boundaries, `read / write / confirm` risk gate with 45s voice confirmation). Supports **on-demand deep thinking** (`认真想想` / `深度思考`), local gitignored plain-text **personal memory** (`memory.md`), and `hex-config`-inspired 4-scene dictation polishing (`chat` / `notes` / `code` / `general`, Hex v6 `vocabulary.json`, ASCII CLI commands protected from trailing `。`).
 - **Hardware AEC & direct barge-in**: Native Swift `AVAudioEngine` (`VoiceProcessingIO`) bridge (`HeyNoteAudioBridge`) owns mic capture and TTS playback for true echo cancellation on external speakers + USB condenser mics, enabling wake-word-free barge-in with `0.8s` pre-roll and a `3.5s` stall watchdog (graceful `sounddevice` fallback).
-- **Voice output**: Direct `Doubao Seed-TTS 3.0` **Bidirectional WebSocket** (`wss://.../streaming-input`) pre-warmed on wake & follow-up with 6-char first-chunk flush (`24 kHz` mono `int16` PCM, fast `1.2s` fallback to warm HTTP PCM → macOS `say`), plus **9 locally cached Xiaohe 3.0 PCM voice cues** (`<30 ms`, `0` token cost).
+- **Voice output**: Direct `Doubao Seed-TTS 3.0` **Bidirectional WebSocket** (`wss://.../streaming-input`) pre-warmed on wake & follow-up with 6-char first-chunk flush (`24 kHz` mono `int16` PCM, fast `1.2s` fallback to warm HTTP PCM → macOS `say`), plus **10 locally cached Xiaohe 3.0 PCM voice cues** (`<30 ms`, `0` token cost).
 - **Native macOS shell**: PyObjC `NSStatusBar` menu bar app (`HeyNote.app`, `LSUIElement=true`) with 7 SF Symbol states, non-activating floating capsule HUD, global hotkeys (`⌥ Space` / `⌥ D`), LaunchAgent login autostart, modifier-release-safe full-pasteboard snapshot/restore injection (`Cmd+V` + optional `Return` / `⌘+Return`), and selection reading (`Cmd+C`).
 
 ## Repository Structure
@@ -33,7 +33,7 @@ hey-note/
 │   ├── build_app.py        # Builds ad-hoc signed HeyNote.app & HeyNoteAudioBridge
 │   ├── download_models.py  # Downloads WenetSpeech KWS, VAD, SenseVoice & builds keywords
 │   ├── eval_user_agent.py  # 18-scenario live end-to-end User-Agent evaluation suite
-│   ├── generate_voice_cues.py # Pre-generates 9 local Xiaohe 3.0 PCM voice cues
+│   ├── generate_voice_cues.py # Pre-generates 10 local Xiaohe 3.0 PCM voice cues
 │   ├── self_test.py        # Offline verification (router, tools, KWS, VAD, STT, AEC, cues)
 │   └── test_tts.py         # Standalone Doubao Seed-TTS 3.0 smoke test
 └── src/hey_note/
@@ -57,7 +57,7 @@ hey-note/
     ├── sounds.py           # Subtle non-blocking macOS system sound cues
     ├── stt.py              # Local SenseVoice-small STT wrapper
     ├── system_tools.py     # Local time/weekday, URL validation & single-osascript volume tools
-    ├── tools.py            # Declarative ToolSpec / ToolRegistry (13 core atomic tools)
+    ├── tools.py            # Declarative ToolSpec / ToolRegistry (14 core atomic tools)
     ├── tts.py              # Streaming Doubao Bidi WS + HTTP PCM + macOS say fallback
     ├── voice_cues.py       # 9 cached local 24kHz PCM voice cue player
     └── wake_vad.py         # Sherpa-ONNX KWS & Silero VAD wrappers
@@ -124,6 +124,7 @@ hey-note/
 | `翻一下最近关于某主题的笔记` | Search recent 1–30 days of Obsidian notes via `search_recent_notes` |
 | `把我选中的英文翻译成中文，记进今天笔记，再打开 Obsidian` | Multi-step autonomous ReAct tool chain with cached `「好，我看一下。」` cue |
 | `发送` / `帮我发出去` | Press `Return` (or `⌘+Return` if toggled in menu bar) |
+| `撤回` / `撤销` / `撤回重说` | Guarded single-shot `⌘Z` undo for the last unsent voice input (25s window, same non-terminal frontmost app); `撤回重说` immediately re-enters dictation mode |
 | `退出` / `退出输入` / `退出记录` / `退下` | Return quietly to idle standby (`0` API cost, resets KWS/VAD buffers) |
 | `清空记忆` | Reset rolling conversation history |
 | `⌥ Space` (global hotkey) | Wake/listen, interrupt current reply, or cancel active listening |

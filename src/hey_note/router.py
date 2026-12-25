@@ -127,6 +127,35 @@ _TRAILING_SEND_RE = re.compile(
     re.IGNORECASE,
 )
 
+_UNDO_REF = r"(?:刚才|刚刚|上一次|上次|上一[句段条次]|前一次|前一[句段]|这一次|这[句段条次]|那[句段条次])"
+_UNDO_REF_NOUN = r"(?:语音)?(?:输入|输出|听写|打的字|打字|文字|内容|话|字)"
+_UNDO_BARE_NOUN = r"(?:语音)?(?:输入|输出|听写)"
+_UNDO_TARGET = (
+    r"(?:"
+    + _UNDO_REF + r"(?:那[句段条次])?(?:的)?(?:" + _UNDO_REF_NOUN + r")?"
+    + r"|" + _UNDO_BARE_NOUN
+    + r")"
+)
+
+_UNDO_REDICTATE_RE = re.compile(
+    r"^(?:请帮我|帮我|请|给我)?(?:把?" + _UNDO_TARGET + r")?"
+    r"(?:撤回|撤销|删掉|删除|撤掉)(?:一下|" + _UNDO_TARGET + r")?"
+    r"[,，、\s]*(?:然后|并|再)?(?:重说|重新说|重输|重新输入|再说一遍|重来)"
+    r"[\s,，。.!！?？:：、]*$"
+    r"|^(?:undo\s+(?:and\s+)?(?:re-?dictate|redo|re-?type))[\s.!]*$",
+    re.IGNORECASE,
+)
+
+_UNDO_INPUT_RE = re.compile(
+    r"^(?:请帮我|帮我|请|给我)?(?:把?" + _UNDO_TARGET + r")?"
+    r"(?:撤回|撤销)(?:一下|" + _UNDO_TARGET + r")?"
+    r"[\s,，。.!！?？:：、]*$"
+    r"|^(?:请帮我|帮我|请|给我)?把?" + _UNDO_REF + r"(?:那[句段条次])?(?:的)?(?:" + _UNDO_REF_NOUN + r")?(?:删掉|删除|撤掉)(?:吧|一下)?[\s,，。.!！?？:：、]*$"
+    r"|^(?:请帮我|帮我|请|给我)?(?:删掉|删除|撤掉)" + _UNDO_REF + r"(?:那[句段条次])?(?:的)?(?:" + _UNDO_REF_NOUN + r")?[\s,，。.!！?？:：、]*$"
+    r"|^(?:undo(?:\s+(?:that|last|input|typing|dictation))?)[\s.!]*$",
+    re.IGNORECASE,
+)
+
 _DICTATE_MODE_EXACT = {
     "语音输入",
     "开始输入",
@@ -137,18 +166,28 @@ _DICTATE_MODE_EXACT = {
     "输入模式",
     "听写模式",
     "语音听写",
+    "重新输入",
+    "重输",
+    "重新打字",
+    "重新听写",
+    "开始重新输入",
+    "准备好输入",
+    "准备输入",
+    "现在准备好输入",
     "dictate",
 }
 
 _DICTATE_LOC = r"(?:(?:在|往|到)(?:当前的?)?(?:这个)?(?:的)?(?:终端|输入框|对话框|聊天框|窗口|这里)(?:里|中)?)"
 
 _DICTATE_MODE_RE = re.compile(
-    r"^\s*(?:再|还|还要|继续)?(?:我现在|现在)?(?:需要你|想要你|想让你|请帮我|帮我|请|我想|我要|给我)?"
-    r"(?:帮我|给我)?(?:再|继续)?"
+    r"^\s*(?:然后|接着|那)?(?:重新|再|还|还要|继续)?(?:我现在|现在)?(?:需要你|想要你|想让你|请帮我|帮我|请|我想|我要|给我)?"
+    r"(?:帮我|给我)?(?:再|继续|重新|开始|准备好|准备)?"
     + _DICTATE_LOC
     + r"?"
-    r"(?:语音输入|开始听写|听写模式|输入模式|打一段字|打点字|打字|"
-    r"输入(?:一段|一些|点|个|几句)?(?:内容|话|文字|字)?|"
+    r"(?:(?:重新|开始|准备好|准备)?(?:语音输入|听写|打字|输入模式|听写模式)|"
+    r"打一段字|打点字|"
+    r"(?:重新|重)?输入(?:一段|一些|点|个|几句)?(?:内容|话|文字|字)?|"
+    r"重输(?:一段|一些|点|个|几句)?(?:内容|话|文字|字)?|"
     r"(?:输出|输)(?:一段|一些|点|个|几句)(?:内容|话|文字|字)?|"
     r"(?:输出|输)(?:内容|话|文字|字))"
     r"[\s,，。.!！?？:：、]*$"
@@ -358,7 +397,7 @@ def _match_local_volume(stripped: str, compact: str) -> LocalIntent | None:
 
 @dataclass(frozen=True)
 class LocalIntent:
-    kind: str  # "open_app" | "sleep" | "clear_memory" | "dictate_mode" | "type_text" | "send_now" | "quick_note" | "quick_note_mode" | "ask_selection" | "get_time" | "set_volume" | "none"
+    kind: str  # "open_app" | "sleep" | "clear_memory" | "dictate_mode" | "type_text" | "send_now" | "undo_input" | "quick_note" | "quick_note_mode" | "ask_selection" | "get_time" | "set_volume" | "none"
     target: str = ""
     reply_text: str = ""
     auto_send: bool = False
@@ -447,6 +486,13 @@ def match_intent(
     # Standalone send check (short utterances only so questions containing "发送" never press Enter)
     if len(compact) <= 8 and compact in _SEND_NOW_EXACT:
         return LocalIntent(kind="send_now", auto_send=True)
+
+    # Guarded voice input undo / undo-and-redictate (handled before dictate_mode / sleep)
+    if len(compact) <= 18:
+        if _UNDO_REDICTATE_RE.match(stripped):
+            return LocalIntent(kind="undo_input", target="redictate")
+        if _UNDO_INPUT_RE.match(stripped):
+            return LocalIntent(kind="undo_input")
 
     # Standalone dictation mode trigger (including natural bare requests like "我想输入一段内容")
     if compact in _DICTATE_MODE_EXACT or (compact != "输入" and _DICTATE_MODE_RE.match(stripped)):

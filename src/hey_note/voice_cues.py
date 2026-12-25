@@ -22,6 +22,7 @@ VOICE_CUES: dict[str, str] = {
     "dictate_ready": "请说要输入的内容。",
     "dictate_done": "已经输好了。",
     "dictate_sent": "已经输入并发送了。",
+    "dictate_undone": "已经撤回了。",
     "app_opened": "好，正在打开。",
     "working": "好，我看一下。",
 }

@@ -110,6 +110,7 @@ def build_core_registry(
     read_selection_fn: Callable[[], dict[str, Any]],
     type_text_fn: Callable[[str, bool], dict[str, Any]] | None = None,
     press_send_fn: Callable[[], dict[str, Any]] | None = None,
+    undo_last_input_fn: Callable[[], dict[str, Any]] | None = None,
     get_frontmost_app_fn: Callable[[], dict[str, Any]] | None = None,
     enter_note_mode_fn: Callable[[], dict[str, Any]] | None = None,
     enter_dictation_mode_fn: Callable[[], dict[str, Any]] | None = None,
@@ -118,7 +119,7 @@ def build_core_registry(
     open_url_fn: Callable[[str], dict[str, Any]] | None = None,
     set_volume_fn: Callable[[str, int | None], dict[str, Any]] | None = None,
 ) -> ToolRegistry:
-    """Register the 13 core atomic tools for hey-note."""
+    """Register the 14 core atomic tools for hey-note."""
     reg = ToolRegistry()
 
     def _handle_save_note(args: dict[str, Any]) -> dict[str, Any]:
@@ -145,6 +146,11 @@ def build_core_registry(
         if press_send_fn is None:
             return {"ok": False, "error": "press_send_unavailable"}
         return press_send_fn()
+
+    def _handle_undo_last_input(_args: dict[str, Any]) -> dict[str, Any]:
+        if undo_last_input_fn is None:
+            return {"ok": False, "error": "undo_last_input_unavailable"}
+        return undo_last_input_fn()
 
     def _handle_frontmost_app(_args: dict[str, Any]) -> dict[str, Any]:
         if get_frontmost_app_fn is None:
@@ -273,6 +279,23 @@ def build_core_registry(
             capability_summary="触发发送快捷键",
             risk_level="write",
             cue_on_success="dictate_sent",
+        )
+    )
+
+    reg.register(
+        ToolSpec(
+            name="undo_last_input",
+            description=(
+                "撤回刚才通过语音输入粘贴到当前输入框的未发送文字（安全触发一次 Cmd+Z，"
+                "受25秒时间窗、未发送、非终端、未切窗护栏保护）。仅在尚未撤回且用户明确要撤回/删掉刚才输入、"
+                "或要把尚未撤回的输入改成新内容时调用；若上一轮已撤回过或用户只是说“重新输入/准备好输入”，"
+                "请直接调 enter_dictation_mode，切勿重复撤回。"
+            ),
+            parameters={"type": "object", "properties": {}},
+            handler=_handle_undo_last_input,
+            capability_summary="撤回刚才未发送的语音输入（受安全护栏保护的 Cmd+Z）",
+            risk_level="write",
+            cue_on_success="dictate_undone",
         )
     )
 
@@ -429,6 +452,7 @@ class ToolExecutor(ToolRegistry):
         read_selection_fn: Callable[[], dict[str, Any]],
         type_text_fn: Callable[[str, bool], dict[str, Any]] | None = None,
         press_send_fn: Callable[[], dict[str, Any]] | None = None,
+        undo_last_input_fn: Callable[[], dict[str, Any]] | None = None,
         get_frontmost_app_fn: Callable[[], dict[str, Any]] | None = None,
         enter_note_mode_fn: Callable[[], dict[str, Any]] | None = None,
         enter_dictation_mode_fn: Callable[[], dict[str, Any]] | None = None,
@@ -445,6 +469,7 @@ class ToolExecutor(ToolRegistry):
             read_selection_fn=read_selection_fn,
             type_text_fn=type_text_fn,
             press_send_fn=press_send_fn,
+            undo_last_input_fn=undo_last_input_fn,
             get_frontmost_app_fn=get_frontmost_app_fn,
             enter_note_mode_fn=enter_note_mode_fn,
             enter_dictation_mode_fn=enter_dictation_mode_fn,
