@@ -8,7 +8,7 @@ Lightweight macOS menu bar full-duplex voice assistant with local Chinese `"你�
 - **VAD (local, ~0.6 MB)**: 4 dedicated `silero_vad.onnx` pipelines for normal conversation (`0.60s`), long dictation/note capture (`1.4s`, up to `45s`), direct barge-in (`0.4s`), and idle wake fallback (`0.45s`).
 - **STT (local, ~40–90 ms on M1)**: `SenseVoice-small int8` via `sherpa-onnx` for Chinese/English mixed speech recognition.
 - **Fast local router (`<1 ms`, 0 API cost)**: Deterministic routing for app launch (`Obsidian`, `ChatGPT`, `Antigravity`), current time/date, macOS volume/mute (single `osascript`), one-shot/mode dictation (`然后发出去`), Obsidian quick notes, selection Q&A detection, instant sleep (`退出` / `退下` with false-trigger guards), and memory reset; compound multi-step requests automatically route to the planner.
-- **Autonomous brain & personal memory**: Direct `DeepSeek` Chat Completions streaming API (`deepseek-flash`, thinking disabled by default for speed) driving a declarative `ToolRegistry` (14 built-in atomic tools, up to 5-round ReAct loop, dynamic capability boundaries, `read / write / confirm` risk gate with 45s voice confirmation). Supports **on-demand deep thinking** (`认真想想` / `深度思考`), local gitignored plain-text **personal memory** (`memory.md`), and `hex-config`-inspired 4-scene dictation polishing (`chat` / `notes` / `code` / `general`, Hex v6 `vocabulary.json`, ASCII CLI commands protected from trailing `。`).
+- **Autonomous brain & personal memory**: Direct `DeepSeek` Chat Completions streaming API (`deepseek-flash`, thinking disabled by default for speed) driving a declarative `ToolRegistry` (15 built-in atomic tools, up to 5-round ReAct loop, dynamic capability boundaries, `read / write / confirm` risk gate with 45s voice confirmation). Supports **on-demand deep thinking** (`认真想想` / `深度思考`), local gitignored plain-text **personal memory** (`memory.md`), and `hex-config`-inspired 4-scene dictation polishing (`chat` / `notes` / `code` / `general`, Hex v6 `vocabulary.json`, ASCII CLI commands protected from trailing `。`).
 - **Hardware AEC & direct barge-in**: Native Swift `AVAudioEngine` (`VoiceProcessingIO`) bridge (`HeyNoteAudioBridge`) owns mic capture and TTS playback for true echo cancellation on external speakers + USB condenser mics, enabling wake-word-free barge-in with `0.8s` pre-roll and a `3.5s` stall watchdog (graceful `sounddevice` fallback).
 - **Voice output**: Direct `Doubao Seed-TTS 3.0` **Bidirectional WebSocket** (`wss://.../streaming-input`) pre-warmed on wake & follow-up with 6-char first-chunk flush (`24 kHz` mono `int16` PCM, fast `1.2s` fallback to warm HTTP PCM → macOS `say`), plus **10 locally cached Xiaohe 3.0 PCM voice cues** (`<30 ms`, `0` token cost).
 - **Native macOS shell**: PyObjC `NSStatusBar` menu bar app (`HeyNote.app`, `LSUIElement=true`) with 7 SF Symbol states, non-activating floating capsule HUD, global hotkeys (`⌥ Space` / `⌥ D`), LaunchAgent login autostart, modifier-release-safe full-pasteboard snapshot/restore injection (`Cmd+V` + optional `Return` / `⌘+Return`), and selection reading (`Cmd+C`).
@@ -60,7 +60,7 @@ hey-note/
     ├── sounds.py           # Subtle non-blocking macOS system sound cues
     ├── stt.py              # Local SenseVoice-small STT wrapper
     ├── system_tools.py     # Local time/weekday, URL validation & single-osascript volume tools
-    ├── tools.py            # Declarative ToolSpec / ToolRegistry (14 core atomic tools)
+    ├── tools.py            # Declarative ToolSpec / ToolRegistry (15 core atomic tools)
     ├── tts.py              # Streaming Doubao Bidi WS + HTTP PCM + macOS say fallback
     ├── voice_cues.py       # 9 cached local 24kHz PCM voice cue player
     └── wake_vad.py         # Sherpa-ONNX KWS & Silero VAD wrappers
@@ -115,6 +115,7 @@ hey-note/
 | `你好露西` | Local WenetSpeech wake word → cached `「我在，你说。」` (`<30 ms`, `0` token) |
 | `打开 Obsidian / ChatGPT / Antigravity` | Launch or focus app locally (`0` API cost) and keep an `8s` follow-up window |
 | `现在几点了` / `今天几月几号` | Instant local time/date reply via pre-warmed WS (`0` LLM cost) |
+| `5分钟后提醒我喝茶` / `下午五点提醒我开会` / `我还有什么提醒` | Local persistent voice reminder (`reminders.json`, spoken when idle + HUD toast, cancel via voice or menu bar) |
 | `把音量调到 40` / `音量调大` / `静音` / `取消静音` | Single-`osascript` volume control (`0` LLM cost) |
 | `认真想想……` / `深度思考……` | Single-turn on-demand DeepSeek thinking mode + cached transition cue |
 | `ubiquitous 怎么读` | Concise spoken explanation + bilingual pronunciation via DeepSeek & Doubao 3.0 |

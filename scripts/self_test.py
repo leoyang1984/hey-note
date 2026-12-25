@@ -551,9 +551,10 @@ def test_polish_and_obsidian(tmp_dir: Path) -> None:
         open_url_fn=lambda u: (opened_urls.append(u), {"ok": True, "url": u})[1],
         set_volume_fn=lambda a, l: (volume_ops.append((a, l)), {"ok": True, "action": a, "volume": l or 50, "muted": False})[1],
     )
-    assert len(executor.names()) == 14
-    assert len(executor.openai_schemas()) == 14
+    assert len(executor.names()) == 15
+    assert len(executor.openai_schemas()) == 15
     assert "undo_last_input" in executor.names()
+    assert "manage_reminder" in executor.names()
     caps = executor.describe_capabilities()
     for name in ("save_note", "get_frontmost_app", "press_send", "undo_last_input", "get_current_time", "search_recent_notes", "open_url", "set_system_volume"):
         assert name in caps
@@ -905,6 +906,75 @@ def test_voice_switching(tmp_dir: Path) -> None:
     print("[PASS] Voice switching: .env update, option discovery & hot TTS endpoint swap OK")
 
 
+def test_reminders(tmp_dir: Path) -> None:
+    from datetime import datetime
+    import json
+    from hey_note.reminders import (
+        ReminderStore,
+        format_reminder_due_speech,
+        parse_at_time,
+    )
+
+    ref_dt = datetime(2026, 12, 25, 14, 0, 0)
+    assert parse_at_time("17:00", now=ref_dt) == datetime(2026, 12, 25, 17, 0, 0)
+    assert parse_at_time("09:30", now=ref_dt) == datetime(2026, 12, 26, 9, 30, 0)
+    assert format_reminder_due_speech("喝茶") == "提醒你一下，到点了，记得喝茶。"
+    assert format_reminder_due_speech("倒计时结束") == "提醒你一下，倒计时结束了。"
+    assert format_reminder_due_speech("记得喝水") == "提醒你一下，到点了，记得喝水。"
+
+    now = [ref_dt.timestamp()]
+    rpath = tmp_dir / "reminders.json"
+    store = ReminderStore(rpath, now_fn=lambda: now[0], stale_grace_sec=600.0)
+    r1, err = store.add("喝茶", delay_minutes=5)
+    assert r1 is not None and err == "ok"
+    r2, err = store.add("开会", at_time="17:00")
+    assert r2 is not None and err == "ok"
+    assert len(store.list_active()) == 2
+
+    # Reload persistence
+    reloaded = ReminderStore(rpath, now_fn=lambda: now[0], stale_grace_sec=600.0)
+    assert [r.title for r in reloaded.list_active()] == ["喝茶", "开会"]
+
+    # Due firing
+    now[0] += 310.0
+    due = reloaded.pop_due()
+    assert [r.title for r in due] == ["喝茶"]
+    assert [r.title for r in reloaded.list_active()] == ["开会"]
+
+    # Stale pruning (> 600s late)
+    r3, _ = reloaded.add("过期项", delay_minutes=1)
+    assert r3 is not None
+    now[0] += 900.0
+    assert reloaded.pop_due() == []
+
+    # Cancel by query / latest / all
+    reloaded.add("站起来活动", delay_minutes=30)
+    reloaded.add("交周报", delay_minutes=60)
+    assert len(reloaded.cancel(query="活动")) == 1
+    assert len(reloaded.cancel()) == 1  # cancels newest ("交周报")
+    assert len(reloaded.cancel(cancel_all=True)) == 1
+    assert reloaded.list_active() == []
+
+    # Fast-path router checks
+    i1 = match_intent("5分钟后提醒我喝茶")
+    assert i1.kind == "add_reminder" and json.loads(i1.target)["delay_minutes"] == 5.0
+    assert json.loads(i1.target)["title"] == "喝茶"
+    i2 = match_intent("半小时后提醒我活动一下")
+    assert i2.kind == "add_reminder" and json.loads(i2.target)["delay_minutes"] == 30.0
+    i3 = match_intent("30秒后提醒我测试")
+    assert i3.kind == "add_reminder" and abs(json.loads(i3.target)["delay_minutes"] - 0.5) < 1e-6
+    i4 = match_intent("下午五点提醒我开会")
+    assert i4.kind == "add_reminder" and json.loads(i4.target)["at_time"] == "17:00"
+    i5 = match_intent("四点五十叫我准备开会")
+    assert i5.kind == "add_reminder" and json.loads(i5.target)["at_time"] == "04:50"
+    i6 = match_intent("倒计时5分钟")
+    assert i6.kind == "add_reminder" and json.loads(i6.target)["title"] == "倒计时结束"
+    assert match_intent("我还有什么提醒").kind == "list_reminders"
+    assert match_intent("怎么设置提醒").kind == "none"
+    assert match_intent("下午五点提醒我开会，顺便记进今天的笔记").kind == "none"
+    print("[PASS] Reminders: persistence, stale pruning, pop_due, cancel & fast-path router OK")
+
+
 def test_voice_cues(settings: Settings) -> None:
     from hey_note.voice_cues import VOICE_CUES, VoiceCuePlayer
 
@@ -930,6 +1000,7 @@ def main() -> int:
         test_commands_yaml(tmp_dir)
         test_ready_tone()
         test_voice_switching(tmp_dir)
+        test_reminders(tmp_dir)
         test_macos_menubar_symbols()
         test_polish_and_obsidian(tmp_dir)
         test_voice_cues(settings)

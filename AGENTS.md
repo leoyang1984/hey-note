@@ -3,12 +3,12 @@
 macOS Apple Silicon 轻量化全双工本地语音助手（当前唤醒词：「你好露西」）。架构真源与知识库见 `Docs/ARCHITECTURE.md` / `Docs/knowledge/README.md`，演进计划见 `Docs/ROADMAP.md`。
 
 ## 目录结构
-- `src/hey_note/`：`app.py`（主状态机/AEC 音频循环/热重载）、`router.py`（零延迟本地快路由）、`agent.py`（多步 ReAct 规划与语音确认闸门）、`llm.py`（DeepSeek 流式 + 按需深度思考）、`tools.py`（14 个内置原子工具与 `ToolRegistry`）、`commands.py`（`commands.yaml` 可配置指令表）、`extensions.py` & `mcp_client.py`（`custom_tools.json` 与 stdio MCP）、`memory.py`（`memory.md` 加载）、`tts.py`（Doubao 双向 WS + HTTP 回退）、`voice_cues.py`（10 条本地缓存 PCM 提示音）、`audio_bridge.py`（Swift AEC 桥接）、`input_injector.py`（无痕剪贴板/输入/划词）、`polish.py`（四场景去口癖润色）、`menubar.py` / `hud.py` / `hotkeys.py` / `autostart.py`（菜单栏、小胶囊、快捷键、自启）。
+- `src/hey_note/`：`app.py`（主状态机/AEC 音频循环/热重载）、`router.py`（零延迟本地快路由）、`agent.py`（多步 ReAct 规划与语音确认闸门）、`llm.py`（DeepSeek 流式 + 按需深度思考）、`tools.py`（15 个内置原子工具与 `ToolRegistry`）、`reminders.py`（本地语音定时提醒）、`commands.py`（`commands.yaml` 可配置指令表）、`extensions.py` & `mcp_client.py`（`custom_tools.json` 与 stdio MCP）、`memory.py`（`memory.md` 加载）、`tts.py`（Doubao 双向 WS + HTTP 回退）、`voice_cues.py`（10 条本地缓存 PCM 提示音）、`audio_bridge.py`（Swift AEC 桥接）、`input_injector.py`（无痕剪贴板/输入/划词）、`polish.py`（四场景去口癖润色）、`menubar.py` / `hud.py` / `hotkeys.py` / `autostart.py`（菜单栏、小胶囊、快捷键、自启）。
 - `scripts/`：`self_test.py`（离线自测）、`eval_user_agent.py`（18 场景端到端评测）、`download_models.py`（模型与 `hey_note_keywords.txt` 生成）、`generate_voice_cues.py`（生成本地提示音）、`build_app.py` & `audio_bridge.swift`（原生壳与硬件 AEC 桥接）。
 
 ## 硬红线
 - **严禁重签名误操作**：仅修改 Python 代码或配置时，**禁止运行 `scripts/build_app.py`**（重签名 `HeyNote.app` 会让 macOS「设备控制和数据访问」辅助功能与全局快捷键权限失效）。仅在改动 Swift 源码（`audio_bridge.swift` 或启动器）时才重建。
-- **严禁覆盖/打印/入库本地运行时文件**：`.env`、`memory.md`、`commands.yaml`、`vocabulary.json`、`custom_tools.json`、`models/`、`assets/voice_cache/`、`HeyNote.app/`、`bin/`、`.venv/`。
+- **严禁覆盖/打印/入库本地运行时文件**：`.env`、`memory.md`、`commands.yaml`、`reminders.json`、`vocabulary.json`、`custom_tools.json`、`models/`、`assets/voice_cache/`、`HeyNote.app/`、`bin/`、`.venv/`。
 - **Git 规范**：默认分支 `main`；修改前先 `git fetch && git status`；提交前确保通过隐私钩子，禁止 `--no-verify`。
 - **隐私约束**：跟踪文件中禁止硬编码个人绝对路径、真实 API Key 或私有笔记路径。
 

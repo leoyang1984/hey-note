@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable
+from datetime import datetime, timedelta
 import itertools
+import json
 import queue
 import threading
 import time
@@ -32,6 +34,15 @@ from .obsidian_note import (
     strip_note_command_tail,
 )
 from .polish import DictationPolisher, VocabularyStore, get_frontmost_app_name
+from .reminders import (
+    Reminder,
+    ReminderStore,
+    format_reminder_added_speech,
+    format_reminder_due_speech,
+    format_reminder_time,
+    format_reminders_list_speech,
+    resolve_reminders_path,
+)
 from .system_tools import (
     control_system_volume,
     execute_open_folder,
@@ -162,6 +173,11 @@ class HeyNoteDaemon:
             project_root=settings.project_root,
             base_apps=settings.app_aliases,
         )
+        self.reminders = ReminderStore(
+            resolve_reminders_path(settings.reminders_path, settings.project_root)
+        )
+        self._pending_due_reminders: deque[Reminder] = deque()
+        self._reminder_lock = threading.Lock()
 
         self.registry = self._build_registry()
         self._ext_report = load_extensions_into_registry(
@@ -859,6 +875,144 @@ class HeyNoteDaemon:
             play_sleep()
         return res
 
+    def _tool_manage_reminder(
+        self,
+        action: str,
+        title: str = "",
+        delay_minutes: float | None = None,
+        at_time: str = "",
+        cancel_all: bool = False,
+    ) -> dict[str, object]:
+        act = (action or "list").strip().lower()
+        if act == "add":
+            rem, reason = self.reminders.add(
+                title=title,
+                delay_minutes=delay_minutes,
+                at_time=at_time,
+            )
+            if rem is None:
+                print(f"[Tool:manage_reminder] 添加失败: {reason}", flush=True)
+                return {"ok": False, "error": reason}
+            due_str = format_reminder_time(rem.due_ts)
+            speech = format_reminder_added_speech(rem, delay_minutes=delay_minutes)
+            print(f"[Reminder] 已添加: {due_str} · {rem.title} (id={rem.id})", flush=True)
+            self._emit_activity(f"提醒：{due_str} · {rem.title}")
+            self._emit_toast(f"已设提醒：{due_str} · {rem.title}")
+            return {
+                "ok": True,
+                "action": "add",
+                "id": rem.id,
+                "title": rem.title,
+                "due_time": due_str,
+                "speech": speech,
+            }
+        if act == "list":
+            items = self.reminders.list_active()
+            speech = format_reminders_list_speech(items)
+            print(f"[Reminder] 查询: {len(items)} 条", flush=True)
+            return {
+                "ok": True,
+                "action": "list",
+                "count": len(items),
+                "reminders": [
+                    {
+                        "id": r.id,
+                        "title": r.title,
+                        "due_time": format_reminder_time(r.due_ts),
+                    }
+                    for r in items
+                ],
+                "speech": speech,
+            }
+        if act == "cancel":
+            removed = self.reminders.cancel(query=title, cancel_all=cancel_all)
+            if removed:
+                titles = [r.title for r in removed]
+                print(f"[Reminder] 已取消 {len(removed)} 条: {titles}", flush=True)
+                self._emit_activity(f"已取消提醒：{'、'.join(titles)}")
+                self._emit_toast(f"已取消 {len(removed)} 条提醒")
+                return {
+                    "ok": True,
+                    "action": "cancel",
+                    "canceled_count": len(removed),
+                    "canceled_titles": titles,
+                }
+            print(f"[Reminder] 未找到可取消的提醒 (query={title!r})", flush=True)
+            return {"ok": False, "action": "cancel", "error": "reminder_not_found"}
+        return {"ok": False, "error": f"unsupported_reminder_action:{act}"}
+
+    def cancel_reminder_by_id(self, reminder_id: str) -> None:
+        removed = self.reminders.cancel(reminder_id=reminder_id)
+        if removed:
+            title = removed[0].title
+            print(f"[Reminder] 菜单栏已取消: {title} (id={reminder_id})", flush=True)
+            self._emit_activity(f"已取消提醒：{title}")
+            self._emit_toast(f"已取消提醒：{title}")
+            play_done()
+
+    def _announce_reminder(self, rem: Reminder) -> None:
+        with self.state_lock:
+            if self.state != STATE_IDLE or self.muted or self.stop_event.is_set():
+                with self._reminder_lock:
+                    self._pending_due_reminders.appendleft(rem)
+                return
+            self._turn_id += 1
+            turn_id = self._turn_id
+            self.state = STATE_SPEAKING
+            self._speaking_started_at = time.monotonic()
+            self._barge_speech_streak = 0
+            self._barge_preroll.clear()
+        self.cancel_event.clear()
+        speech = format_reminder_due_speech(rem.title)
+        print(f"[Reminder] 播报提醒: {speech}", flush=True)
+        self._emit_state(STATE_SPEAKING, f"提醒：{rem.title}")
+        if self.brain is not None:
+            self.brain.append_user_message(f"（定时提醒到点：{rem.title}）")
+            self.brain.append_assistant_text(speech)
+        try:
+            if self.tts is not None:
+                if self.settings.doubao_use_websocket:
+                    self.tts.speak_chunks_ws(
+                        [speech],
+                        self.cancel_event,
+                        audio_io=self.audio_io,
+                    )
+                else:
+                    self.tts.speak_stream(
+                        [speech],
+                        self.cancel_event,
+                        audio_io=self.audio_io,
+                    )
+            else:
+                play_wake()
+        except Exception as exc:
+            print(f"[Reminder] 播报异常: {exc}", flush=True)
+            play_wake()
+        finally:
+            if not self.stop_event.is_set() and self._is_turn_active(turn_id):
+                self._set_state_for_turn(turn_id, STATE_IDLE)
+
+    def _reminder_loop(self) -> None:
+        while not self.stop_event.wait(1.0):
+            try:
+                due_items = self.reminders.pop_due()
+                for rem in due_items:
+                    print(f"[Reminder] 到点触发: {rem.title} (id={rem.id})", flush=True)
+                    self._emit_activity(f"提醒：{rem.title}")
+                    self._emit_toast(f"提醒：{rem.title}")
+                    if not self.muted:
+                        with self._reminder_lock:
+                            self._pending_due_reminders.append(rem)
+                if not self.muted and self._get_state() == STATE_IDLE:
+                    next_rem: Reminder | None = None
+                    with self._reminder_lock:
+                        if self._pending_due_reminders:
+                            next_rem = self._pending_due_reminders.popleft()
+                    if next_rem is not None:
+                        self._announce_reminder(next_rem)
+            except Exception as exc:
+                print(f"[Reminder] 调度异常: {exc}", flush=True)
+
     def _save_quick_note(self, turn_id: int, raw_text: str) -> None:
         if not self._is_turn_active(turn_id):
             return
@@ -981,6 +1135,7 @@ class HeyNoteDaemon:
             search_notes_fn=self._tool_search_recent_notes,
             open_url_fn=self._tool_open_url,
             set_volume_fn=self._tool_set_system_volume,
+            manage_reminder_fn=self._tool_manage_reminder,
             allowed_apps=tuple(self.command_table.apps.keys()),
         )
 
@@ -1270,6 +1425,29 @@ class HeyNoteDaemon:
                     self._speak_local_reply(turn_id, cleaned, reply)
                     return
 
+                if intent.kind == "add_reminder":
+                    try:
+                        payload = json.loads(intent.target)
+                    except json.JSONDecodeError:
+                        payload = {}
+                    title = str(payload.get("title", "")).strip() or "倒计时结束"
+                    delay_val = payload.get("delay_minutes")
+                    delay_min = float(delay_val) if delay_val is not None else None
+                    at_time = str(payload.get("at_time", "")).strip()
+                    if at_time and payload.get("tomorrow"):
+                        tmr = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+                        at_time = f"{tmr} {at_time}"
+                    res = self._tool_manage_reminder("add", title, delay_min, at_time, False)
+                    reply = str(res.get("speech", "")) if res.get("ok") else "没能设好这个提醒。"
+                    self._speak_local_reply(turn_id, cleaned, reply)
+                    return
+
+                if intent.kind == "list_reminders":
+                    res = self._tool_manage_reminder("list")
+                    reply = str(res.get("speech", "你现在没有待触发的提醒。"))
+                    self._speak_local_reply(turn_id, cleaned, reply)
+                    return
+
                 if intent.kind == "quick_note_mode":
                     self._play_cue(turn_id, "note_ready", next_mode="note")
                     return
@@ -1397,6 +1575,7 @@ class HeyNoteDaemon:
                     "get_frontmost_app": "正在感知前台应用…",
                     "get_current_time": "正在读取当前时间…",
                     "set_system_volume": "正在调节音量…",
+                    "manage_reminder": "正在处理提醒…",
                 }
                 if name in step_labels and result.get("ok"):
                     self._emit_state(STATE_THINKING, step_labels[name])
@@ -1763,11 +1942,14 @@ class HeyNoteDaemon:
             print(f"  个人记忆: {self.memory_path.name} ({len(self.personal_memory)} 字{trunc_lbl})")
         else:
             print("  个人记忆: 未配置")
+        print(f"  待触发提醒: {len(self.reminders.list_active())} 条")
         if self._ext_report.errors:
             print(f"  扩展加载告警: {self._ext_report.errors}")
         print("=" * 56)
 
         self._emit_state(STATE_IDLE)
+        reminder_thread = threading.Thread(target=self._reminder_loop, daemon=True)
+        reminder_thread.start()
         if enable_stdin:
             stdin_thread = threading.Thread(target=self._stdin_watcher, daemon=True)
             stdin_thread.start()

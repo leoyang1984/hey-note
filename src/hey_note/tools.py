@@ -118,9 +118,10 @@ def build_core_registry(
     search_notes_fn: Callable[[str, int], dict[str, Any]] | None = None,
     open_url_fn: Callable[[str], dict[str, Any]] | None = None,
     set_volume_fn: Callable[[str, int | None], dict[str, Any]] | None = None,
+    manage_reminder_fn: Callable[[str, str, float | None, str, bool], dict[str, Any]] | None = None,
     allowed_apps: Iterable[str] | None = None,
 ) -> ToolRegistry:
-    """Register the 14 core atomic tools for hey-note."""
+    """Register the 15 core atomic tools for hey-note."""
     reg = ToolRegistry()
     allowed_app_tuple = tuple(
         dict.fromkeys(
@@ -201,6 +202,22 @@ def build_core_registry(
             except (TypeError, ValueError):
                 return {"ok": False, "error": "invalid_volume_level"}
         return set_volume_fn(action, level)
+
+    def _handle_manage_reminder(args: dict[str, Any]) -> dict[str, Any]:
+        if manage_reminder_fn is None:
+            return {"ok": False, "error": "reminder_unavailable"}
+        action = str(args.get("action", "list")).strip().lower()
+        title = str(args.get("title", "")).strip()
+        raw_delay = args.get("delay_minutes")
+        delay_minutes: float | None = None
+        if raw_delay is not None and raw_delay != "":
+            try:
+                delay_minutes = float(raw_delay)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "invalid_delay_minutes"}
+        at_time = str(args.get("at_time", "")).strip()
+        cancel_all = bool(args.get("cancel_all", False))
+        return manage_reminder_fn(action, title, delay_minutes, at_time, cancel_all)
 
     reg.register(
         ToolSpec(
@@ -438,6 +455,46 @@ def build_core_registry(
         )
     )
 
+    reg.register(
+        ToolSpec(
+            name="manage_reminder",
+            description=(
+                "管理本地语音定时提醒（仅在电脑开机且 HeyNote 运行期间到点开口播报）。"
+                "add 支持 delay_minutes（如 5 或 0.5）或 at_time（'HH:MM' 或 'YYYY-MM-DD HH:MM'）；"
+                "list 查询待触发提醒；cancel 按 title 关键词、cancel_all=true 或默认取消最新一条。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["add", "list", "cancel"],
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "add 时填提醒事项（如喝茶、开会）；cancel 时可填关键词。",
+                    },
+                    "delay_minutes": {
+                        "type": "number",
+                        "description": "相对分钟数，支持小数（如 0.5 表示 30 秒，30 表示半小时）。",
+                    },
+                    "at_time": {
+                        "type": "string",
+                        "description": "绝对时间 'HH:MM' 或 'YYYY-MM-DD HH:MM'；若无日期且已过则自动顺延明天。",
+                    },
+                    "cancel_all": {
+                        "type": "boolean",
+                        "description": "cancel 时为 true 表示清空所有待触发提醒。",
+                    },
+                },
+                "required": ["action"],
+            },
+            handler=_handle_manage_reminder,
+            capability_summary="设置、查询或取消本地语音定时提醒（到点自动播报）",
+            risk_level="write",
+        )
+    )
+
     return reg
 
 
@@ -469,6 +526,7 @@ class ToolExecutor(ToolRegistry):
         search_notes_fn: Callable[[str, int], dict[str, Any]] | None = None,
         open_url_fn: Callable[[str], dict[str, Any]] | None = None,
         set_volume_fn: Callable[[str, int | None], dict[str, Any]] | None = None,
+        manage_reminder_fn: Callable[[str, str, float | None, str, bool], dict[str, Any]] | None = None,
         allowed_apps: Iterable[str] | None = None,
     ) -> None:
         super().__init__()
@@ -487,6 +545,7 @@ class ToolExecutor(ToolRegistry):
             search_notes_fn=search_notes_fn,
             open_url_fn=open_url_fn,
             set_volume_fn=set_volume_fn,
+            manage_reminder_fn=manage_reminder_fn,
             allowed_apps=allowed_apps,
         )
         self._specs = dict(core._specs)

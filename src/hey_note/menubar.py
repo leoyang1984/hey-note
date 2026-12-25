@@ -41,6 +41,7 @@ from .hud import FloatingCapsuleHUD
 from .input_injector import is_accessibility_trusted, open_accessibility_settings
 from .memory import resolve_memory_path
 from .obsidian_note import resolve_note_path
+from .reminders import format_reminder_time
 
 STATE_SYMBOLS = {
     STATE_IDLE: "waveform",
@@ -224,6 +225,14 @@ class HeyNoteMenuBarController(NSObject):
         self._rebuild_voice_menu(self.settings.doubao_voice)
         voice_root.setSubmenu_(self.voice_menu)
         self.menu.addItem_(voice_root)
+
+        self.reminders_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "待触发提醒（0）", None, ""
+        )
+        self.reminders_menu = NSMenu.alloc().init()
+        self.reminders_root.setSubmenu_(self.reminders_menu)
+        self.menu.addItem_(self.reminders_root)
+        self._rebuild_reminders_menu()
 
         self.autostart_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
             "开机自动启动", "onToggleAutostart:", ""
@@ -417,9 +426,30 @@ class HeyNoteMenuBarController(NSObject):
             self.voice_menu.addItem_(item)
         self._voice_menu_state = new_state
 
+    def _rebuild_reminders_menu(self) -> None:
+        items = self.daemon.reminders.list_active() if self.daemon is not None else []
+        self.reminders_root.setTitle_(f"待触发提醒（{len(items)}）")
+        self.reminders_menu.removeAllItems()
+        if not items:
+            empty = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                "暂无待触发提醒", None, ""
+            )
+            empty.setEnabled_(False)
+            self.reminders_menu.addItem_(empty)
+            return
+        for rem in items:
+            title = f"{format_reminder_time(rem.due_ts)} · {rem.title}（点此取消）"
+            mi = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                title, "onCancelReminder:", ""
+            )
+            mi.setTarget_(self)
+            mi.setRepresentedObject_(rem.id)
+            self.reminders_menu.addItem_(mi)
+
     def _refresh_system_items(self) -> None:
         if self.status_item is None:
             return
+        self._rebuild_reminders_menu()
         if self.daemon is not None:
             self._rebuild_apps_menu(tuple(self.daemon.command_table.apps.keys()))
             self._rebuild_voice_menu(self.daemon.current_voice)
@@ -535,6 +565,15 @@ class HeyNoteMenuBarController(NSObject):
             args=(voice_id, label, True),
             daemon=True,
         ).start()
+
+    def onCancelReminder_(self, sender) -> None:
+        rem_id = sender.representedObject()
+        if rem_id and self.daemon is not None:
+            threading.Thread(
+                target=self.daemon.cancel_reminder_by_id,
+                args=(str(rem_id),),
+                daemon=True,
+            ).start()
 
     def onOpenInbox_(self, sender) -> None:
         target_path, _ = resolve_note_path(self.settings.obsidian_inbox_path)

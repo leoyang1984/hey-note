@@ -28,7 +28,8 @@
 - [x] 场景化语音输入去口癖润色（复用 `hex-config` 四场景 Prompt、`<8` 字跳过、反词表抢词 + 兼容 Hex v6 `vocabulary.json` + ASCII 命令不补中文句号）
 - [x] 划词即问（无痕备份/还原完整剪贴板，`Cmd+C` 读取选区直接提问 DeepSeek）
 - [x] 一句话与长停顿语音速记直写 Obsidian Markdown（支持固定收件箱、`{date}` 每日笔记模板与 `heading` 格式）
-- [x] 声明式 `ToolRegistry`（14 个内置原子工具 + 多步自主规划 + 动态能力边界）+ `custom_tools.json` / stdio MCP 扩展槽 + `confirm` 语音确认闸门
+- [x] 声明式 `ToolRegistry`（15 个内置原子工具 + 多步自主规划 + 动态能力边界）+ `custom_tools.json` / stdio MCP 扩展槽 + `confirm` 语音确认闸门
+- [x] 本地定时语音提醒（`reminders.py` + `reminders.json` 持久化、快路由 + `manage_reminder` 工具、空闲开口播报防打断、菜单栏「待触发提醒」可查看与取消）
 - [x] 可配置本地指令表（`commands.yaml` + `commands.example.yaml` 模板）：自定义 App 别名、常用网址、`~` 目录与安全系统动作白名单，支持菜单栏编辑与热重载（同步 `open_app` 工具白名单）
 - [x] 极简纯文本个人记忆（`memory.md` + 菜单栏编辑/热重载）与按需深度思考切换（`认真想想...`）
 
@@ -78,7 +79,7 @@
 目标：保持极简核心的同时，提供清晰、可控的长期扩展边界。
 
 ### 4.1 开放工具与技能白名单（本地脚本 / MCP 轻量接入）
-- **状态**：**已完成**——已实现声明式 `ToolRegistry`（14 个内置原子工具、动态能力清单生成、`read / write / confirm` 风险闸门 + 端到端语音确认/取消交互）、`custom_tools.json` 安全命令扩展（`shell=False`）、纯标准库 stdio `MCP` 客户端（`allow_tools` 白名单 + 默认 `confirm` 保护 + 菜单栏热重载）以及多变体 KWS + 双语 `SenseVoice` 唤醒兜底。
+- **状态**：**已完成**——已实现声明式 `ToolRegistry`（15 个内置原子工具、动态能力清单生成、`read / write / confirm` 风险闸门 + 端到端语音确认/取消交互）、`custom_tools.json` 安全命令扩展（`shell=False`）、纯标准库 stdio `MCP` 客户端（`allow_tools` 白名单 + 默认 `confirm` 保护 + 菜单栏热重载）以及多变体 KWS + 双语 `SenseVoice` 唤醒兜底。
 
 ### 4.2 极简纯文本个人记忆（`memory.md`）
 - **状态**：**已完成**——已实现 `src/hey_note/memory.py`（默认读取根目录 gitignored `memory.md`，提供 `memory.example.md` 模板，`1200` 字符上限保护，支持 `MEMORY_PATH` 环境变量与菜单栏编辑/一键热重载）。

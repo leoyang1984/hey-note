@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+import json
 import re
 import subprocess
 import sys
@@ -241,6 +242,7 @@ _TASK_VERB_GROUPS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:音量|声音|静音)"),
     re.compile(r"(?:几点|星期|日期|时间)"),
     re.compile(r"(?:搜索|翻一下|找一下)"),
+    re.compile(r"(?:提醒|叫我|喊我|倒计时)"),
 )
 
 
@@ -337,6 +339,129 @@ _VOL_DOWN_RE = re.compile(
 )
 _VOL_GET_RE = re.compile(r"(?:现在|当前)?(?:系统)?音量(?:是)?多少|查一下音量")
 
+_REMINDER_LIST_RE = re.compile(
+    r"(?:我?还有什么提醒|我?有什么提醒|有哪些提醒|当前有哪些提醒|查一下提醒|看看提醒|查看提醒|提醒列表)"
+)
+_REMINDER_REL_RE = re.compile(
+    r"^\s*(?:帮我|请帮我|麻烦|请)?(?:定一个?|设一个?|定个|设个)?"
+    r"(半|[0-9]{1,3}|[零〇一二两三四五六七八九十]+)\s*(秒钟?|分钟?|个小时|小时|钟头)"
+    r"(?:之?后|以后)(?:帮我|请帮我|记得)?(?:提醒我|叫我|喊我|通知我|提醒)(.*)$"
+)
+_REMINDER_COUNTDOWN_RE = re.compile(
+    r"^\s*(?:帮我|请帮我|请)?(?:设一个?|定一个?|设个|定个|开个|开启)?倒计时\s*"
+    r"(半|[0-9]{1,3}|[零〇一二两三四五六七八九十]+)\s*(秒钟?|分钟?|个小时|小时|钟头)"
+    r"[\s,，。.!！?？:：、]*$"
+)
+_REMINDER_ABS_RE = re.compile(
+    r"^\s*(?:帮我|请帮我|请)?(今天|明天)?\s*(凌晨|早上|上午|中午|下午|傍晚|晚上)?\s*"
+    r"([0-9]{1,2}|[零〇一二两三四五六七八九十]+)\s*(?:点|:|：)\s*"
+    r"(半|一刻|三刻|[0-9]{1,2}|[零〇一二两三四五六七八九十]+)?\s*分?"
+    r"(?:的时候|左右)?(?:帮我|请帮我|记得)?(?:提醒我|叫我|喊我|通知我|提醒)(.+)$"
+)
+
+
+def _parse_cn_int(raw: str) -> int | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return int(s)
+    if "十" in s:
+        parts = s.split("十", 1)
+        tens = 1 if not parts[0] else _CN_DIGITS.get(parts[0], -1)
+        ones = 0 if not parts[1] else _CN_DIGITS.get(parts[1], -1)
+        if tens < 0 or ones < 0:
+            return None
+        return tens * 10 + ones
+    if len(s) == 1 and s in _CN_DIGITS:
+        return _CN_DIGITS[s]
+    return None
+
+
+def _parse_delay_minutes(num_raw: str, unit_raw: str) -> float | None:
+    if num_raw == "半":
+        val = 0.5
+    else:
+        parsed = _parse_cn_int(num_raw)
+        if parsed is None or parsed <= 0:
+            return None
+        val = float(parsed)
+    if unit_raw.startswith("秒"):
+        return val / 60.0
+    if unit_raw.startswith("分"):
+        return val
+    return val * 60.0
+
+
+def _match_local_reminder(stripped: str, compact: str) -> LocalIntent | None:
+    if any(w in compact for w in ("怎么", "如何", "为什么", "为啥")):
+        return None
+    if len(compact) <= 12 and _REMINDER_LIST_RE.search(compact):
+        return LocalIntent(kind="list_reminders")
+
+    m_rel = _REMINDER_REL_RE.match(stripped)
+    if m_rel:
+        delay = _parse_delay_minutes(m_rel.group(1), m_rel.group(2))
+        if delay is None:
+            return None
+        title = m_rel.group(3).strip(" \t\r\n,，。.!！?？:：;；、") or "倒计时结束"
+        return LocalIntent(
+            kind="add_reminder",
+            target=json.dumps({"delay_minutes": delay, "title": title}, ensure_ascii=False),
+        )
+
+    m_cd = _REMINDER_COUNTDOWN_RE.match(stripped)
+    if m_cd:
+        delay = _parse_delay_minutes(m_cd.group(1), m_cd.group(2))
+        if delay is None:
+            return None
+        return LocalIntent(
+            kind="add_reminder",
+            target=json.dumps({"delay_minutes": delay, "title": "倒计时结束"}, ensure_ascii=False),
+        )
+
+    m_abs = _REMINDER_ABS_RE.match(stripped)
+    if m_abs:
+        day_word, period, hour_raw, min_raw, title_raw = m_abs.groups()
+        hour = _parse_cn_int(hour_raw)
+        if hour is None:
+            return None
+        if period in ("下午", "傍晚", "晚上") and 1 <= hour <= 11:
+            hour += 12
+        elif period == "中午" and 1 <= hour <= 5:
+            hour += 12
+        elif period == "凌晨" and hour == 12:
+            hour = 0
+        if not (0 <= hour <= 23):
+            return None
+        if not min_raw:
+            minute = 0
+        elif min_raw == "半":
+            minute = 30
+        elif min_raw == "一刻":
+            minute = 15
+        elif min_raw == "三刻":
+            minute = 45
+        else:
+            parsed_min = _parse_cn_int(min_raw)
+            if parsed_min is None or not (0 <= parsed_min <= 59):
+                return None
+            minute = parsed_min
+        title = title_raw.strip(" \t\r\n,，。.!！?？:：;；、")
+        if not title:
+            return None
+        payload: dict[str, object] = {
+            "at_time": f"{hour:02d}:{minute:02d}",
+            "title": title,
+        }
+        if day_word == "明天":
+            payload["tomorrow"] = True
+        return LocalIntent(
+            kind="add_reminder",
+            target=json.dumps(payload, ensure_ascii=False),
+        )
+    return None
+
 
 def _parse_cn_volume_num(raw: str) -> int | None:
     s = raw.strip()
@@ -401,7 +526,7 @@ def _match_local_volume(stripped: str, compact: str) -> LocalIntent | None:
 
 @dataclass(frozen=True)
 class LocalIntent:
-    kind: str  # "open_app" | "open_url" | "open_folder" | "system_action" | "sleep" | "clear_memory" | "dictate_mode" | "type_text" | "send_now" | "undo_input" | "quick_note" | "quick_note_mode" | "ask_selection" | "get_time" | "set_volume" | "none"
+    kind: str  # "open_app" | "open_url" | "open_folder" | "system_action" | "sleep" | "clear_memory" | "dictate_mode" | "type_text" | "send_now" | "undo_input" | "quick_note" | "quick_note_mode" | "ask_selection" | "get_time" | "set_volume" | "add_reminder" | "list_reminders" | "none"
     target: str = ""
     reply_text: str = ""
     auto_send: bool = False
@@ -538,6 +663,10 @@ def match_intent(
     vol_intent = _match_local_volume(stripped, compact)
     if vol_intent is not None:
         return vol_intent
+
+    rem_intent = _match_local_reminder(stripped, compact)
+    if rem_intent is not None:
+        return rem_intent
 
     # Custom safe system actions from commands.yaml
     if command_table is not None and command_table.actions and len(compact) <= 14:
