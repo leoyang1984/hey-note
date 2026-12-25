@@ -28,7 +28,9 @@ hey-note/
 ├── uv.lock                 # Locked dependency graph
 ├── README.md
 ├── Docs/
-│   └── ROADMAP.md          # v0.2 baseline & phased development roadmap
+│   ├── ARCHITECTURE.md     # Single Source of Truth & cross-platform OS adapter contracts
+│   ├── ROADMAP.md          # v0.2 baseline & phased development roadmap
+│   └── knowledge/          # Retrospective & reusable agent-blueprint skill docs
 ├── scripts/
 │   ├── audio_bridge.swift  # Native Swift AVAudioEngine VoiceProcessingIO AEC bridge
 │   ├── build_app.py        # Builds ad-hoc signed HeyNote.app & HeyNoteAudioBridge
@@ -147,6 +149,8 @@ Copy `custom_tools.example.json` to `custom_tools.json` (gitignored) to add:
 
 Tools marked `risk_level: "confirm"` pause and require explicit voice confirmation (`"确认"` / `"取消"`, 45s TTL) before running. Use **重载配置（指令表 / 工具 / 记忆）** in the menu bar to hot-reload `commands.yaml`, tools, and `memory.md` without restarting.
 
-## Roadmap
+## Documentation & Roadmap
 
-See [Docs/ROADMAP.md](Docs/ROADMAP.md) for the `v0.2` baseline and remaining backlog.
+- [Docs/ARCHITECTURE.md](Docs/ARCHITECTURE.md) — Architecture SSOT, 4-stage funnel, 7-state machine, OS adapter contracts (macOS / Linux target), and 10 battle-tested invariants.
+- [Docs/knowledge/README.md](Docs/knowledge/README.md) — Retrospective guide (`building-hey-note.md`) and reusable Agent blueprint (`agent-blueprint/SKILL.md`).
+- [Docs/ROADMAP.md](Docs/ROADMAP.md) — `v0.2` baseline, ecosystem extensions, and stability backlog.
