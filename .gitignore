@@ -17,3 +17,6 @@ assets/voice_cache/
 memory.md
 commands.yaml
 reminders.json
+.walkie_token
+hardware/cores3-walkie/.pio/
+hardware/cores3-walkie/include/device_config.h

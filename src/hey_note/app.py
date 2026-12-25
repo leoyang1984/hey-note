@@ -17,6 +17,7 @@ from .agent import ConversationEngine, _wants_deep_thinking
 from .audio_bridge import BaseAudioIO, create_audio_io
 from .commands import load_command_table
 from .config import Settings, set_dotenv_value
+from .device_gateway import DeviceGateway, build_state_snapshot, ensure_pairing_token
 from .extensions import ExtensionLoadReport, load_extensions_into_registry
 from .input_injector import (
     LastInjectionTracker,
@@ -178,6 +179,13 @@ class HeyNoteDaemon:
         )
         self._pending_due_reminders: deque[Reminder] = deque()
         self._reminder_lock = threading.Lock()
+        self.walkie_mode: str = "chat"
+        self._deep_thinking_active: bool = False
+        self._active_due_reminder: Reminder | None = None
+        self._active_due_expires_at: float = 0.0
+        self._force_finish_capture = threading.Event()
+        self.device_gateway: DeviceGateway | None = None
+        self._remote_audio_by_turn: dict[int, BaseAudioIO] = {}
 
         self.registry = self._build_registry()
         self._ext_report = load_extensions_into_registry(
@@ -236,6 +244,259 @@ class HeyNoteDaemon:
                 self._on_state_change(state, label or _STATE_LABELS.get(state, state))
             except Exception:
                 pass
+        self._notify_walkie_state()
+
+    def _notify_walkie_state(self) -> None:
+        gw = self.device_gateway
+        if gw is not None:
+            gw.broadcast_state()
+
+    def _notify_walkie_result(
+        self, kind: str, label: str, duration_ms: int = 2400
+    ) -> None:
+        gw = self.device_gateway
+        if gw is not None:
+            gw.send_result(kind, label, duration_ms=duration_ms)
+
+    def _output_audio_io(self, turn_id: int | None = None) -> BaseAudioIO | None:
+        if turn_id is not None:
+            remote_io = self._remote_audio_by_turn.get(turn_id)
+            if remote_io is not None:
+                return remote_io
+        return self.audio_io
+
+    def _is_remote_turn(self, turn_id: int) -> bool:
+        return turn_id in self._remote_audio_by_turn
+
+    def handle_walkie_audio(
+        self, audio: np.ndarray, intent: str, remote_io: BaseAudioIO
+    ) -> None:
+        if self.muted:
+            return
+        if audio.size < 4000:
+            self._notify_walkie_result("error", "TOO SHORT", 1600)
+            return
+        state = self._get_state()
+        if state in (STATE_SPEAKING, STATE_THINKING):
+            self.cancel_event.set()
+            if self.audio_io is not None:
+                self.audio_io.stop_tts_playback()
+            if self.device_gateway is not None:
+                self.device_gateway.stop_all_remote_playback()
+            if self.worker_thread is not None and self.worker_thread.is_alive():
+                self.worker_thread.join(timeout=0.6)
+
+        self.cancel_event.clear()
+        turn_id = self._begin_thinking_turn()
+        self._remote_audio_by_turn[turn_id] = remote_io
+
+        def _worker() -> None:
+            try:
+                if intent == "note":
+                    self._handle_quick_note_capture(audio, turn_id)
+                elif intent == "dictate":
+                    self._handle_dictation(audio, turn_id)
+                else:
+                    self._handle_utterance(audio, turn_id)
+            finally:
+                self._remote_audio_by_turn.pop(turn_id, None)
+
+        self.worker_thread = threading.Thread(target=_worker, daemon=True)
+        self.worker_thread.start()
+
+    def _trigger_instant_capture(self, mode: str) -> None:
+        """Start Obsidian note or dictation capture immediately with only the short chime."""
+        target_state = STATE_NOTE_CAPTURING if mode == "note" else STATE_DICTATING
+        state = self._get_state()
+        if state == target_state:
+            play_sleep()
+            self._next_turn_id()
+            self._force_finish_capture.clear()
+            self.wake.reset()
+            self.dictate_vad.reset()
+            self.idle_vad.reset()
+            self._set_state(STATE_IDLE)
+            self._notify_walkie_result("error", "CANCELLED", 1200)
+            return
+
+        if state in (STATE_SPEAKING, STATE_THINKING):
+            self.cancel_event.set()
+            if self.audio_io is not None:
+                self.audio_io.stop_tts_playback()
+            if self.worker_thread is not None and self.worker_thread.is_alive():
+                self.worker_thread.join(timeout=0.6)
+
+        turn_id = self._next_turn_id()
+        self._force_finish_capture.clear()
+        self.cancel_event.clear()
+
+        def _launch() -> None:
+            if self.stop_event.is_set() or not self._is_turn_active(turn_id):
+                return
+            if self.ready_tone_enabled and self.audio_io is not None:
+                time.sleep(0.05)
+                if self.stop_event.is_set() or not self._is_turn_active(turn_id):
+                    return
+                play_ready_tone(self.audio_io)
+                time.sleep(0.06)
+            else:
+                play_wake()
+                time.sleep(0.08)
+            if self.stop_event.is_set() or not self._is_turn_active(turn_id):
+                return
+            self._drain_audio_queue()
+            if mode == "note":
+                self._start_note_capturing()
+            else:
+                self._start_dictating()
+
+        self.worker_thread = threading.Thread(target=_launch, daemon=True)
+        self.worker_thread.start()
+
+    def get_walkie_snapshot(self) -> dict[str, object]:
+        state = self._get_state()
+        confirm_info = (
+            self.agent.get_pending_confirmation_info() if self.agent is not None else None
+        )
+        active_reminders = self.reminders.list_active()
+        reminder_count = len(active_reminders)
+        next_reminder_min: int | None = None
+        if active_reminders:
+            soonest = min(r.due_ts for r in active_reminders)
+            delta_sec = max(0.0, soonest - time.time())
+            next_reminder_min = max(1, int((delta_sec + 59) // 60)) if delta_sec > 0 else 0
+
+        due_payload: dict[str, object] | None = None
+        with self._reminder_lock:
+            due = self._active_due_reminder
+            if due is not None and time.monotonic() >= self._active_due_expires_at:
+                self._active_due_reminder = None
+                due = None
+            if due is not None:
+                due_payload = {"id": due.id, "time": format_reminder_time(due.due_ts)}
+
+        return build_state_snapshot(
+            state=state,
+            mode=self.walkie_mode,
+            deep_thinking=self._deep_thinking_active,
+            confirm=confirm_info,
+            reminder_count=reminder_count,
+            next_reminder_min=next_reminder_min,
+            reminder_due=due_payload,
+        )
+
+    def handle_walkie_action(
+        self, action: str, payload: dict[str, object] | None = None
+    ) -> None:
+        act = (action or "").strip().lower()
+        print(f"[Walkie] 收到按键动作: {act}", flush=True)
+        if act == "wake_toggle":
+            self.trigger_wake_toggle()
+            return
+        if act in ("note_toggle", "note"):
+            self._trigger_instant_capture("note")
+            return
+        if act in ("dictate_toggle", "dictate"):
+            self._trigger_instant_capture("dictate")
+            return
+        if act == "ok":
+            cur_state = self._get_state()
+            if cur_state in (STATE_NOTE_CAPTURING, STATE_DICTATING, STATE_LISTENING):
+                self._force_finish_capture.set()
+                return
+            with self._reminder_lock:
+                has_due = self._active_due_reminder is not None
+                if has_due:
+                    self._active_due_reminder = None
+                    self._active_due_expires_at = 0.0
+            if has_due:
+                if cur_state == STATE_SPEAKING:
+                    self.trigger_interrupt_manual()
+                else:
+                    self._set_state(STATE_IDLE)
+                play_done()
+                self._notify_walkie_state()
+                return
+            if self.agent is not None and self.agent.has_pending_confirmation():
+                turn_id = self._begin_thinking_turn()
+                self.worker_thread = threading.Thread(
+                    target=self._handle_text_utterance,
+                    args=("确认", turn_id, 0),
+                    daemon=True,
+                )
+                self.worker_thread.start()
+                return
+            if cur_state == STATE_IDLE:
+                turn_id = self._begin_thinking_turn()
+                self.worker_thread = threading.Thread(
+                    target=self._perform_injection,
+                    args=(turn_id, "", True),
+                    daemon=True,
+                )
+                self.worker_thread.start()
+            return
+        if act == "del":
+            if self.agent is not None and self.agent.has_pending_confirmation():
+                self._notify_walkie_result("error", "CANCELLED", 1600)
+                turn_id = self._begin_thinking_turn()
+                self.worker_thread = threading.Thread(
+                    target=self._handle_text_utterance,
+                    args=("取消", turn_id, 0),
+                    daemon=True,
+                )
+                self.worker_thread.start()
+                return
+            with self._reminder_lock:
+                has_due = self._active_due_reminder is not None
+                if has_due:
+                    self._active_due_reminder = None
+                    self._active_due_expires_at = 0.0
+            if has_due:
+                self.trigger_interrupt_manual()
+                self._notify_walkie_state()
+                return
+            if self._get_state() in (
+                STATE_SPEAKING,
+                STATE_THINKING,
+                STATE_LISTENING,
+                STATE_DICTATING,
+                STATE_NOTE_CAPTURING,
+            ):
+                self._force_finish_capture.clear()
+                self.trigger_interrupt_manual()
+                self._notify_walkie_result("error", "CANCELLED", 1200)
+                return
+            if self._get_state() == STATE_IDLE:
+                turn_id = self._begin_thinking_turn()
+                self.worker_thread = threading.Thread(
+                    target=self._perform_undo,
+                    args=(turn_id, False),
+                    daemon=True,
+                )
+                self.worker_thread.start()
+            return
+        if act == "mute_toggle":
+            self.set_muted(not self.muted)
+            return
+        if act == "mute_on":
+            if not self.muted:
+                self.set_muted(True)
+            return
+        if act == "mute_off":
+            if self.muted:
+                self.set_muted(False)
+            return
+        if act == "mode_toggle":
+            self.walkie_mode = "note" if self.walkie_mode == "chat" else "chat"
+            msg = (
+                "硬件模式：Obsidian 速记"
+                if self.walkie_mode == "note"
+                else "硬件模式：对话露西"
+            )
+            self._emit_activity(msg)
+            self._emit_toast(msg)
+            self._notify_walkie_state()
+            return
 
     def _emit_activity(self, text: str) -> None:
         if self._on_activity is not None:
@@ -366,6 +627,10 @@ class HeyNoteDaemon:
         return not self.stop_event.is_set() and self._is_turn_active(turn_id)
 
     def _enter_followup_after_guard(self, turn_id: int, guard_sec: float = 0.25) -> None:
+        if self._is_remote_turn(turn_id):
+            if not self.stop_event.is_set() and self._is_turn_active(turn_id):
+                self._set_state_for_turn(turn_id, STATE_IDLE)
+            return
         if self.muted:
             if not self.stop_event.is_set() and self._is_turn_active(turn_id):
                 self._set_state_for_turn(turn_id, STATE_MUTED)
@@ -383,6 +648,7 @@ class HeyNoteDaemon:
         preroll: list[np.ndarray] | None = None,
     ) -> None:
         self._next_turn_id()
+        self._force_finish_capture.clear()
         self.followup_mode = followup
         self.wake.reset()
         self.vad.reset()
@@ -424,9 +690,10 @@ class HeyNoteDaemon:
             self._emit_state(STATE_SPEAKING, label)
 
         fallback = play_wake if next_mode else play_done
+        out_io = self._output_audio_io(turn_id)
         played, interrupted = self.cues.play(
             cue_key,
-            self.audio_io,
+            out_io,
             cancel_event=self.cancel_event,
             fallback_fn=fallback,
         )
@@ -449,6 +716,7 @@ class HeyNoteDaemon:
 
     def _start_dictating(self, preroll: list[np.ndarray] | None = None) -> None:
         self._next_turn_id()
+        self._force_finish_capture.clear()
         self.followup_mode = False
         self.wake.reset()
         self.dictate_vad.reset()
@@ -463,6 +731,7 @@ class HeyNoteDaemon:
 
     def _start_note_capturing(self, preroll: list[np.ndarray] | None = None) -> None:
         self._next_turn_id()
+        self._force_finish_capture.clear()
         self.followup_mode = False
         self.wake.reset()
         self.dictate_vad.reset()
@@ -489,6 +758,8 @@ class HeyNoteDaemon:
         self.cancel_event.set()
         if self.audio_io is not None:
             self.audio_io.stop_tts_playback()
+        if self.device_gateway is not None:
+            self.device_gateway.stop_all_remote_playback()
         if start_listen and play_chime:
             play_wake()
         if self.worker_thread is not None and self.worker_thread.is_alive():
@@ -512,7 +783,8 @@ class HeyNoteDaemon:
         self.cancel_event.clear()
         if not self._set_state_for_turn(turn_id, STATE_SPEAKING):
             return
-        self.tts.speak_stream([text], self.cancel_event, audio_io=self.audio_io)
+        out_io = self._output_audio_io(turn_id)
+        self.tts.speak_stream([text], self.cancel_event, audio_io=out_io)
 
     def _perform_injection(
         self,
@@ -591,6 +863,7 @@ class HeyNoteDaemon:
                 print(f"[Input] 已输入并发送: {final_body}")
                 self._emit_activity(f"已发送：{snippet}")
                 self._emit_toast("已输入并发送")
+                self._notify_walkie_result("ok", "SENT", 1800)
                 interrupted = self._play_cue(turn_id, "dictate_sent")
                 if not interrupted and self._is_turn_active(turn_id):
                     self._set_state_for_turn(turn_id, STATE_IDLE)
@@ -598,6 +871,7 @@ class HeyNoteDaemon:
                 print(f"[Input] 已输入: {final_body}（8秒内可说“发送”或“撤回”）")
                 self._emit_activity(f"已输入：{snippet}")
                 self._emit_toast("已输入（说“发送”发出，“撤回”撤销）")
+                self._notify_walkie_result("ok", "TYPED", 1800)
                 interrupted = self._play_cue(turn_id, "dictate_done")
                 if not interrupted and self._is_turn_active(turn_id):
                     if from_dictate or not self.muted:
@@ -608,6 +882,7 @@ class HeyNoteDaemon:
             print("[Input] 缺少辅助功能权限，已打开系统设置。")
             self._emit_activity("需要开启辅助功能权限")
             self._emit_toast("需要开启辅助功能权限")
+            self._notify_walkie_result("error", "NOT TYPED", 1800)
             self._speak_notice(
                 turn_id,
                 "请先在系统设置里开启辅助功能权限，再试一次语音输入。",
@@ -616,6 +891,7 @@ class HeyNoteDaemon:
         else:
             print(f"[Input] 输入失败: {reason}")
             self._emit_activity(f"输入失败: {reason}")
+            self._notify_walkie_result("error", "NOT TYPED", 1800)
             play_sleep()
             self._set_state_for_turn(turn_id, STATE_IDLE)
 
@@ -638,6 +914,7 @@ class HeyNoteDaemon:
                 self.brain.append_assistant_text(speech)
             self._emit_activity(toast)
             self._emit_toast(toast)
+            self._notify_walkie_result("error", "BLOCKED", 1800)
             if self.tts is not None:
                 self._speak_notice(turn_id, speech)
             else:
@@ -666,6 +943,7 @@ class HeyNoteDaemon:
                 print("[Input] 已撤回上次输入")
                 self._emit_activity("已撤回上次输入")
                 self._emit_toast("已撤回上次输入")
+                self._notify_walkie_result("ok", "UNDONE", 1800)
                 interrupted = self._play_cue(turn_id, "dictate_undone")
                 if not interrupted and self._is_turn_active(turn_id):
                     if not self.muted:
@@ -685,6 +963,7 @@ class HeyNoteDaemon:
             print(f"[Input] 撤回失败: {reason}")
             self._emit_activity(f"撤回失败: {reason}")
             self._emit_toast("撤回失败")
+            self._notify_walkie_result("error", "BLOCKED", 1800)
             play_sleep()
             self._set_state_for_turn(turn_id, STATE_IDLE)
 
@@ -701,6 +980,7 @@ class HeyNoteDaemon:
         print(f"[Tool:save_note] 已写入 {path}: {entry}", flush=True)
         self._emit_activity(f"已速记：{snippet}")
         self._emit_toast(toast_label)
+        self._notify_walkie_result("ok", "NOTE SAVED", 2500)
         play_done()
         return {
             "ok": True,
@@ -898,6 +1178,7 @@ class HeyNoteDaemon:
             print(f"[Reminder] 已添加: {due_str} · {rem.title} (id={rem.id})", flush=True)
             self._emit_activity(f"提醒：{due_str} · {rem.title}")
             self._emit_toast(f"已设提醒：{due_str} · {rem.title}")
+            self._notify_walkie_state()
             return {
                 "ok": True,
                 "action": "add",
@@ -931,6 +1212,7 @@ class HeyNoteDaemon:
                 print(f"[Reminder] 已取消 {len(removed)} 条: {titles}", flush=True)
                 self._emit_activity(f"已取消提醒：{'、'.join(titles)}")
                 self._emit_toast(f"已取消 {len(removed)} 条提醒")
+                self._notify_walkie_state()
                 return {
                     "ok": True,
                     "action": "cancel",
@@ -948,6 +1230,7 @@ class HeyNoteDaemon:
             print(f"[Reminder] 菜单栏已取消: {title} (id={reminder_id})", flush=True)
             self._emit_activity(f"已取消提醒：{title}")
             self._emit_toast(f"已取消提醒：{title}")
+            self._notify_walkie_state()
             play_done()
 
     def _announce_reminder(self, rem: Reminder) -> None:
@@ -963,6 +1246,9 @@ class HeyNoteDaemon:
             self._barge_speech_streak = 0
             self._barge_preroll.clear()
         self.cancel_event.clear()
+        with self._reminder_lock:
+            self._active_due_reminder = rem
+            self._active_due_expires_at = time.monotonic() + 90.0
         speech = format_reminder_due_speech(rem.title)
         print(f"[Reminder] 播报提醒: {speech}", flush=True)
         self._emit_state(STATE_SPEAKING, f"提醒：{rem.title}")
@@ -1003,6 +1289,9 @@ class HeyNoteDaemon:
                     if not self.muted:
                         with self._reminder_lock:
                             self._pending_due_reminders.append(rem)
+                            self._active_due_reminder = rem
+                            self._active_due_expires_at = time.monotonic() + 90.0
+                        self._notify_walkie_state()
                 if not self.muted and self._get_state() == STATE_IDLE:
                     next_rem: Reminder | None = None
                     with self._reminder_lock:
@@ -1039,6 +1328,7 @@ class HeyNoteDaemon:
             print(f"[Note] 已速记到 {path}: {bullet}")
             self._emit_activity(f"已速记：{snippet}")
             self._emit_toast(toast_label)
+            self._notify_walkie_result("ok", "NOTE SAVED", 2500)
             if self.brain is not None:
                 self.brain.append_user_message(f"请帮我记一条笔记：{final_text}")
                 self.brain.append_assistant_text("已经整理好，记进今天的笔记了。")
@@ -1049,6 +1339,7 @@ class HeyNoteDaemon:
             print(f"[Error] 速记写入失败: {exc}")
             self._emit_activity(f"速记失败: {exc}")
             self._emit_toast("速记写入失败")
+            self._notify_walkie_result("error", "NOT SAVED", 2000)
             self._play_cue(turn_id, "note_failed")
             if self._is_turn_active(turn_id):
                 self._set_state_for_turn(turn_id, STATE_IDLE)
@@ -1064,6 +1355,7 @@ class HeyNoteDaemon:
             if not cleaned:
                 print(f"[Note | {stt_ms}ms] (空内容，回到待机)")
                 self._emit_activity("未识别到速记内容")
+                self._notify_walkie_result("error", "NOT SAVED", 2000)
                 self.wake.reset()
                 self.idle_vad.reset()
                 self._set_state_for_turn(turn_id, STATE_IDLE)
@@ -1097,6 +1389,7 @@ class HeyNoteDaemon:
             if not cleaned:
                 print(f"[Dictate | {stt_ms}ms] (空内容，回到待机)")
                 self._emit_activity("未识别到语音输入")
+                self._notify_walkie_result("error", "NOT TYPED", 1800)
                 self.wake.reset()
                 self.idle_vad.reset()
                 self._set_state_for_turn(turn_id, STATE_IDLE)
@@ -1257,13 +1550,14 @@ class HeyNoteDaemon:
                 print(f"[Timing|{mode}] LLM首块=0ms | 首声={ms}ms", flush=True)
 
         interrupted = False
+        out_io = self._output_audio_io(turn_id)
         if use_ws:
             bidi_session = self._take_bidi_ws()
             try:
                 _spoken, interrupted = self.tts.speak_chunks_ws(
                     [reply_text],
                     self.cancel_event,
-                    audio_io=self.audio_io,
+                    audio_io=out_io,
                     bidi_session=bidi_session,
                     on_first_audio=_on_first_audio,
                 )
@@ -1275,7 +1569,7 @@ class HeyNoteDaemon:
             _spoken, interrupted = self.tts.speak_stream(
                 [reply_text],
                 self.cancel_event,
-                audio_io=self.audio_io,
+                audio_io=out_io,
                 on_first_audio=_on_first_audio,
             )
 
@@ -1527,7 +1821,7 @@ class HeyNoteDaemon:
                         return self.tts.speak_chunks_ws(
                             stream,
                             self.cancel_event,
-                            audio_io=self.audio_io,
+                            audio_io=self._output_audio_io(turn_id),
                             bidi_session=ws_sess,
                             on_text_sent=_on_text_chunk,
                             on_first_audio=_on_first_audio,
@@ -1535,7 +1829,7 @@ class HeyNoteDaemon:
                     return self.tts.speak_stream(
                         stream,
                         self.cancel_event,
-                        audio_io=self.audio_io,
+                        audio_io=self._output_audio_io(turn_id),
                         on_sentence_spoken=lambda s: (
                             print(f"[Hey Note] {s}", flush=True),
                             self._emit_state(STATE_SPEAKING, s),
@@ -1599,14 +1893,15 @@ class HeyNoteDaemon:
                     self._emit_state(STATE_SPEAKING, lbl)
                 played, intr = self.cues.play(
                     cue_key,
-                    self.audio_io,
+                    self._output_audio_io(turn_id),
                     cancel_event=self.cancel_event,
                 )
                 return played, intr
 
             def _on_working_cue() -> threading.Event | None:
+                out_io = self._output_audio_io(turn_id)
                 if (
-                    self.audio_io is None
+                    out_io is None
                     or not self.cues.has_cue("working")
                     or self.cancel_event.is_set()
                     or not self._is_turn_active(turn_id)
@@ -1621,7 +1916,7 @@ class HeyNoteDaemon:
                             self._emit_state(STATE_THINKING, lbl)
                         self.cues.play(
                             "working",
-                            self.audio_io,
+                            out_io,
                             cancel_event=self.cancel_event,
                         )
                     finally:
@@ -1632,6 +1927,7 @@ class HeyNoteDaemon:
 
             try:
                 if _wants_deep_thinking(cleaned):
+                    self._deep_thinking_active = True
                     self._emit_state(STATE_THINKING, "深度思考中…")
                 outcome = self.agent.handle_turn(
                     user_text=cleaned,
@@ -1645,8 +1941,10 @@ class HeyNoteDaemon:
                     on_working_cue=_on_working_cue,
                 )
             finally:
+                self._deep_thinking_active = False
                 if bidi_session is not None:
                     bidi_session.close()
+                self._notify_walkie_state()
 
             if outcome.used_deep_thinking:
                 print(
@@ -1688,6 +1986,8 @@ class HeyNoteDaemon:
             self.cancel_event.set()
             if self.audio_io is not None:
                 self.audio_io.stop_tts_playback()
+            if self.device_gateway is not None:
+                self.device_gateway.stop_all_remote_playback()
             self.wake.reset()
             self._set_state(STATE_MUTED)
             self._emit_activity("已暂停语音唤醒")
@@ -1871,6 +2171,9 @@ class HeyNoteDaemon:
     def stop(self) -> None:
         self.stop_event.set()
         self.cancel_event.set()
+        if self.device_gateway is not None:
+            self.device_gateway.stop_all_remote_playback()
+            self.device_gateway.stop()
         self._discard_bidi_ws()
         self._close_mcp_clients()
         if self.audio_io is not None:
@@ -1943,9 +2246,32 @@ class HeyNoteDaemon:
         else:
             print("  个人记忆: 未配置")
         print(f"  待触发提醒: {len(self.reminders.list_active())} 条")
+        if self.settings.walkie_enabled:
+            print(
+                f"  硬件网关: UDP {self.settings.walkie_udp_port} / "
+                f"WS {self.settings.walkie_ws_port} (移动露西对讲机)"
+            )
         if self._ext_report.errors:
             print(f"  扩展加载告警: {self._ext_report.errors}")
         print("=" * 56)
+
+        if self.settings.walkie_enabled:
+            try:
+                token = ensure_pairing_token(
+                    self.settings.project_root, self.settings.walkie_token
+                )
+                self.device_gateway = DeviceGateway(
+                    udp_port=self.settings.walkie_udp_port,
+                    ws_port=self.settings.walkie_ws_port,
+                    pairing_token=token,
+                    get_snapshot=self.get_walkie_snapshot,
+                    on_action=self.handle_walkie_action,
+                    on_audio=self.handle_walkie_audio,
+                )
+                self.device_gateway.start()
+            except Exception as exc:
+                print(f"[Walkie] 网关初始化失败: {exc}", flush=True)
+                self.device_gateway = None
 
         self._emit_state(STATE_IDLE)
         reminder_thread = threading.Thread(target=self._reminder_loop, daemon=True)
@@ -2000,6 +2326,24 @@ class HeyNoteDaemon:
                                 daemon=True,
                             ).start()
                 elif state == STATE_LISTENING:
+                    if self._force_finish_capture.is_set():
+                        self._force_finish_capture.clear()
+                        utterance = self.vad.flush()
+                        if utterance is not None and utterance.size >= 1600:
+                            turn_id = self._begin_thinking_turn()
+                            self.worker_thread = threading.Thread(
+                                target=self._handle_utterance,
+                                args=(utterance, turn_id),
+                                daemon=True,
+                            )
+                            self.worker_thread.start()
+                        else:
+                            play_sleep()
+                            self._notify_walkie_result("error", "NO SPEECH", 1800)
+                            self.wake.reset()
+                            self.idle_vad.reset()
+                            self._set_state(STATE_IDLE)
+                        continue
                     timeout = (
                         self.settings.followup_seconds
                         if self.followup_mode
@@ -2022,6 +2366,24 @@ class HeyNoteDaemon:
                         self.idle_vad.reset()
                         self._set_state(STATE_IDLE)
                 elif state == STATE_DICTATING:
+                    if self._force_finish_capture.is_set():
+                        self._force_finish_capture.clear()
+                        utterance = self.dictate_vad.flush()
+                        if utterance is not None and utterance.size >= 1600:
+                            turn_id = self._begin_thinking_turn()
+                            self.worker_thread = threading.Thread(
+                                target=self._handle_dictation,
+                                args=(utterance, turn_id),
+                                daemon=True,
+                            )
+                            self.worker_thread.start()
+                        else:
+                            play_sleep()
+                            self._notify_walkie_result("error", "NO SPEECH", 1800)
+                            self.wake.reset()
+                            self.idle_vad.reset()
+                            self._set_state(STATE_IDLE)
+                        continue
                     status, utterance = self.dictate_vad.accept_chunk(
                         chunk, initial_timeout=10.0
                     )
@@ -2037,10 +2399,29 @@ class HeyNoteDaemon:
                         play_sleep()
                         print("[State] 未检测到语音输入，回到待机。")
                         self._emit_activity("语音输入超时")
+                        self._notify_walkie_result("error", "NOT TYPED", 1800)
                         self.wake.reset()
                         self.idle_vad.reset()
                         self._set_state(STATE_IDLE)
                 elif state == STATE_NOTE_CAPTURING:
+                    if self._force_finish_capture.is_set():
+                        self._force_finish_capture.clear()
+                        utterance = self.dictate_vad.flush()
+                        if utterance is not None and utterance.size >= 1600:
+                            turn_id = self._begin_thinking_turn()
+                            self.worker_thread = threading.Thread(
+                                target=self._handle_quick_note_capture,
+                                args=(utterance, turn_id),
+                                daemon=True,
+                            )
+                            self.worker_thread.start()
+                        else:
+                            play_sleep()
+                            self._notify_walkie_result("error", "NO SPEECH", 1800)
+                            self.wake.reset()
+                            self.idle_vad.reset()
+                            self._set_state(STATE_IDLE)
+                        continue
                     status, utterance = self.dictate_vad.accept_chunk(
                         chunk, initial_timeout=10.0
                     )
@@ -2056,6 +2437,7 @@ class HeyNoteDaemon:
                         play_sleep()
                         print("[State] 未检测到速记内容，回到待机。")
                         self._emit_activity("语音速记超时")
+                        self._notify_walkie_result("error", "NOT SAVED", 2000)
                         self.wake.reset()
                         self.idle_vad.reset()
                         self._set_state(STATE_IDLE)
@@ -2104,6 +2486,8 @@ class HeyNoteDaemon:
                 self.brain.close()
             if self.tts is not None:
                 self.tts.close()
+            if self.device_gateway is not None:
+                self.device_gateway.stop()
             self._close_mcp_clients()
             print("[Exit] 已安全退出。")
 

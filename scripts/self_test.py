@@ -990,6 +990,212 @@ def test_voice_cues(settings: Settings) -> None:
     print(f"[PASS] VoiceCues: {player.cached_count()}/{len(VOICE_CUES)} cached Xiaohe 3.0 PCM cues loaded OK")
 
 
+def test_device_gateway(tmp_dir: Path) -> None:
+    import asyncio
+    import json
+    import socket
+    import stat
+    import threading
+    from websockets.asyncio.client import connect as ws_connect
+    from websockets.exceptions import ConnectionClosedError
+    from hey_note.device_gateway import (
+        DISCOVER_REPLY_PREFIX,
+        DISCOVER_REQUEST,
+        DeviceGateway,
+        build_state_snapshot,
+        ensure_pairing_token,
+        format_confirm_label,
+        resample_24k_to_16k_int16,
+    )
+
+    # Resample check: 12000 samples @ 24kHz -> 8000 samples @ 16kHz (16000 B = 4 x 4KB frames)
+    src_24k = (np.sin(np.linspace(0, 40 * np.pi, 12000)) * 10000).astype(np.int16).tobytes()
+    dst_16k = resample_24k_to_16k_int16(src_24k)
+    assert len(dst_16k) == 8000 * 2, f"Expected 16000 bytes, got {len(dst_16k)}"
+
+    token = ensure_pairing_token(tmp_dir)
+    assert len(token) == 48
+    token_file = tmp_dir / ".walkie_token"
+    assert token_file.is_file()
+    mode = stat.S_IMODE(token_file.stat().st_mode)
+    assert mode == 0o600, f"Expected 0600 on .walkie_token, got {oct(mode)}"
+    assert ensure_pairing_token(tmp_dir) == token
+
+    assert format_confirm_label("mcp_filesystem_write") == "MCP · RUN"
+    assert format_confirm_label("custom_backup") == "CMD · RUN"
+    assert format_confirm_label("run_shell") == "CMD · RUN"
+    assert format_confirm_label("send_email") == "SEND EMAIL"
+
+    snap = build_state_snapshot(
+        state="THINKING",
+        mode="note",
+        deep_thinking=True,
+        confirm={"tool_name": "mcp_exec", "remaining_sec": 33},
+        reminder_count=2,
+        next_reminder_min=12,
+        reminder_due={"id": "r1", "time": "17:30"},
+        epoch=1700000000,
+        tz_offset=28800,
+    )
+    assert snap["type"] == "state.snapshot"
+    assert snap["mode"] == "note"
+    assert snap["deep_thinking"] is True
+    assert snap["confirm"] == {"label": "MCP · RUN", "remaining_sec": 33}
+    assert snap["reminder_due"] == {"id": "r1", "time": "17:30"}
+
+    state_holder = {"state": "IDLE", "mode": "chat"}
+    actions_seen: list[str] = []
+    action_ev = threading.Event()
+    audio_seen: list[tuple[str, int, object]] = []
+    audio_ev = threading.Event()
+
+    def _get_snap() -> dict[str, object]:
+        return build_state_snapshot(state=state_holder["state"], mode=state_holder["mode"])
+
+    def _on_action(act: str, _payload: dict[str, object]) -> None:
+        actions_seen.append(act)
+        if act == "mode_toggle":
+            state_holder["mode"] = "note" if state_holder["mode"] == "chat" else "chat"
+        action_ev.set()
+
+    def _on_audio(audio_np: np.ndarray, intent: str, remote_io) -> None:
+        audio_seen.append((intent, int(audio_np.size), remote_io))
+        audio_ev.set()
+
+    gw = DeviceGateway(
+        udp_port=0,
+        ws_port=0,
+        pairing_token=token,
+        get_snapshot=_get_snap,
+        on_action=_on_action,
+        on_audio=_on_audio,
+        bind_host="127.0.0.1",
+    )
+    assert gw.start(), f"Gateway failed to start: {gw.start_error}"
+    try:
+        # 1) UDP discovery
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(2.0)
+        try:
+            sock.sendto(DISCOVER_REQUEST.encode("utf-8"), ("127.0.0.1", gw.bound_udp_port))
+            data, _ = sock.recvfrom(128)
+            assert data.decode("utf-8").strip() == f"{DISCOVER_REPLY_PREFIX} {gw.bound_ws_port}"
+        finally:
+            sock.close()
+
+        # 2) WS auth rejection + authenticated flow
+        async def _ws_checks() -> None:
+            url = f"ws://127.0.0.1:{gw.bound_ws_port}"
+            rejected = False
+            async with ws_connect(url) as ws_bad:
+                await ws_bad.send(json.dumps({"type": "device.hello", "token": "wrong-token"}))
+                try:
+                    await asyncio.wait_for(ws_bad.recv(), timeout=2.0)
+                except ConnectionClosedError as exc:
+                    assert exc.rcvd is not None and exc.rcvd.code == 1008
+                    rejected = True
+            assert rejected, "Wrong token must be rejected with code 1008"
+
+            async with ws_connect(url) as ws_ok:
+                await ws_ok.send(json.dumps({"type": "device.hello", "token": token, "device_id": "test-s3"}))
+                hello = json.loads(await asyncio.wait_for(ws_ok.recv(), timeout=2.0))
+                assert hello["type"] == "bridge.hello"
+                init_snap = json.loads(await asyncio.wait_for(ws_ok.recv(), timeout=2.0))
+                assert init_snap["type"] == "state.snapshot" and init_snap["mode"] == "chat"
+
+                await ws_ok.send(json.dumps({"type": "device.action", "action": "mode_toggle"}))
+                assert action_ev.wait(timeout=2.0)
+                assert actions_seen == ["mode_toggle"]
+
+                gw.broadcast_state()
+                updated = json.loads(await asyncio.wait_for(ws_ok.recv(), timeout=2.0))
+                assert updated["type"] == "state.snapshot" and updated["mode"] == "note"
+
+                gw.send_result("ok", "NOTE SAVED", 2500)
+                res_msg = json.loads(await asyncio.wait_for(ws_ok.recv(), timeout=2.0))
+                assert res_msg == {
+                    "type": "bridge.result",
+                    "kind": "ok",
+                    "label": "NOTE SAVED",
+                    "duration_ms": 2500,
+                }
+
+                await ws_ok.send(json.dumps({"type": "device.ping", "battery": 86, "rssi": -52}))
+                pong = json.loads(await asyncio.wait_for(ws_ok.recv(), timeout=2.0))
+                assert pong["type"] == "bridge.pong" and "epoch" in pong
+
+                # Binary audio uplink check
+                await ws_ok.send(json.dumps({"type": "device.audio.start", "intent": "note"}))
+                pcm_chunk = (np.ones(1600, dtype=np.int16) * 500).tobytes()
+                await ws_ok.send(pcm_chunk)
+                await ws_ok.send(pcm_chunk)
+                await ws_ok.send(json.dumps({"type": "device.audio.end"}))
+                assert audio_ev.wait(timeout=2.0), "on_audio was not invoked"
+                got_intent, got_samples, remote_io = audio_seen[0]
+                assert got_intent == "note" and got_samples == 3200
+
+                # Binary audio downlink check (strict FIFO order, <=4096 B frames)
+                finish_result: list[bool] = []
+
+                def _play_downlink() -> None:
+                    remote_io.begin_tts_playback()
+                    remote_io.write_tts_pcm(src_24k)
+                    finish_result.append(remote_io.finish_tts_playback(threading.Event()))
+
+                t = threading.Thread(target=_play_downlink, daemon=True)
+                t.start()
+                out_start = json.loads(await asyncio.wait_for(ws_ok.recv(), timeout=2.0))
+                assert out_start["type"] == "audio.out.start" and out_start["sample_rate"] == 16000
+                received_pcm = bytearray()
+                bin_frames = 0
+                while True:
+                    frame = await asyncio.wait_for(ws_ok.recv(), timeout=2.0)
+                    if isinstance(frame, bytes):
+                        assert len(frame) <= 4096, f"Downlink frame too large: {len(frame)}"
+                        bin_frames += 1
+                        received_pcm.extend(frame)
+                    else:
+                        end_msg = json.loads(frame)
+                        assert end_msg["type"] == "audio.out.end"
+                        break
+                assert bin_frames >= 4, f"Expected >=4 downlink frames, got {bin_frames}"
+                assert bytes(received_pcm) == dst_16k, "Downlink PCM bytes mismatch or out of order"
+                await ws_ok.send(json.dumps({"type": "device.audio.done"}))
+                t.join(timeout=2.0)
+                assert finish_result == [False]
+
+                # stop_tts_playback must emit audio.out.stop cleanly
+                remote_io.begin_tts_playback()
+                s2 = json.loads(await asyncio.wait_for(ws_ok.recv(), timeout=2.0))
+                assert s2["type"] == "audio.out.start"
+                remote_io.write_tts_pcm(src_24k)
+                remote_io.stop_tts_playback()
+                saw_stop = False
+                for _ in range(10):
+                    frame = await asyncio.wait_for(ws_ok.recv(), timeout=2.0)
+                    if isinstance(frame, str):
+                        msg = json.loads(frame)
+                        if msg.get("type") == "audio.out.stop":
+                            saw_stop = True
+                            break
+                assert saw_stop, "Expected audio.out.stop after stop_tts_playback()"
+
+                # Same device_id reconnect must replace old socket without breaking new socket
+                async with ws_connect(url) as ws_new:
+                    await ws_new.send(json.dumps({"type": "device.hello", "token": token, "device_id": "test-s3"}))
+                    h_new = json.loads(await asyncio.wait_for(ws_new.recv(), timeout=2.0))
+                    assert h_new["type"] == "bridge.hello"
+                    snap_new = json.loads(await asyncio.wait_for(ws_new.recv(), timeout=2.0))
+                    assert snap_new["type"] == "state.snapshot"
+                    await asyncio.sleep(0.1)
+                    assert gw.connected_count == 1, f"Expected 1 active socket after replace, got {gw.connected_count}"
+
+        asyncio.run(_ws_checks())
+    finally:
+        gw.stop()
+    print("[PASS] DeviceGateway: token perms, UDP discovery, WS auth/action/broadcast/ping/audio OK")
+
+
 def main() -> int:
     settings = Settings.from_env()
     tmp_dir = PROJECT_ROOT / ".tmp_selftest"
@@ -1001,6 +1207,7 @@ def main() -> int:
         test_ready_tone()
         test_voice_switching(tmp_dir)
         test_reminders(tmp_dir)
+        test_device_gateway(tmp_dir)
         test_macos_menubar_symbols()
         test_polish_and_obsidian(tmp_dir)
         test_voice_cues(settings)

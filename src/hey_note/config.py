@@ -178,6 +178,12 @@ class Settings:
     commands_path: Path | None = None
     reminders_path: Path | None = None
 
+    # CoreS3 handheld walkie gateway
+    walkie_enabled: bool = True
+    walkie_udp_port: int = 4215
+    walkie_ws_port: int = 8790
+    walkie_token: str = ""
+
     # Extensible app launch aliases: canonical app name -> spoken aliases
     app_aliases: dict[str, tuple[str, ...]] = field(
         default_factory=lambda: dict(DEFAULT_APP_ALIASES)
@@ -277,4 +283,8 @@ class Settings:
             memory_path=memory_path,
             commands_path=commands_path,
             reminders_path=reminders_path,
+            walkie_enabled=_env_bool("WALKIE_ENABLED", True),
+            walkie_udp_port=max(1, _env_int("WALKIE_UDP_PORT", 4215)),
+            walkie_ws_port=max(1, _env_int("WALKIE_WS_PORT", 8790)),
+            walkie_token=os.environ.get("WALKIE_PAIRING_TOKEN", "").strip(),
         )

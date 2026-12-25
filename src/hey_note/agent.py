@@ -136,6 +136,17 @@ class ConversationEngine:
             return False
         return True
 
+    def get_pending_confirmation_info(self) -> dict[str, object] | None:
+        if not self.has_pending_confirmation():
+            return None
+        pending = self._pending_confirmation
+        assert pending is not None
+        remaining = _PENDING_CONFIRM_TTL_SEC - (time.monotonic() - pending.created_at)
+        return {
+            "tool_name": pending.tool_name,
+            "remaining_sec": max(0, int(round(remaining))),
+        }
+
     def handle_turn(
         self,
         user_text: str,
