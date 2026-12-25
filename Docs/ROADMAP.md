@@ -22,13 +22,14 @@
 - [x] macOS 硬件级回声消除 AEC（`AVAudioEngine` `VoiceProcessingIO` Swift 桥接）+ `0.8s` Pre-roll 免唤醒词直接插话打断 + `3.5s` 卡死看门狗
 - [x] macOS 顶部菜单栏常驻应用（`HeyNote.app`）+ 7 态 SF Symbol 图标 + 非激活悬浮小胶囊 HUD
 - [x] 无痕剪贴板语音输入与发送（支持 `输入 ... 然后发出去`、`语音输入` 长听写、`发送`、物理修饰键释放等待、确定性防误发送护栏及 `Return` / `⌘+Return` 切换）
-- [x] 四重护栏语音听写撤回（`撤回` / `撤回重说` 发送单次 `⌘Z`：校验 25s 时间窗、未发送状态、前台 App 一致、非终端窗口，成功消费后防连撤）
+- [x] 四重护栏语音听写撤回（`撤回` / `撤回重说` 发送单次 `⌘Z`：校验 25s 时间窗、未发送状态、前台 App 一致、非终端窗口，成功消费后防连撤）+ `undo_last_input` 工具（支持“改成……”连招）及本地听写/撤回同步进对话记忆
 - [x] 全局快捷键（`⌥ Space` 唤醒/打断切换、`⌥ D` 一键语音输入，`CGEventTap` 吞掉按键防误输入）
 - [x] 菜单栏一键开关开机自启（macOS `LaunchAgent`，含外部硬盘挂载等待）
 - [x] 场景化语音输入去口癖润色（复用 `hex-config` 四场景 Prompt、`<8` 字跳过、反词表抢词 + 兼容 Hex v6 `vocabulary.json` + ASCII 命令不补中文句号）
 - [x] 划词即问（无痕备份/还原完整剪贴板，`Cmd+C` 读取选区直接提问 DeepSeek）
 - [x] 一句话与长停顿语音速记直写 Obsidian Markdown（支持固定收件箱、`{date}` 每日笔记模板与 `heading` 格式）
 - [x] 声明式 `ToolRegistry`（14 个内置原子工具 + 多步自主规划 + 动态能力边界）+ `custom_tools.json` / stdio MCP 扩展槽 + `confirm` 语音确认闸门
+- [x] 可配置本地指令表（`commands.yaml` + `commands.example.yaml` 模板）：自定义 App 别名、常用网址、`~` 目录与安全系统动作白名单，支持菜单栏编辑与热重载（同步 `open_app` 工具白名单）
 - [x] 极简纯文本个人记忆（`memory.md` + 菜单栏编辑/热重载）与按需深度思考切换（`认真想想...`）
 
 ---
@@ -40,18 +41,8 @@
 ### 1.1 极简“灵动小胶囊”悬浮提示 HUD + 全局快捷键（已完成）
 - **状态**：已实现 `src/hey_note/hud.py` 与 `src/hey_note/hotkeys.py` 并集成到 `HeyNote.app`（`⌥ Space` / `⌥ D` + 实时字幕与完成 Toast，不抢占焦点）。
 
-### 1.2 开机自动静默驻留 + 可配置指令表（`commands.yaml`）
-- **状态**：开机自启（`src/hey_note/autostart.py` + 菜单栏开关）**已完成**；`commands.yaml` **待实现**。
-- **痛点**：需要手动启动 `HeyNote.app`；新增常用应用、网站或系统指令需改 Python 代码。
-- **方案**：
-  - 提供一键安装/卸载 macOS `LaunchAgent`（`~/Library/LaunchAgents/com.local.heynote.plist`）并在菜单栏增加“开机自启”开关。
-  - 新增本地 `commands.yaml`（仓库提供 `commands.example.yaml`），支持用户自定义：
-    - 应用别名与启动项
-    - 常用网址快速打开
-    - 安全系统动作（调高/调低音量、静音、锁屏、打开指定目录）
-- **验收标准**：
-  - 重启 Mac 后菜单栏自动出现图标，无需手工开终端。
-  - 修改 `commands.yaml` 后在菜单栏点“重载配置”立即生效，无需改源码。
+### 1.2 开机自动静默驻留 + 可配置指令表（`commands.yaml`）（已完成）
+- **状态**：**已完成**——已实现开机自启（`src/hey_note/autostart.py` + 菜单栏开关）与 `commands.yaml` 可配置指令表（`src/hey_note/commands.py` + `commands.example.yaml`），支持应用别名、http/https 网址、`~` 目录与安全系统动作白名单，接入菜单栏编辑与热重载并同步 `open_app` 工具枚举。
 
 ---
 
@@ -99,10 +90,12 @@
 
 ## 推荐推进顺序（当前剩余待办）
 
-- [x] `1.1 灵动小胶囊 + 全局快捷键` / `1.2a 开机自启`
+Phase 1–4 主线里程碑已全部完成，后续聚焦按需扩展与稳定性维护：
+
+- [x] `1.1 灵动小胶囊 + 全局快捷键` / `1.2a 开机自启` / `1.2b 可配置指令表（commands.yaml）`
 - [x] `2.1 语音输入润色开关` / `2.2 划词即问` / `2.3 Obsidian 语音速记`
 - [x] `3.1 硬件级回声消除 AEC` / `3.2 豆包双向 WebSocket`
 - [x] `4.1 工具白名单 / MCP` / `4.2 memory.md` / `4.3 按需深度思考`
-- [ ] **`1.2b` 可配置指令表（`commands.yaml`）**：自定义 App 别名、常用网址与系统动作热重载
 - [ ] **生态扩展（基于现有 `custom_tools.json` / MCP）**：按需接入提醒事项、日历、邮件草稿、天气、搜索等工具
-- [ ] **可选增强**：屏幕截图多模态视觉提问、终端应用强制确认发送
+- [ ] **可选增强**：终端应用强制确认发送（复用 `is_terminal_app()`）、屏幕截图多模态视觉提问
+- [ ] **稳定性维护**：硬件 AEC 在 CoreAudio `config_changed` 后的重连恢复、豆包双向 WS 偶发握手超时优化

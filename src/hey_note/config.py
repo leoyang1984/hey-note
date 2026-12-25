@@ -121,6 +121,7 @@ class Settings:
     obsidian_note_format: str = "bullet"
     custom_tools_path: Path | None = None
     memory_path: Path | None = None
+    commands_path: Path | None = None
 
     # Extensible app launch aliases: canonical app name -> spoken aliases
     app_aliases: dict[str, tuple[str, ...]] = field(
@@ -168,6 +169,8 @@ class Settings:
         custom_tools_path = Path(raw_custom_tools_path).expanduser() if raw_custom_tools_path else None
         raw_memory_path = os.environ.get("MEMORY_PATH", "").strip()
         memory_path = Path(raw_memory_path).expanduser() if raw_memory_path else None
+        raw_commands_path = os.environ.get("COMMANDS_PATH", "").strip()
+        commands_path = Path(raw_commands_path).expanduser() if raw_commands_path else None
 
         raw_note_fmt = os.environ.get("OBSIDIAN_NOTE_FORMAT", "bullet").strip().lower()
         note_fmt = raw_note_fmt if raw_note_fmt in ("bullet", "heading") else "bullet"
@@ -214,4 +217,5 @@ class Settings:
             obsidian_note_format=note_fmt,
             custom_tools_path=custom_tools_path,
             memory_path=memory_path,
+            commands_path=commands_path,
         )

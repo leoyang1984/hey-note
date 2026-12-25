@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -11,6 +12,18 @@ from urllib.parse import urlparse
 
 _WEEKDAYS_ZH = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 _BARE_DOMAIN_RE = re.compile(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::\d+)?(?:/.*)?$")
+
+SAFE_SYSTEM_ACTIONS = frozenset(
+    {
+        "lock_screen",
+        "open_settings",
+        "sleep_display",
+        "volume_up",
+        "volume_down",
+        "volume_mute",
+        "volume_unmute",
+    }
+)
 
 
 def get_current_time_info(now: datetime | None = None) -> dict[str, Any]:
@@ -222,3 +235,79 @@ def control_system_volume(action: str, level: int | None = None) -> dict[str, An
         return {"ok": True, "action": act, "volume": new_vol, "muted": False}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
+
+
+def execute_open_folder(path: str) -> dict[str, Any]:
+    """Open an existing local folder (expanding ~) in Finder."""
+    raw = (path or "").strip()
+    if not raw:
+        return {"ok": False, "error": "empty_folder_path"}
+    resolved = Path(raw).expanduser()
+    if not resolved.exists():
+        return {"ok": False, "error": "folder_not_found", "path": str(resolved)}
+    if sys.platform != "darwin":
+        return {"ok": False, "error": "unsupported_platform", "path": str(resolved)}
+    try:
+        res = subprocess.run(
+            ["open", str(resolved)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if res.returncode == 0:
+            return {"ok": True, "path": str(resolved)}
+        return {"ok": False, "error": "open_folder_failed", "path": str(resolved)}
+    except OSError as exc:
+        return {"ok": False, "error": str(exc), "path": str(resolved)}
+
+
+def execute_system_action(action: str) -> dict[str, Any]:
+    """Execute one of the whitelisted, safe macOS system actions."""
+    act = (action or "").strip().lower()
+    if act not in SAFE_SYSTEM_ACTIONS:
+        return {"ok": False, "error": f"unsupported_system_action:{act}"}
+    if act == "volume_up":
+        return control_system_volume("up")
+    if act == "volume_down":
+        return control_system_volume("down")
+    if act == "volume_mute":
+        return control_system_volume("mute")
+    if act == "volume_unmute":
+        return control_system_volume("unmute")
+    if sys.platform != "darwin":
+        return {"ok": False, "error": "unsupported_platform", "action": act}
+    try:
+        if act == "lock_screen":
+            res = subprocess.run(
+                [
+                    "osascript",
+                    "-e",
+                    'tell application "System Events" to keystroke "q" using {command down, control down}',
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=5,
+            )
+            return {"ok": res.returncode == 0, "action": act} if res.returncode == 0 else {"ok": False, "error": "lock_screen_failed", "action": act}
+        if act == "sleep_display":
+            res = subprocess.run(
+                ["pmset", "displaysleepnow"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=5,
+            )
+            return {"ok": res.returncode == 0, "action": act} if res.returncode == 0 else {"ok": False, "error": "sleep_display_failed", "action": act}
+        if act == "open_settings":
+            res = subprocess.run(
+                ["open", "-a", "System Settings"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=5,
+            )
+            return {"ok": res.returncode == 0, "action": act} if res.returncode == 0 else {"ok": False, "error": "open_settings_failed", "action": act}
+        return {"ok": False, "error": f"unsupported_system_action:{act}"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "action": act}

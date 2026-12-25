@@ -1,0 +1,51 @@
+# Hey Note 可配置本地指令表模板（零延迟、0 LLM 费用）
+# 复制为 commands.yaml（已被 .gitignore 忽略）后生效；
+# 修改完在右上角菜单栏点击「重载配置（指令表 / 工具 / 记忆）」即可热重载，无需重启或改代码。
+
+# 1. 自定义应用与口语别名（会自动合并到默认 Obsidian / ChatGPT / Antigravity，并同步给 open_app 工具白名单）
+apps:
+  Safari:
+    - 浏览器
+    - safari浏览器
+  WeChat:
+    - 微信
+  Notes:
+    - 备忘录
+    - 苹果备忘录
+
+# 2. 常用网址快捷打开（仅允许 http / https；说「打开 GitHub」即可）
+urls:
+  GitHub:
+    url: https://github.com
+    aliases:
+      - 代码仓库
+      - github网站
+  Google:
+    url: https://www.google.com
+    aliases:
+      - 谷歌
+
+# 3. 常用本地目录快捷打开（支持 ~ 展开；说「打开下载目录」即可）
+folders:
+  下载目录:
+    path: ~/Downloads
+    aliases:
+      - 下载文件夹
+      - downloads
+  桌面:
+    path: ~/Desktop
+    aliases:
+      - 桌面文件夹
+
+# 4. 内置安全系统动作（禁止任意 Shell；仅支持：lock_screen / open_settings / sleep_display / volume_up / volume_down / volume_mute / volume_unmute）
+actions:
+  lock_screen:
+    - 锁屏
+    - 锁定屏幕
+  open_settings:
+    - 系统设置
+    - 打开设置
+    - 打开系统设置
+  sleep_display:
+    - 关闭屏幕
+    - 息屏

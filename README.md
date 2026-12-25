@@ -20,6 +20,7 @@ hey-note/
 ├── .env.example            # Environment variable template (placeholders only)
 ├── .gitignore              # Excludes .env, memory.md, vocabulary.json, custom_tools.json, models/, assets/voice_cache/, HeyNote.app/
 ├── AGENTS.md               # Concise project-level rules for AGY / Codex / Pi handoff
+├── commands.example.yaml   # Example zero-latency local command table (apps/urls/folders/actions)
 ├── custom_tools.example.json # Example local CLI tools (shell=False) & stdio MCP servers
 ├── memory.example.md       # Generic template for local plain-text personal memory
 ├── vocabulary.example.json # Hex v6-compatible vocabulary template
@@ -130,15 +131,21 @@ hey-note/
 | `⌥ Space` (global hotkey) | Wake/listen, interrupt current reply, or cancel active listening |
 | `⌥ D` (global hotkey) | Start long voice dictation into the focused input immediately |
 
-Menu bar actions include **显示悬浮小胶囊**, **免唤醒直插话（硬件 AEC）**, **语音输入自动润色（DeepSeek）**, **语音速记到 Obsidian**, **打开速记文件**, **编辑个人记忆（memory.md）**, **重载配置（工具与个人记忆）**, and **开机自动启动** (macOS LaunchAgent).
+Menu bar actions include **显示悬浮小胶囊**, **免唤醒直插话（硬件 AEC）**, **语音输入自动润色（DeepSeek）**, **语音速记到 Obsidian**, **打开速记文件**, **编辑指令表（commands.yaml）**, **编辑个人记忆（memory.md）**, **重载配置（指令表 / 工具 / 记忆）**, and **开机自动启动** (macOS LaunchAgent).
 
-## Extensions & MCP
+## Extensions, Command Table & MCP
+
+Copy `commands.example.yaml` to `commands.yaml` (gitignored) to customize zero-latency local routing without touching Python:
+- **Apps** (`apps`): extra spoken aliases or new macOS app names (automatically synced to the menu bar quick-open submenu and the `open_app` tool whitelist).
+- **URLs** (`urls`): validated `http`/`https` shortcuts (e.g. `打开 GitHub`).
+- **Folders** (`folders`): local Finder shortcuts with `~` expansion (e.g. `打开下载目录`).
+- **Safe system actions** (`actions`): whitelisted actions only (`lock_screen`, `open_settings`, `sleep_display`, `volume_up/down/mute/unmute`; no arbitrary shell).
 
 Copy `custom_tools.example.json` to `custom_tools.json` (gitignored) to add:
 - **Local CLI tools** (`tools` array, `shell=False`, `{param}` substitution, `read / write / confirm` risk level).
 - **Stdio MCP servers** (`mcp_servers` array, pure stdlib JSON-RPC 2.0 client, `allow_tools` whitelist, `read_only_tools`, and `default_risk_level: "confirm"`).
 
-Tools marked `risk_level: "confirm"` pause and require explicit voice confirmation (`"确认"` / `"取消"`, 45s TTL) before running. Use **重载配置（工具与个人记忆）** in the menu bar to hot-reload tools and `memory.md` without restarting.
+Tools marked `risk_level: "confirm"` pause and require explicit voice confirmation (`"确认"` / `"取消"`, 45s TTL) before running. Use **重载配置（指令表 / 工具 / 记忆）** in the menu bar to hot-reload `commands.yaml`, tools, and `memory.md` without restarting.
 
 ## Roadmap
 

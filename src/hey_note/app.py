@@ -13,6 +13,7 @@ import numpy as np
 
 from .agent import ConversationEngine, _wants_deep_thinking
 from .audio_bridge import BaseAudioIO, create_audio_io
+from .commands import load_command_table
 from .config import Settings
 from .extensions import ExtensionLoadReport, load_extensions_into_registry
 from .input_injector import (
@@ -33,7 +34,9 @@ from .obsidian_note import (
 from .polish import DictationPolisher, VocabularyStore, get_frontmost_app_name
 from .system_tools import (
     control_system_volume,
+    execute_open_folder,
     execute_open_url,
+    execute_system_action,
     format_time_speech,
     format_volume_speech,
     get_current_time_info,
@@ -151,6 +154,11 @@ class HeyNoteDaemon:
         self.personal_memory, self.memory_path, self.memory_truncated = load_personal_memory(
             configured_path=settings.memory_path,
             project_root=settings.project_root,
+        )
+        self.command_table = load_command_table(
+            configured_path=settings.commands_path,
+            project_root=settings.project_root,
+            base_apps=settings.app_aliases,
         )
 
         self.registry = self._build_registry()
@@ -948,6 +956,7 @@ class HeyNoteDaemon:
             search_notes_fn=self._tool_search_recent_notes,
             open_url_fn=self._tool_open_url,
             set_volume_fn=self._tool_set_system_volume,
+            allowed_apps=tuple(self.command_table.apps.keys()),
         )
 
     def _close_mcp_clients(self) -> None:
@@ -959,8 +968,13 @@ class HeyNoteDaemon:
         self._ext_report.mcp_clients.clear()
 
     def reload_extensions(self) -> tuple[int, int, int]:
-        """Hot-reload custom_tools.json and stdio MCP servers without restarting HeyNote.app."""
+        """Hot-reload commands.yaml, custom_tools.json, MCP servers, and memory.md without restarting HeyNote.app."""
         self._close_mcp_clients()
+        self.command_table = load_command_table(
+            configured_path=self.settings.commands_path,
+            project_root=self.settings.project_root,
+            base_apps=self.settings.app_aliases,
+        )
         new_registry = self._build_registry()
         report = load_extensions_into_registry(
             new_registry,
@@ -984,11 +998,19 @@ class HeyNoteDaemon:
             )
         custom_n = len(report.loaded_custom)
         mcp_n = len(report.loaded_mcp)
-        err_n = len(report.errors)
-        msg = f"已重载：工具 {len(new_registry.names())} 个 · 记忆 {len(self.personal_memory)} 字"
+        err_n = len(report.errors) + len(self.command_table.errors)
+        msg = (
+            f"已重载：工具 {len(new_registry.names())} · "
+            f"指令表 {len(self.command_table.apps)}应用/{self.command_table.custom_count}自定义 · "
+            f"记忆 {len(self.personal_memory)} 字"
+        )
         if err_n:
             msg += f"（{err_n} 项跳过）"
-        print(f"[Extensions] {msg} custom={custom_n} mcp={mcp_n} errors={report.errors}", flush=True)
+        print(
+            f"[Extensions] {msg} custom={custom_n} mcp={mcp_n} "
+            f"ext_errors={report.errors} cmd_errors={self.command_table.errors}",
+            flush=True,
+        )
         self._emit_activity(msg)
         self._emit_toast(msg)
         play_done()
@@ -1092,7 +1114,7 @@ class HeyNoteDaemon:
 
             pending_confirm = self.agent is not None and self.agent.has_pending_confirmation()
             if not pending_confirm:
-                intent = match_intent(cleaned, self.settings.app_aliases)
+                intent = match_intent(cleaned, command_table=self.command_table)
                 if intent.kind == "open_app":
                     ok = execute_open_app(intent.target)
                     if ok:
@@ -1105,6 +1127,85 @@ class HeyNoteDaemon:
                     else:
                         print(f"[Local] 打开 {intent.target} 失败")
                         self._emit_activity(f"打开 {intent.target} 失败")
+                        play_sleep()
+                        self._set_state_for_turn(turn_id, STATE_IDLE)
+                    return
+
+                if intent.kind == "open_url":
+                    label = intent.reply_text or intent.target
+                    res = execute_open_url(intent.target)
+                    if res.get("ok"):
+                        print(f"[Local] 已打开网址 {label} ({intent.target})")
+                        if self.brain is not None:
+                            self.brain.append_user_message(cleaned)
+                            self.brain.append_assistant_text(f"已为你打开 {label}。")
+                        self._emit_activity(f"已打开 {label}")
+                        self._emit_toast(f"已打开 {label}")
+                        interrupted = self._play_cue(turn_id, "app_opened")
+                        if not interrupted and self._is_turn_active(turn_id):
+                            self._enter_followup_after_guard(turn_id, guard_sec=0.25)
+                    else:
+                        print(f"[Local] 打开网址 {label} 失败: {res.get('error')}")
+                        self._emit_activity(f"打开 {label} 失败")
+                        self._emit_toast(f"打开 {label} 失败")
+                        play_sleep()
+                        self._set_state_for_turn(turn_id, STATE_IDLE)
+                    return
+
+                if intent.kind == "open_folder":
+                    label = intent.reply_text or intent.target
+                    res = execute_open_folder(intent.target)
+                    if res.get("ok"):
+                        print(f"[Local] 已打开目录 {label} ({res.get('path')})")
+                        if self.brain is not None:
+                            self.brain.append_user_message(cleaned)
+                            self.brain.append_assistant_text(f"已为你打开 {label}。")
+                        self._emit_activity(f"已打开 {label}")
+                        self._emit_toast(f"已打开 {label}")
+                        interrupted = self._play_cue(turn_id, "app_opened")
+                        if not interrupted and self._is_turn_active(turn_id):
+                            self._enter_followup_after_guard(turn_id, guard_sec=0.25)
+                    else:
+                        err = str(res.get("error", ""))
+                        msg = f"目录不存在：{label}" if err == "folder_not_found" else f"打开 {label} 失败"
+                        print(f"[Local] {msg} ({res.get('path')})")
+                        self._emit_activity(msg)
+                        self._emit_toast(msg)
+                        play_sleep()
+                        self._set_state_for_turn(turn_id, STATE_IDLE)
+                    return
+
+                if intent.kind == "system_action":
+                    act = intent.target
+                    res = execute_system_action(act)
+                    if act.startswith("volume_"):
+                        reply = format_volume_speech(res) if res.get("ok") else "调节音量失败了。"
+                        self._speak_local_reply(turn_id, cleaned, reply)
+                        return
+                    labels = {
+                        "lock_screen": "已锁定屏幕",
+                        "sleep_display": "已关闭屏幕",
+                        "open_settings": "已打开系统设置",
+                    }
+                    label = labels.get(act, f"已执行 {act}")
+                    if res.get("ok"):
+                        print(f"[Local] {label}")
+                        self._emit_activity(label)
+                        self._emit_toast(label)
+                        if act == "open_settings":
+                            if self.brain is not None:
+                                self.brain.append_user_message(cleaned)
+                                self.brain.append_assistant_text("已为你打开系统设置。")
+                            interrupted = self._play_cue(turn_id, "app_opened")
+                            if not interrupted and self._is_turn_active(turn_id):
+                                self._enter_followup_after_guard(turn_id, guard_sec=0.25)
+                        else:
+                            play_done()
+                            self._set_state_for_turn(turn_id, STATE_IDLE)
+                    else:
+                        print(f"[Local] 系统动作 {act} 失败: {res.get('error')}")
+                        self._emit_activity(f"执行失败: {act}")
+                        self._emit_toast("系统动作执行失败")
                         play_sleep()
                         self._set_state_for_turn(turn_id, STATE_IDLE)
                     return
@@ -1580,6 +1681,14 @@ class HeyNoteDaemon:
         wake_mode = "多变体 KWS + 双语 SenseVoice 兜底" if self.settings.enable_bilingual_wake_fallback else "多变体 KWS"
         print(f"  唤醒模式: {wake_mode}")
         print(f"  自主规划工具: {len(self.registry.names())} 个已注册（扩展: {ext_n}, MCP: {mcp_n}）")
+        cmd_src = self.command_table.source_path.name if self.command_table.source_path else "默认"
+        print(
+            f"  指令表: {cmd_src}（应用 {len(self.command_table.apps)} / "
+            f"网址 {len(self.command_table.urls)} / 目录 {len(self.command_table.folders)} / "
+            f"动作 {len(self.command_table.actions)}）"
+        )
+        if self.command_table.errors:
+            print(f"  指令表加载告警: {self.command_table.errors}")
         if self.personal_memory:
             trunc_lbl = "，已截断" if self.memory_truncated else ""
             print(f"  个人记忆: {self.memory_path.name} ({len(self.personal_memory)} 字{trunc_lbl})")

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import json
 from typing import Any
@@ -118,9 +118,17 @@ def build_core_registry(
     search_notes_fn: Callable[[str, int], dict[str, Any]] | None = None,
     open_url_fn: Callable[[str], dict[str, Any]] | None = None,
     set_volume_fn: Callable[[str, int | None], dict[str, Any]] | None = None,
+    allowed_apps: Iterable[str] | None = None,
 ) -> ToolRegistry:
     """Register the 14 core atomic tools for hey-note."""
     reg = ToolRegistry()
+    allowed_app_tuple = tuple(
+        dict.fromkeys(
+            str(a).strip()
+            for a in (allowed_apps or ("Obsidian", "ChatGPT", "Antigravity"))
+            if str(a).strip()
+        )
+    ) or ("Obsidian", "ChatGPT", "Antigravity")
 
     def _handle_save_note(args: dict[str, Any]) -> dict[str, Any]:
         content = str(args.get("content", "")).strip()
@@ -130,7 +138,7 @@ def build_core_registry(
 
     def _handle_open_app(args: dict[str, Any]) -> dict[str, Any]:
         app_name = str(args.get("app_name", "")).strip()
-        if app_name not in ("Obsidian", "ChatGPT", "Antigravity"):
+        if app_name not in allowed_app_tuple:
             return {"ok": False, "error": f"unsupported_app:{app_name}"}
         return open_app_fn(app_name)
 
@@ -338,22 +346,23 @@ def build_core_registry(
         )
     )
 
+    apps_label = "、".join(allowed_app_tuple)
     reg.register(
         ToolSpec(
             name="open_app",
-            description="打开或切换到 Obsidian、ChatGPT 或 Antigravity。",
+            description=f"打开或切换到已配置的应用：{apps_label}。",
             parameters={
                 "type": "object",
                 "properties": {
                     "app_name": {
                         "type": "string",
-                        "enum": ["Obsidian", "ChatGPT", "Antigravity"],
+                        "enum": list(allowed_app_tuple),
                     }
                 },
                 "required": ["app_name"],
             },
             handler=_handle_open_app,
-            capability_summary="打开 Obsidian、ChatGPT、Antigravity",
+            capability_summary=f"打开 {apps_label}",
             risk_level="write",
             cue_on_success="app_opened",
         )
@@ -460,6 +469,7 @@ class ToolExecutor(ToolRegistry):
         search_notes_fn: Callable[[str, int], dict[str, Any]] | None = None,
         open_url_fn: Callable[[str], dict[str, Any]] | None = None,
         set_volume_fn: Callable[[str, int | None], dict[str, Any]] | None = None,
+        allowed_apps: Iterable[str] | None = None,
     ) -> None:
         super().__init__()
         core = build_core_registry(
@@ -477,5 +487,6 @@ class ToolExecutor(ToolRegistry):
             search_notes_fn=search_notes_fn,
             open_url_fn=open_url_fn,
             set_volume_fn=set_volume_fn,
+            allowed_apps=allowed_apps,
         )
         self._specs = dict(core._specs)

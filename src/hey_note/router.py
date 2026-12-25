@@ -8,8 +8,12 @@ from difflib import SequenceMatcher
 import re
 import subprocess
 import sys
+from typing import TYPE_CHECKING
 
 from .config import DEFAULT_APP_ALIASES
+
+if TYPE_CHECKING:
+    from .commands import CommandTable
 
 _WAKE_PREFIX_RE = re.compile(
     r"^\s*(?:"
@@ -397,7 +401,7 @@ def _match_local_volume(stripped: str, compact: str) -> LocalIntent | None:
 
 @dataclass(frozen=True)
 class LocalIntent:
-    kind: str  # "open_app" | "sleep" | "clear_memory" | "dictate_mode" | "type_text" | "send_now" | "undo_input" | "quick_note" | "quick_note_mode" | "ask_selection" | "get_time" | "set_volume" | "none"
+    kind: str  # "open_app" | "open_url" | "open_folder" | "system_action" | "sleep" | "clear_memory" | "dictate_mode" | "type_text" | "send_now" | "undo_input" | "quick_note" | "quick_note_mode" | "ask_selection" | "get_time" | "set_volume" | "none"
     target: str = ""
     reply_text: str = ""
     auto_send: bool = False
@@ -468,9 +472,15 @@ def extract_open_action(text: str, valid_apps: Iterable[str]) -> tuple[str | Non
 def match_intent(
     text: str,
     app_aliases: dict[str, tuple[str, ...]] | None = None,
+    command_table: CommandTable | None = None,
 ) -> LocalIntent:
     """Classify text into a local fast-path intent (<1ms, 0 API cost)."""
-    aliases = app_aliases if app_aliases is not None else DEFAULT_APP_ALIASES
+    if app_aliases is not None:
+        aliases = app_aliases
+    elif command_table is not None:
+        aliases = command_table.apps
+    else:
+        aliases = DEFAULT_APP_ALIASES
     stripped = strip_leading_fillers(strip_wake_prefix(text))
     if not stripped:
         return LocalIntent(kind="none")
@@ -529,6 +539,24 @@ def match_intent(
     if vol_intent is not None:
         return vol_intent
 
+    # Custom safe system actions from commands.yaml
+    if command_table is not None and command_table.actions and len(compact) <= 14:
+        if not any(w in compact for w in ("怎么", "如何", "为什么", "为啥", "吗", "呢", "不要", "别")):
+            act_candidates: list[tuple[str, str, str]] = []
+            for item in command_table.actions:
+                for alias in item.aliases:
+                    act_candidates.append((alias.lower(), item.action, alias))
+            act_candidates.sort(key=lambda t: len(t[0]), reverse=True)
+            for alias_low, act_id, display in act_candidates:
+                alias_compact = _compact(alias_low)
+                if not alias_compact:
+                    continue
+                if len(alias_compact) <= 3 and alias_compact.isascii():
+                    if re.search(rf"(?<![a-z0-9]){re.escape(alias_low)}(?![a-z0-9])", lower_spaced):
+                        return LocalIntent(kind="system_action", target=act_id, reply_text=display)
+                elif alias_compact in compact:
+                    return LocalIntent(kind="system_action", target=act_id, reply_text=display)
+
     # One-shot quick note into Obsidian ("速记 明天记得买牛奶" / "记一条笔记 ...")
     note_match = _QUICK_NOTE_PREFIX_RE.match(stripped)
     if note_match:
@@ -563,25 +591,34 @@ def match_intent(
     if _SELECTION_REF_RE.search(stripped):
         return LocalIntent(kind="ask_selection", target=stripped)
 
-    # Open app check (exact/substring match first, then fuzzy phonetic fallback)
+    # Open app / URL / folder check (exact/substring match first, then fuzzy ASCII fallback for apps)
     has_open_verb = any(v in compact for v in _OPEN_VERBS)
     if has_open_verb:
-        candidates: list[tuple[str, str]] = []
+        candidates: list[tuple[str, str, str, str]] = []
         for canonical, names in aliases.items():
-            candidates.append((canonical.lower(), canonical))
+            candidates.append((canonical.lower(), "open_app", canonical, canonical))
             for name in names:
-                candidates.append((name.lower(), canonical))
-        candidates.sort(key=lambda pair: len(pair[0]), reverse=True)
+                candidates.append((name.lower(), "open_app", canonical, canonical))
+        if command_table is not None:
+            for item in command_table.urls:
+                candidates.append((item.name.lower(), "open_url", item.url, item.name))
+                for alias in item.aliases:
+                    candidates.append((alias.lower(), "open_url", item.url, item.name))
+            for item in command_table.folders:
+                candidates.append((item.name.lower(), "open_folder", item.path, item.name))
+                for alias in item.aliases:
+                    candidates.append((alias.lower(), "open_folder", item.path, item.name))
+        candidates.sort(key=lambda item: len(item[0]), reverse=True)
 
-        for alias, canonical in candidates:
+        for alias, kind, target, display in candidates:
             alias_compact = _compact(alias)
             if not alias_compact:
                 continue
-            if len(alias_compact) <= 3:
+            if len(alias_compact) <= 3 and alias_compact.isascii():
                 if re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", lower_spaced):
-                    return LocalIntent(kind="open_app", target=canonical)
+                    return LocalIntent(kind=kind, target=target, reply_text=display)
             elif alias_compact in compact:
-                return LocalIntent(kind="open_app", target=canonical)
+                return LocalIntent(kind=kind, target=target, reply_text=display)
 
         tail_match = _OPEN_VERB_TAIL_RE.search(compact)
         if tail_match:
@@ -590,16 +627,18 @@ def match_intent(
             if len(trailing) >= 4 and trailing.isascii():
                 best_ratio = 0.0
                 best_canonical = ""
-                for alias, canonical in candidates:
+                for alias, kind, target, _display in candidates:
+                    if kind != "open_app":
+                        continue
                     alias_compact = _compact(alias)
                     if len(alias_compact) < 4 or not alias_compact.isascii():
                         continue
                     ratio = SequenceMatcher(None, trailing, alias_compact).ratio()
                     if ratio > best_ratio:
                         best_ratio = ratio
-                        best_canonical = canonical
+                        best_canonical = target
                 if best_ratio >= 0.65 and best_canonical:
-                    return LocalIntent(kind="open_app", target=best_canonical)
+                    return LocalIntent(kind="open_app", target=best_canonical, reply_text=best_canonical)
 
     return LocalIntent(kind="none")
 

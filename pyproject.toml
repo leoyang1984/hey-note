@@ -16,6 +16,7 @@ dependencies = [
     "pyobjc-framework-Cocoa>=10.0",
     "pyobjc-framework-Quartz>=10.0",
     "websockets>=14.0",
+    "pyyaml>=6.0",
 ]
 
 [project.scripts]

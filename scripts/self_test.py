@@ -750,6 +750,86 @@ def test_input_undo_guards() -> None:
     print("[PASS] Input undo guards: terminal detection & 4-gate tracker OK")
 
 
+def test_commands_yaml(tmp_dir: Path) -> None:
+    from hey_note.commands import load_command_table
+    from hey_note.tools import build_core_registry
+
+    # 1. Missing file -> default 3 apps, no errors
+    missing = load_command_table(tmp_dir / "no_cmds.yaml", project_root=tmp_dir)
+    assert not missing.errors and missing.source_path is None
+    assert set(("Obsidian", "ChatGPT", "Antigravity")).issubset(missing.apps.keys())
+
+    # 2. Valid YAML mixed with invalid URL and unknown action
+    valid_path = tmp_dir / "commands.yaml"
+    valid_path.write_text(
+        "\n".join(
+            [
+                "apps:",
+                "  WeChat:",
+                "    - 微信",
+                "urls:",
+                "  GitHub:",
+                "    url: https://github.com",
+                "    aliases:",
+                "      - 代码仓库",
+                "  Bad:",
+                "    url: javascript:alert(1)",
+                "folders:",
+                "  下载目录:",
+                "    path: ~/Downloads",
+                "    aliases:",
+                "      - 下载文件夹",
+                "actions:",
+                "  lock_screen:",
+                "    - 锁屏",
+                "  rm_rf:",
+                "    - 删库",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    table = load_command_table(valid_path, project_root=tmp_dir)
+    assert table.source_path == valid_path
+    assert "WeChat" in table.apps and "微信" in table.apps["WeChat"]
+    assert "Obsidian" in table.apps
+    assert len(table.urls) == 1 and table.urls[0].url == "https://github.com"
+    assert len(table.folders) == 1 and table.folders[0].path.endswith("Downloads")
+    assert len(table.actions) == 1 and table.actions[0].action == "lock_screen"
+    assert len(table.errors) == 2
+
+    # Router checks with command_table
+    assert match_intent("打开微信", command_table=table).kind == "open_app"
+    assert match_intent("打开微信", command_table=table).target == "WeChat"
+    assert match_intent("打开 Obsidian", command_table=table).target == "Obsidian"
+    gh = match_intent("打开 GitHub", command_table=table)
+    assert gh.kind == "open_url" and gh.target == "https://github.com"
+    dl = match_intent("打开下载目录", command_table=table)
+    assert dl.kind == "open_folder" and dl.target.endswith("Downloads")
+    ls = match_intent("锁屏", command_table=table)
+    assert ls.kind == "system_action" and ls.target == "lock_screen"
+    assert match_intent("怎么锁屏", command_table=table).kind == "none"
+    assert match_intent("不要锁屏", command_table=table).kind == "none"
+
+    # Dynamic open_app whitelist in ToolRegistry
+    reg = build_core_registry(
+        save_note_fn=lambda _c: {"ok": True},
+        read_notes_fn=lambda: {"ok": True},
+        open_app_fn=lambda a: {"ok": True, "app": a},
+        read_selection_fn=lambda: {"ok": True},
+        allowed_apps=tuple(table.apps.keys()),
+    )
+    assert reg.execute("open_app", '{"app_name":"WeChat"}') == {"ok": True, "app": "WeChat"}
+    open_app_spec = reg.get("open_app")
+    assert open_app_spec is not None and "WeChat" in open_app_spec.parameters["properties"]["app_name"]["enum"]
+
+    # 3. Malformed YAML -> graceful fallback
+    bad_path = tmp_dir / "bad.yaml"
+    bad_path.write_text("apps: [unclosed", encoding="utf-8")
+    bad_table = load_command_table(bad_path, project_root=tmp_dir)
+    assert bad_table.errors and "Obsidian" in bad_table.apps
+    print("[PASS] Commands YAML: loader, validation, router & dynamic open_app whitelist OK")
+
+
 def test_voice_cues(settings: Settings) -> None:
     from hey_note.voice_cues import VOICE_CUES, VoiceCuePlayer
 
@@ -772,6 +852,7 @@ def main() -> int:
     try:
         test_router()
         test_input_undo_guards()
+        test_commands_yaml(tmp_dir)
         test_macos_menubar_symbols()
         test_polish_and_obsidian(tmp_dir)
         test_voice_cues(settings)

@@ -34,6 +34,7 @@ from .app import (
     STATE_THINKING,
 )
 from .autostart import disable_autostart, enable_autostart, is_autostart_enabled
+from .commands import resolve_commands_path
 from .config import PROJECT_ROOT, Settings
 from .hotkeys import GlobalHotkeyManager
 from .hud import FloatingCapsuleHUD
@@ -221,15 +222,10 @@ class HeyNoteMenuBarController(NSObject):
         self.menu.addItem_(self.hotkey_item)
 
         apps_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("快捷打开", None, "")
-        apps_menu = NSMenu.alloc().init()
-        for app_name in self.settings.app_aliases.keys():
-            item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                app_name, "onOpenApp:", ""
-            )
-            item.setTarget_(self)
-            item.setRepresentedObject_(app_name)
-            apps_menu.addItem_(item)
-        apps_root.setSubmenu_(apps_menu)
+        self.apps_menu = NSMenu.alloc().init()
+        self._apps_menu_names: tuple[str, ...] = ()
+        self._rebuild_apps_menu(tuple(self.settings.app_aliases.keys()))
+        apps_root.setSubmenu_(self.apps_menu)
         self.menu.addItem_(apps_root)
 
         self.open_inbox_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
@@ -238,6 +234,12 @@ class HeyNoteMenuBarController(NSObject):
         self.open_inbox_item.setTarget_(self)
         self.menu.addItem_(self.open_inbox_item)
 
+        self.edit_commands_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "编辑指令表（commands.yaml）", "onEditCommands:", ""
+        )
+        self.edit_commands_item.setTarget_(self)
+        self.menu.addItem_(self.edit_commands_item)
+
         self.edit_memory_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
             "编辑个人记忆（memory.md）", "onEditMemory:", ""
         )
@@ -245,7 +247,7 @@ class HeyNoteMenuBarController(NSObject):
         self.menu.addItem_(self.edit_memory_item)
 
         self.reload_tools_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "重载配置（工具与个人记忆）", "onReloadTools:", ""
+            "重载配置（指令表 / 工具 / 记忆）", "onReloadTools:", ""
         )
         self.reload_tools_item.setTarget_(self)
         self.menu.addItem_(self.reload_tools_item)
@@ -370,9 +372,24 @@ class HeyNoteMenuBarController(NSObject):
         if self.hud is not None:
             self.hud.show_toast(text)
 
+    def _rebuild_apps_menu(self, app_names: tuple[str, ...]) -> None:
+        if app_names == self._apps_menu_names:
+            return
+        self.apps_menu.removeAllItems()
+        for app_name in app_names:
+            item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                app_name, "onOpenApp:", ""
+            )
+            item.setTarget_(self)
+            item.setRepresentedObject_(app_name)
+            self.apps_menu.addItem_(item)
+        self._apps_menu_names = app_names
+
     def _refresh_system_items(self) -> None:
         if self.status_item is None:
             return
+        if self.daemon is not None:
+            self._rebuild_apps_menu(tuple(self.daemon.command_table.apps.keys()))
         trusted = is_accessibility_trusted()
         if trusted:
             if self.hotkeys is not None:
@@ -474,6 +491,28 @@ class HeyNoteMenuBarController(NSObject):
             self._update_activity_ui(f"已打开 {target_path.name}")
         except OSError as exc:
             self._update_activity_ui(f"打开速记文件失败: {exc}")
+
+    def onEditCommands_(self, sender) -> None:
+        cmd_path = resolve_commands_path(
+            configured_path=self.settings.commands_path,
+            project_root=PROJECT_ROOT,
+        )
+        try:
+            cmd_path.parent.mkdir(parents=True, exist_ok=True)
+            if not cmd_path.exists():
+                example_path = PROJECT_ROOT / "commands.example.yaml"
+                if example_path.is_file():
+                    cmd_path.write_text(example_path.read_text(encoding="utf-8"), encoding="utf-8")
+                else:
+                    cmd_path.write_text("apps: {}\nurls: {}\nfolders: {}\nactions: {}\n", encoding="utf-8")
+            subprocess.Popen(
+                ["open", str(cmd_path)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self._update_activity_ui(f"已打开 {cmd_path.name}")
+        except OSError as exc:
+            self._update_activity_ui(f"打开指令表失败: {exc}")
 
     def onEditMemory_(self, sender) -> None:
         mem_path = resolve_memory_path(
