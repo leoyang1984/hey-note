@@ -16,6 +16,11 @@ DEFAULT_STT_DIR_NAME = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
 DEFAULT_DOUBAO_BASE_URL = "https://voice.cn-beijing.volces.com"
 DEFAULT_DOUBAO_MODEL_ID = "doubao-seed-tts-3.0"
 DEFAULT_DOUBAO_VOICE = "multi_female_xiaohe_taiwan_v3_uranus_bigtts"
+VOICE_PRESETS: tuple[tuple[str, str], ...] = (
+    ("小何 3.0（台湾）", "multi_female_xiaohe_taiwan_v3_uranus_bigtts"),
+    ("玲玲 3.0", "multi_female_lingling_v3_uranus_bigtts"),
+    ("女声 3.0（jiaochuannv）", "multi_female_jiaochuannv_v3_uranus_bigtts"),
+)
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 DEFAULT_DEEPSEEK_MODEL = "deepseek-flash"
 
@@ -70,6 +75,54 @@ def load_dotenv(path: Path = ENV_FILE) -> None:
             value = value[1:-1]
         if key and key not in os.environ:
             os.environ[key] = value
+
+
+def set_dotenv_value(key: str, value: str, path: Path = ENV_FILE) -> bool:
+    """Safely update or append KEY=VALUE in a .env file without touching other lines."""
+    clean_key = key.strip()
+    clean_val = value.strip()
+    if not clean_key:
+        return False
+    lines: list[str] = []
+    if path.is_file():
+        lines = path.read_text(encoding="utf-8").splitlines()
+    replaced = False
+    new_lines: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            existing_key = stripped.split("=", 1)[0].strip()
+            if existing_key == clean_key:
+                new_lines.append(f"{clean_key}={clean_val}")
+                replaced = True
+                continue
+        new_lines.append(line)
+    if not replaced:
+        new_lines.append(f"{clean_key}={clean_val}")
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    tmp_path.replace(path)
+    os.environ[clean_key] = clean_val
+    return True
+
+
+def discover_voice_options(
+    current_voice: str,
+    project_root: Path = PROJECT_ROOT,
+) -> list[tuple[str, str]]:
+    """Return selectable (label, voice_id) pairs combining presets, cached folders, and current voice."""
+    options: list[tuple[str, str]] = list(VOICE_PRESETS)
+    seen = {voice_id for _label, voice_id in options}
+    cache_root = project_root / "assets" / "voice_cache"
+    if cache_root.is_dir():
+        for entry in sorted(cache_root.iterdir()):
+            if entry.is_dir() and not entry.name.startswith(".") and entry.name not in seen:
+                options.append((entry.name, entry.name))
+                seen.add(entry.name)
+    cur = current_voice.strip()
+    if cur and cur not in seen:
+        options.append((cur, cur))
+    return options
 
 
 def is_placeholder(value: str) -> bool:

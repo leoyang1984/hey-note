@@ -146,6 +146,22 @@ class DoubaoStreamingTTS:
             trust_env=False,
         )
 
+    @property
+    def voice(self) -> str:
+        return self._voice
+
+    def set_voice(self, voice: str) -> None:
+        cleaned = voice.strip()
+        if not cleaned or cleaned == self._voice:
+            return
+        self._voice = cleaned
+        encoded_voice = urllib.parse.quote(self._voice, safe="")
+        self._endpoint = f"{self._base_url}/api/v3/text-to-speech/{encoded_voice}/streaming"
+        ws_base = (
+            self._base_url.replace("https://", "wss://").replace("http://", "ws://")
+        )
+        self._ws_url = f"{ws_base}/api/v3/text-to-speech/{encoded_voice}/streaming-input"
+
     def close(self) -> None:
         self._client.close()
 

@@ -867,6 +867,44 @@ def test_ready_tone() -> None:
     print(f"[PASS] ReadyTone: {dur*1000:.0f}ms soft rising chime (peak={peak}/32767) OK")
 
 
+def test_voice_switching(tmp_dir: Path) -> None:
+    from hey_note.config import VOICE_PRESETS, discover_voice_options, set_dotenv_value
+    from hey_note.tts import DoubaoStreamingTTS
+
+    env_file = tmp_dir / ".env"
+    env_file.write_text("# comment\nFOO=bar\nDOUBAO_SPEECH_VOICE=old_voice\n", encoding="utf-8")
+    assert set_dotenv_value("DOUBAO_SPEECH_VOICE", "new_voice", env_file) is True
+    content = env_file.read_text(encoding="utf-8")
+    assert "# comment" in content and "FOO=bar" in content and "DOUBAO_SPEECH_VOICE=new_voice" in content
+    assert "old_voice" not in content
+    assert set_dotenv_value("EXTRA_KEY", "val", env_file) is True
+    assert "EXTRA_KEY=val" in env_file.read_text(encoding="utf-8")
+
+    # Cache folder discovery preserves presets + custom cached voice dirs
+    extra_dir = tmp_dir / "assets" / "voice_cache" / "custom_voice_v3"
+    extra_dir.mkdir(parents=True, exist_ok=True)
+    opts = discover_voice_options("custom_voice_v3", project_root=tmp_dir)
+    ids = [vid for _lbl, vid in opts]
+    for _lbl, preset_id in VOICE_PRESETS:
+        assert preset_id in ids
+    assert "custom_voice_v3" in ids
+
+    tts = DoubaoStreamingTTS(
+        api_key="dummy",
+        base_url="https://voice.cn-beijing.volces.com",
+        model_id="doubao-seed-tts-3.0",
+        voice="multi_female_xiaohe_taiwan_v3_uranus_bigtts",
+    )
+    try:
+        tts.set_voice("multi_female_lingling_v3_uranus_bigtts")
+        assert tts.voice == "multi_female_lingling_v3_uranus_bigtts"
+        assert "multi_female_lingling_v3_uranus_bigtts" in tts._endpoint
+        assert "multi_female_lingling_v3_uranus_bigtts" in tts._ws_url
+    finally:
+        tts.close()
+    print("[PASS] Voice switching: .env update, option discovery & hot TTS endpoint swap OK")
+
+
 def test_voice_cues(settings: Settings) -> None:
     from hey_note.voice_cues import VOICE_CUES, VoiceCuePlayer
 
@@ -891,6 +929,7 @@ def main() -> int:
         test_input_undo_guards()
         test_commands_yaml(tmp_dir)
         test_ready_tone()
+        test_voice_switching(tmp_dir)
         test_macos_menubar_symbols()
         test_polish_and_obsidian(tmp_dir)
         test_voice_cues(settings)

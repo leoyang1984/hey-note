@@ -133,7 +133,7 @@ hey-note/
 | `⌥ Space` (global hotkey) | Wake/listen, interrupt current reply, or cancel active listening |
 | `⌥ D` (global hotkey) | Start long voice dictation into the focused input immediately |
 
-Menu bar actions include **显示悬浮小胶囊**, **免唤醒直插话（硬件 AEC）**, **语音输入自动润色（DeepSeek）**, **开麦提示音**, **语音速记到 Obsidian**, **打开速记文件**, **编辑指令表（commands.yaml）**, **编辑个人记忆（memory.md）**, **重载配置（指令表 / 工具 / 记忆）**, and **开机自动启动** (macOS LaunchAgent).
+Menu bar actions include **显示悬浮小胶囊**, **免唤醒直插话（硬件 AEC）**, **语音输入自动润色（DeepSeek）**, **开麦提示音**, **切换音色**, **语音速记到 Obsidian**, **打开速记文件**, **编辑指令表（commands.yaml）**, **编辑个人记忆（memory.md）**, **重载配置（指令表 / 工具 / 记忆）**, and **开机自动启动** (macOS LaunchAgent).
 
 ## Extensions, Command Table & MCP
 

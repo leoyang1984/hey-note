@@ -35,7 +35,7 @@ from .app import (
 )
 from .autostart import disable_autostart, enable_autostart, is_autostart_enabled
 from .commands import resolve_commands_path
-from .config import PROJECT_ROOT, Settings
+from .config import PROJECT_ROOT, Settings, discover_voice_options
 from .hotkeys import GlobalHotkeyManager
 from .hud import FloatingCapsuleHUD
 from .input_injector import is_accessibility_trusted, open_accessibility_settings
@@ -218,6 +218,13 @@ class HeyNoteMenuBarController(NSObject):
         )
         self.menu.addItem_(self.ready_tone_item)
 
+        voice_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("切换音色", None, "")
+        self.voice_menu = NSMenu.alloc().init()
+        self._voice_menu_state: tuple[tuple[tuple[str, str], ...], str] = ((), "")
+        self._rebuild_voice_menu(self.settings.doubao_voice)
+        voice_root.setSubmenu_(self.voice_menu)
+        self.menu.addItem_(voice_root)
+
         self.autostart_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
             "开机自动启动", "onToggleAutostart:", ""
         )
@@ -394,11 +401,30 @@ class HeyNoteMenuBarController(NSObject):
             self.apps_menu.addItem_(item)
         self._apps_menu_names = app_names
 
+    def _rebuild_voice_menu(self, active_voice: str) -> None:
+        options = tuple(discover_voice_options(active_voice, PROJECT_ROOT))
+        new_state = (options, active_voice)
+        if new_state == self._voice_menu_state:
+            return
+        self.voice_menu.removeAllItems()
+        for label, voice_id in options:
+            item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                label, "onSelectVoice:", ""
+            )
+            item.setTarget_(self)
+            item.setState_(NSOnState if voice_id == active_voice else NSOffState)
+            item.setRepresentedObject_((voice_id, label))
+            self.voice_menu.addItem_(item)
+        self._voice_menu_state = new_state
+
     def _refresh_system_items(self) -> None:
         if self.status_item is None:
             return
         if self.daemon is not None:
             self._rebuild_apps_menu(tuple(self.daemon.command_table.apps.keys()))
+            self._rebuild_voice_menu(self.daemon.current_voice)
+        else:
+            self._rebuild_voice_menu(self.settings.doubao_voice)
         trusted = is_accessibility_trusted()
         if trusted:
             if self.hotkeys is not None:
@@ -498,6 +524,17 @@ class HeyNoteMenuBarController(NSObject):
         new_enabled = not self.daemon.ready_tone_enabled
         self.daemon.set_ready_tone(new_enabled)
         self.ready_tone_item.setState_(NSOnState if new_enabled else NSOffState)
+
+    def onSelectVoice_(self, sender) -> None:
+        payload = sender.representedObject()
+        if not payload or self.daemon is None:
+            return
+        voice_id, label = str(payload[0]), str(payload[1])
+        threading.Thread(
+            target=self.daemon.set_voice,
+            args=(voice_id, label, True),
+            daemon=True,
+        ).start()
 
     def onOpenInbox_(self, sender) -> None:
         target_path, _ = resolve_note_path(self.settings.obsidian_inbox_path)

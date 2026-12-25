@@ -14,7 +14,7 @@ import numpy as np
 from .agent import ConversationEngine, _wants_deep_thinking
 from .audio_bridge import BaseAudioIO, create_audio_io
 from .commands import load_command_table
-from .config import Settings
+from .config import Settings, set_dotenv_value
 from .extensions import ExtensionLoadReport, load_extensions_into_registry
 from .input_injector import (
     LastInjectionTracker,
@@ -96,6 +96,7 @@ class HeyNoteDaemon:
         self.direct_barge_in_enabled = True
         self.dictation_polish_enabled = settings.dictation_polish_enabled
         self.ready_tone_enabled = settings.ready_tone_enabled
+        self.current_voice = settings.doubao_voice
         self.followup_mode = False
         self.last_injection = LastInjectionTracker()
         self._turn_id = 0
@@ -1539,6 +1540,45 @@ class HeyNoteDaemon:
         self._emit_activity(msg)
         self._emit_toast(msg)
 
+    def set_voice(self, voice: str, label: str = "", persist: bool = True) -> None:
+        cleaned = voice.strip()
+        if not cleaned or cleaned == self.current_voice:
+            return
+        self.current_voice = cleaned
+        if self.tts is not None:
+            self.tts.set_voice(cleaned)
+            self._discard_bidi_ws()
+            self._prewarm_bidi_ws()
+        new_cues = VoiceCuePlayer(
+            voice=cleaned,
+            project_root=self.settings.project_root,
+            sample_rate=self.settings.tts_sample_rate,
+        )
+        self.cues = new_cues
+        if self.tts is not None and new_cues.cached_count() < len(VOICE_CUES):
+            threading.Thread(
+                target=new_cues.ensure_cached,
+                args=(self.tts,),
+                daemon=True,
+            ).start()
+        if persist:
+            try:
+                set_dotenv_value(
+                    "DOUBAO_SPEECH_VOICE",
+                    cleaned,
+                    self.settings.project_root / ".env",
+                )
+            except OSError as exc:
+                print(f"[Voice] 写入 .env 失败: {exc}", flush=True)
+        display = label or cleaned
+        print(
+            f"[Voice] 已切换音色: {cleaned} (缓存 {new_cues.cached_count()}/{len(VOICE_CUES)})",
+            flush=True,
+        )
+        self._emit_activity(f"已切换音色：{display}")
+        self._emit_toast(f"音色：{display}")
+        play_done()
+
     def _begin_cue_turn(self, cue_key: str, next_mode: str) -> None:
         turn_id = self._next_turn_id()
         self.worker_thread = threading.Thread(
@@ -1683,7 +1723,7 @@ class HeyNoteDaemon:
 
         print("=" * 56)
         print('Hey Note 已启动（说 "你好露西" 或按 ⌥ Space 唤醒；⌥ D 语音输入）')
-        print(f"  音色: {self.settings.doubao_voice} ({'已就绪' if self.tts else '未配置'})")
+        print(f"  音色: {self.current_voice} ({'已就绪' if self.tts else '未配置'})")
         tts_mode = "双向 WebSocket 增量流式" if self.settings.doubao_use_websocket else "HTTP 原生 PCM 流式"
         print(f"  语音传输: {tts_mode}")
         aec_mode = (
