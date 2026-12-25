@@ -17,11 +17,17 @@ import Foundation
 
 let stdoutLock = NSLock()
 let stateLock = NSLock()
+let engineLock = NSLock()
+let lifecycleQueue = DispatchQueue(label: "com.local.heynote.audiobridge.lifecycle")
 
 var pendingBuffers: Int = 0
 var endOfTurn: Bool = false
 var stopGeneration: UInt64 = 0
 var isRunning: Bool = true
+var pendingReconfigWork: DispatchWorkItem?
+var restartTimestamps: [TimeInterval] = []
+var tapInstalled: Bool = false
+var playerConnected: Bool = false
 
 func writeAll(_ fd: Int32, _ ptr: UnsafeRawPointer, _ count: Int) {
     var written = 0
@@ -80,6 +86,18 @@ func readExact(_ fd: Int32, _ count: Int) -> [UInt8]? {
     return buf
 }
 
+enum BridgeError: Error, CustomStringConvertible {
+    case invalidInputFormat(String)
+    case converterInitFailed(String)
+
+    var description: String {
+        switch self {
+        case .invalidInputFormat(let s): return "invalid input format: \(s)"
+        case .converterInitFailed(let s): return "failed to initialize AVAudioConverter: \(s)"
+        }
+    }
+}
+
 let engine = AVAudioEngine()
 let inputNode = engine.inputNode
 let player = AVAudioPlayerNode()
@@ -92,122 +110,210 @@ guard let playFormat = AVAudioFormat(
     sampleRate: 24000,
     channels: 1,
     interleaved: false
-) else {
-    fputs("[AudioBridge] Failed to create playFormat\n", stderr)
-    exit(1)
-}
-engine.connect(player, to: engine.mainMixerNode, format: playFormat)
-
-var aecEnabled = false
-do {
-    try inputNode.setVoiceProcessingEnabled(true)
-    aecEnabled = inputNode.isVoiceProcessingEnabled
-} catch {
-    fputs("[AudioBridge] setVoiceProcessingEnabled failed: \(error)\n", stderr)
-    exit(2)
-}
-
-let inFmt = inputNode.outputFormat(forBus: 0)
-guard let monoInFmt = AVAudioFormat(
-    commonFormat: .pcmFormatFloat32,
-    sampleRate: inFmt.sampleRate,
-    channels: 1,
-    interleaved: false
 ),
 let targetFmt = AVAudioFormat(
     commonFormat: .pcmFormatFloat32,
     sampleRate: 16000,
     channels: 1,
     interleaved: false
-),
-let converter = AVAudioConverter(from: monoInFmt, to: targetFmt) else {
-    fputs("[AudioBridge] Failed to initialize AVAudioConverter from \(inFmt)\n", stderr)
-    exit(3)
+) else {
+    fputs("[AudioBridge] Failed to create audio formats\n", stderr)
+    exit(1)
 }
 
-var micAccumulator = [Float]()
-micAccumulator.reserveCapacity(3200)
 let chunkSamples = 1600
 
-inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
-    let frameCount = buffer.frameLength
-    if frameCount == 0 { return }
-    guard let srcCh = buffer.floatChannelData?[0] else { return }
-    guard let monoBuf = AVAudioPCMBuffer(pcmFormat: monoInFmt, frameCapacity: frameCount) else { return }
-    monoBuf.frameLength = frameCount
-    if let dstCh = monoBuf.floatChannelData?[0] {
-        memcpy(dstCh, srcCh, Int(frameCount) * MemoryLayout<Float>.size)
-    }
+func startAudioPipeline(isRestart: Bool) throws -> (Bool, Int, Int) {
+    var shouldEmitDone = false
+    let aecEnabled: Bool
+    let sampleRate: Int
+    let channelCount: Int
 
-    let ratio = 16000.0 / inFmt.sampleRate
-    let outCap = AVAudioFrameCount(max(1, Int(ceil(Double(frameCount) * ratio)) + 16))
-    guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: outCap) else { return }
-
-    var didProvide = false
-    var convError: NSError?
-    let status = converter.convert(to: outBuf, error: &convError) { _, outStatus in
-        if didProvide {
-            outStatus.pointee = .noDataNow
-            return nil
+    engineLock.lock()
+    defer {
+        engineLock.unlock()
+        if shouldEmitDone {
+            sendPacket(type: 0x44, payload: nil, length: 0)
         }
-        didProvide = true
-        outStatus.pointee = .haveData
-        return monoBuf
     }
-    if status == .error || convError != nil {
-        return
+
+    if isRestart {
+        player.stop()
+        if tapInstalled {
+            inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+        engine.stop()
+
+        stateLock.lock()
+        stopGeneration &+= 1
+        pendingBuffers = 0
+        if endOfTurn {
+            endOfTurn = false
+            shouldEmitDone = true
+        }
+        stateLock.unlock()
     }
-    let outFrames = Int(outBuf.frameLength)
-    if outFrames > 0, let outCh = outBuf.floatChannelData?[0] {
-        micAccumulator.append(contentsOf: UnsafeBufferPointer(start: outCh, count: outFrames))
-        while micAccumulator.count >= chunkSamples {
-            let slice = Array(micAccumulator.prefix(chunkSamples))
-            micAccumulator.removeFirst(chunkSamples)
-            slice.withUnsafeBytes { raw in
-                sendPacket(type: 0x4D, payload: raw.baseAddress, length: raw.count)
+
+    if !playerConnected {
+        engine.connect(player, to: engine.mainMixerNode, format: playFormat)
+        playerConnected = true
+    }
+
+    if !inputNode.isVoiceProcessingEnabled {
+        try inputNode.setVoiceProcessingEnabled(true)
+    }
+    aecEnabled = inputNode.isVoiceProcessingEnabled
+
+    let inFmt = inputNode.outputFormat(forBus: 0)
+    guard inFmt.sampleRate > 0, inFmt.channelCount > 0 else {
+        throw BridgeError.invalidInputFormat("\(inFmt)")
+    }
+    guard let monoInFmt = AVAudioFormat(
+        commonFormat: .pcmFormatFloat32,
+        sampleRate: inFmt.sampleRate,
+        channels: 1,
+        interleaved: false
+    ),
+    let converter = AVAudioConverter(from: monoInFmt, to: targetFmt) else {
+        throw BridgeError.converterInitFailed("\(inFmt)")
+    }
+
+    // Fresh accumulator per tap instance (no shared mutable state across restarts)
+    var localMicAcc = [Float]()
+    localMicAcc.reserveCapacity(3200)
+    let localSampleRate = inFmt.sampleRate
+
+    inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
+        let frameCount = buffer.frameLength
+        if frameCount == 0 { return }
+        guard let srcCh = buffer.floatChannelData?[0] else { return }
+        guard let monoBuf = AVAudioPCMBuffer(pcmFormat: monoInFmt, frameCapacity: frameCount) else { return }
+        monoBuf.frameLength = frameCount
+        if let dstCh = monoBuf.floatChannelData?[0] {
+            memcpy(dstCh, srcCh, Int(frameCount) * MemoryLayout<Float>.size)
+        }
+
+        let ratio = 16000.0 / localSampleRate
+        let outCap = AVAudioFrameCount(max(1, Int(ceil(Double(frameCount) * ratio)) + 16))
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: outCap) else { return }
+
+        var didProvide = false
+        var convError: NSError?
+        let status = converter.convert(to: outBuf, error: &convError) { _, outStatus in
+            if didProvide {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            didProvide = true
+            outStatus.pointee = .haveData
+            return monoBuf
+        }
+        if status == .error || convError != nil {
+            return
+        }
+        let outFrames = Int(outBuf.frameLength)
+        if outFrames > 0, let outCh = outBuf.floatChannelData?[0] {
+            localMicAcc.append(contentsOf: UnsafeBufferPointer(start: outCh, count: outFrames))
+            while localMicAcc.count >= chunkSamples {
+                let slice = Array(localMicAcc.prefix(chunkSamples))
+                localMicAcc.removeFirst(chunkSamples)
+                slice.withUnsafeBytes { raw in
+                    sendPacket(type: 0x4D, payload: raw.baseAddress, length: raw.count)
+                }
             }
         }
+    }
+    tapInstalled = true
+
+    engine.prepare()
+    try engine.start()
+    engine.mainMixerNode.outputVolume = 1.0
+    player.play()
+
+    sampleRate = Int(inFmt.sampleRate)
+    channelCount = Int(inFmt.channelCount)
+    return (aecEnabled, sampleRate, channelCount)
+}
+
+func requestStopAndExit(_ code: Int32? = nil) {
+    isRunning = false
+    if let code = code {
+        fputs("[AudioBridge] exiting with code \(code)\n", stderr)
+    }
+    CFRunLoopStop(CFRunLoopGetMain())
+}
+
+// Handle CoreAudio VPIO aggregate reconfiguration in-process instead of exiting.
+// On macOS with USB mono mic + stereo speaker, AVAudioEngine fires
+// .AVAudioEngineConfigurationChange right after VoiceProcessingIO starts (in_ch: 1 -> 3).
+let configObserver = NotificationCenter.default.addObserver(
+    forName: .AVAudioEngineConfigurationChange,
+    object: engine,
+    queue: nil
+) { _ in
+    lifecycleQueue.async {
+        guard isRunning else { return }
+        pendingReconfigWork?.cancel()
+        let work = DispatchWorkItem {
+            guard isRunning else { return }
+            let now = Date().timeIntervalSince1970
+            restartTimestamps = restartTimestamps.filter { now - $0 <= 15.0 }
+            if restartTimestamps.count >= 6 {
+                sendLog("config_change_loop_exit")
+                requestStopAndExit(nil)
+                return
+            }
+            restartTimestamps.append(now)
+            sendLog("config_changed_restarting")
+
+            var lastErr: Error?
+            for attempt in 1...2 {
+                guard isRunning else { return }
+                do {
+                    let (aec, sr, ch) = try startAudioPipeline(isRestart: true)
+                    sendLog("restarted aec_enabled=\(aec) in_sr=\(sr) in_ch=\(ch)")
+                    return
+                } catch {
+                    lastErr = error
+                    if attempt == 1 {
+                        Thread.sleep(forTimeInterval: 0.25)
+                    }
+                }
+            }
+            if let err = lastErr {
+                fputs("[AudioBridge] Reconfigure failed: \(err)\n", stderr)
+            }
+            requestStopAndExit(nil)
+        }
+        pendingReconfigWork = work
+        lifecycleQueue.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 }
 
 do {
-    engine.prepare()
-    try engine.start()
-    player.play()
+    let (aec, sr, ch) = try startAudioPipeline(isRestart: false)
+    sendLog("aec_enabled=\(aec) in_sr=\(sr) in_ch=\(ch)")
+    sendPacket(type: 0x52, payload: nil, length: 0)
 } catch {
     fputs("[AudioBridge] AVAudioEngine start failed: \(error)\n", stderr)
+    NotificationCenter.default.removeObserver(configObserver)
     exit(4)
 }
-
-sendLog("aec_enabled=\(aecEnabled) in_sr=\(Int(inFmt.sampleRate)) in_ch=\(inFmt.channelCount)")
-sendPacket(type: 0x52, payload: nil, length: 0)
 
 // Clean SIGTERM/SIGINT shutdown so CoreAudio releases VoiceProcessingIO promptly
 signal(SIGTERM, SIG_IGN)
 signal(SIGINT, SIG_IGN)
 let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
 termSource.setEventHandler {
-    isRunning = false
-    CFRunLoopStop(CFRunLoopGetMain())
+    requestStopAndExit(nil)
 }
 termSource.resume()
 let intSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
 intSource.setEventHandler {
-    isRunning = false
-    CFRunLoopStop(CFRunLoopGetMain())
+    requestStopAndExit(nil)
 }
 intSource.resume()
-
-// Restart cleanly via Python watchdog when audio device configuration changes
-let configObserver = NotificationCenter.default.addObserver(
-    forName: .AVAudioEngineConfigurationChange,
-    object: engine,
-    queue: nil
-) { _ in
-    sendLog("config_changed")
-    isRunning = false
-    CFRunLoopStop(CFRunLoopGetMain())
-}
 
 let cmdThread = Thread {
     while isRunning {
@@ -244,6 +350,11 @@ let cmdThread = Thread {
                 }
             }
 
+            engineLock.lock()
+            guard engine.isRunning else {
+                engineLock.unlock()
+                continue
+            }
             stateLock.lock()
             let gen = stopGeneration
             pendingBuffers += 1
@@ -267,6 +378,7 @@ let cmdThread = Thread {
                     sendPacket(type: 0x44, payload: nil, length: 0)
                 }
             }
+            engineLock.unlock()
 
         case 0x45: // 'E' - end of turn
             var emitDone = false
@@ -290,12 +402,20 @@ let cmdThread = Thread {
             stateLock.unlock()
 
             for step in 1...5 {
-                engine.mainMixerNode.outputVolume = Float(5 - step) / 5.0
+                engineLock.lock()
+                if engine.isRunning {
+                    engine.mainMixerNode.outputVolume = Float(5 - step) / 5.0
+                }
+                engineLock.unlock()
                 Thread.sleep(forTimeInterval: 0.005)
             }
-            player.stop()
-            engine.mainMixerNode.outputVolume = 1.0
-            player.play()
+            engineLock.lock()
+            if engine.isRunning {
+                player.stop()
+                engine.mainMixerNode.outputVolume = 1.0
+                player.play()
+            }
+            engineLock.unlock()
             sendPacket(type: 0x44, payload: nil, length: 0)
 
         case 0x51: // 'Q' - quit
@@ -311,9 +431,19 @@ cmdThread.start()
 
 CFRunLoopRun()
 
+isRunning = false
+lifecycleQueue.sync {
+    pendingReconfigWork?.cancel()
+    pendingReconfigWork = nil
+}
 NotificationCenter.default.removeObserver(configObserver)
 termSource.cancel()
 intSource.cancel()
+engineLock.lock()
 player.stop()
-inputNode.removeTap(onBus: 0)
+if tapInstalled {
+    inputNode.removeTap(onBus: 0)
+    tapInstalled = false
+}
 engine.stop()
+engineLock.unlock()

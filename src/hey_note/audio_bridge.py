@@ -28,14 +28,24 @@ _CMD_QUIT = ord("Q")
 
 
 def find_audio_bridge_binary(project_root: Path = PROJECT_ROOT) -> Path | None:
-    """Prefer the bridge signed inside HeyNote.app so TCC attributes mic access cleanly."""
-    candidates = [
-        project_root / "HeyNote.app" / "Contents" / "MacOS" / "HeyNoteAudioBridge",
-        project_root / "bin" / "HeyNoteAudioBridge",
-    ]
-    for path in candidates:
-        if path.is_file():
-            return path
+    """Prefer the newer bridge binary (allows updating bin/ without re-signing HeyNote.app).
+    When timestamps match, prefer the copy signed inside HeyNote.app.
+    """
+    bundled = project_root / "HeyNote.app" / "Contents" / "MacOS" / "HeyNoteAudioBridge"
+    external = project_root / "bin" / "HeyNoteAudioBridge"
+    has_bundled = bundled.is_file()
+    has_external = external.is_file()
+    if has_bundled and has_external:
+        try:
+            if external.stat().st_mtime > bundled.stat().st_mtime:
+                return external
+        except OSError:
+            pass
+        return bundled
+    if has_bundled:
+        return bundled
+    if has_external:
+        return external
     return None
 
 
@@ -185,11 +195,20 @@ class AECAudioBridge(BaseAudioIO):
             self.close()
             raise RuntimeError(f"AECAudioBridge failed to start: {detail}")
 
-        # Verify actual mic PCM callbacks are flowing before accepting this bridge
-        if not self._first_mic_event.wait(timeout=2.0):
-            detail = self._last_error or "AEC bridge ready but no mic audio frames received"
-            self.close()
-            raise RuntimeError(f"AECAudioBridge mic stream stalled: {detail}")
+        # Verify actual mic PCM callbacks are flowing before accepting this bridge.
+        # Allow 3.5s so an in-process VoiceProcessingIO config_changed restart completes cleanly.
+        deadline = time.monotonic() + 3.5
+        while not self._first_mic_event.is_set():
+            if self._proc is None or self._proc.poll() is not None:
+                detail = self._last_error or "AEC bridge exited before delivering mic audio frames"
+                self.close()
+                raise RuntimeError(f"AECAudioBridge mic stream stalled: {detail}")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                detail = self._last_error or "AEC bridge ready but no mic audio frames received"
+                self.close()
+                raise RuntimeError(f"AECAudioBridge mic stream stalled: {detail}")
+            self._first_mic_event.wait(timeout=min(0.1, remaining))
 
     def is_stalled(self, max_idle_sec: float = 3.5) -> bool:
         proc = self._proc
