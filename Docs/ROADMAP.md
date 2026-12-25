@@ -18,7 +18,7 @@
 - [x] 本地 `SenseVoice-small int8` 语音识别（M1 实测约 `40–90 ms`）
 - [x] 本地零延迟快路由：`Obsidian` / `ChatGPT` / `Antigravity` 启动、查时间、调音量/静音、一句话速记/输入、`退出`/休眠秒回待机（带误触发防护）
 - [x] `DeepSeek deepseek-flash` 直连流式对话（默认关思考极速模式，支持 `认真想想/深度思考` 按需开启思考）+ 安全截断记忆
-- [x] `Doubao Seed-TTS 3.0` 双向 WebSocket 增量流式播放（追问预热 + 6 字首块流式 + HTTP PCM / macOS `say` 自动回退）+ **10 条本地预缓存小何 3.0 PCM 提示音**（`<30ms`、0 token）
+- [x] `Doubao Seed-TTS 3.0` 双向 WebSocket 增量流式播放（追问预热 + 6 字首块流式 + HTTP PCM / macOS `say` 自动回退）+ **10 条本地预缓存小何 3.0 PCM 提示音**（`<30ms`、0 token）+ 轻柔合成开麦提示音（`READY_TONE_ENABLED` + 菜单栏开关，盲操听音开口）
 - [x] macOS 硬件级回声消除 AEC（`AVAudioEngine` `VoiceProcessingIO` Swift 桥接）+ `0.8s` Pre-roll 免唤醒词直接插话打断 + `3.5s` 卡死看门狗
 - [x] macOS 顶部菜单栏常驻应用（`HeyNote.app`）+ 7 态 SF Symbol 图标 + 非激活悬浮小胶囊 HUD
 - [x] 无痕剪贴板语音输入与发送（支持 `输入 ... 然后发出去`、`语音输入` 长听写、`发送`、物理修饰键释放等待、确定性防误发送护栏及 `Return` / `⌘+Return` 切换）

@@ -830,6 +830,43 @@ def test_commands_yaml(tmp_dir: Path) -> None:
     print("[PASS] Commands YAML: loader, validation, router & dynamic open_app whitelist OK")
 
 
+def test_ready_tone() -> None:
+    from hey_note.sounds import play_ready_tone, synthesize_ready_tone_pcm
+
+    sr = 24000
+    pcm = synthesize_ready_tone_pcm(sr)
+    assert len(pcm) % 2 == 0
+    samples = np.frombuffer(pcm, dtype="<i2")
+    dur = samples.size / sr
+    assert 0.09 <= dur <= 0.14, f"Unexpected ready tone duration: {dur:.3f}s"
+    peak = int(np.max(np.abs(samples)))
+    assert 1000 < peak <= int(0.25 * 32767), f"Unexpected ready tone peak: {peak}"
+    tail_samples = int(sr * 0.020)
+    assert np.all(samples[-tail_samples:] == 0), "Expected trailing silence in ready tone PCM"
+
+    calls: list[str] = []
+
+    class _DummyAudioIO:
+        def begin_tts_playback(self) -> None:
+            calls.append("begin")
+
+        def write_tts_pcm(self, data: bytes) -> None:
+            assert data == pcm
+            calls.append("write")
+
+        def finish_tts_playback(self, _ev) -> bool:
+            calls.append("finish")
+            return False
+
+        def stop_tts_playback(self) -> None:
+            calls.append("stop")
+
+    assert play_ready_tone(_DummyAudioIO(), sample_rate=sr) is False
+    assert calls == ["begin", "write", "finish"]
+    assert play_ready_tone(None, sample_rate=sr) is False
+    print(f"[PASS] ReadyTone: {dur*1000:.0f}ms soft rising chime (peak={peak}/32767) OK")
+
+
 def test_voice_cues(settings: Settings) -> None:
     from hey_note.voice_cues import VOICE_CUES, VoiceCuePlayer
 
@@ -853,6 +890,7 @@ def main() -> int:
         test_router()
         test_input_undo_guards()
         test_commands_yaml(tmp_dir)
+        test_ready_tone()
         test_macos_menubar_symbols()
         test_polish_and_obsidian(tmp_dir)
         test_voice_cues(settings)

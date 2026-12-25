@@ -49,7 +49,7 @@ from .router import (
     split_trailing_send,
     strip_wake_prefix,
 )
-from .sounds import play_done, play_sleep, play_wake
+from .sounds import play_done, play_ready_tone, play_sleep, play_wake
 from .stt import SenseVoiceSTT
 from .tools import build_core_registry
 from .tts import DoubaoStreamingTTS
@@ -95,6 +95,7 @@ class HeyNoteDaemon:
         self.use_cmd_enter = False
         self.direct_barge_in_enabled = True
         self.dictation_polish_enabled = settings.dictation_polish_enabled
+        self.ready_tone_enabled = settings.ready_tone_enabled
         self.followup_mode = False
         self.last_injection = LastInjectionTracker()
         self._turn_id = 0
@@ -323,11 +324,36 @@ class HeyNoteDaemon:
         if self.audio_io is not None:
             self.audio_io.drain_mic_queue()
 
+    def _wait_and_chime_before_listen(self, turn_id: int, guard_sec: float = 0.25) -> bool:
+        """Wait a brief acoustic guard and optionally play the soft rising mic-ready chime
+        before draining the mic queue and opening listening/dictation/note capture.
+        """
+        if self.ready_tone_enabled and self.audio_io is not None:
+            pre_gap = 0.06 if self.aec_active else 0.10
+            time.sleep(pre_gap)
+            if self.stop_event.is_set() or not self._is_turn_active(turn_id):
+                return False
+            self.cancel_event.clear()
+            interrupted = play_ready_tone(
+                self.audio_io,
+                cancel_event=self.cancel_event,
+                sample_rate=self.settings.tts_sample_rate,
+            )
+            if interrupted or self.stop_event.is_set() or not self._is_turn_active(turn_id):
+                return False
+            post_settle = 0.04 if self.aec_active else 0.08
+            time.sleep(post_settle)
+        else:
+            effective_guard = 0.12 if self.aec_active else guard_sec
+            time.sleep(effective_guard)
+        return not self.stop_event.is_set() and self._is_turn_active(turn_id)
+
     def _enter_followup_after_guard(self, turn_id: int, guard_sec: float = 0.25) -> None:
-        # With hardware AEC, only a brief guard is needed; without AEC, give room reverb time to decay
-        effective_guard = 0.12 if self.aec_active else guard_sec
-        time.sleep(effective_guard)
-        if not self.stop_event.is_set() and self._is_turn_active(turn_id):
+        if self.muted:
+            if not self.stop_event.is_set() and self._is_turn_active(turn_id):
+                self._set_state_for_turn(turn_id, STATE_MUTED)
+            return
+        if self._wait_and_chime_before_listen(turn_id, guard_sec=guard_sec):
             if self.muted:
                 self._set_state_for_turn(turn_id, STATE_MUTED)
             else:
@@ -391,9 +417,7 @@ class HeyNoteDaemon:
             print(f"[Cue:{cue_key}] {label}", flush=True)
 
         if next_mode and not interrupted and not self.stop_event.is_set() and self._is_turn_active(turn_id):
-            guard = 0.10 if self.aec_active else 0.22
-            time.sleep(guard)
-            if not self.stop_event.is_set() and self._is_turn_active(turn_id):
+            if self._wait_and_chime_before_listen(turn_id, guard_sec=0.22):
                 self._pending_listen_mode = "listen"
                 self._drain_audio_queue()
                 if next_mode == "note":
@@ -1457,9 +1481,7 @@ class HeyNoteDaemon:
 
             if not interrupted and not self.stop_event.is_set() and self._is_turn_active(turn_id):
                 if outcome.next_mode in ("note", "dictate"):
-                    guard = 0.10 if self.aec_active else 0.22
-                    time.sleep(guard)
-                    if not self.stop_event.is_set() and self._is_turn_active(turn_id):
+                    if self._wait_and_chime_before_listen(turn_id, guard_sec=0.22):
                         self._pending_listen_mode = "listen"
                         self._drain_audio_queue()
                         if outcome.next_mode == "note":
@@ -1509,6 +1531,13 @@ class HeyNoteDaemon:
         self._emit_activity(
             "已开启语音输入润色（DeepSeek）" if enabled else "已关闭语音输入润色（纯本地极速）"
         )
+
+    def set_ready_tone(self, enabled: bool) -> None:
+        self.ready_tone_enabled = enabled
+        print(f"[State] 开麦提示音已{'开启' if enabled else '关闭'}")
+        msg = "已开启开麦提示音" if enabled else "已关闭开麦提示音"
+        self._emit_activity(msg)
+        self._emit_toast(msg)
 
     def _begin_cue_turn(self, cue_key: str, next_mode: str) -> None:
         turn_id = self._next_turn_id()

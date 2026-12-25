@@ -115,6 +115,7 @@ class Settings:
     # Phase 2: dictation polishing, vocabulary, and Obsidian quick notes
     dictation_polish_enabled: bool = True
     dictation_polish_min_chars: int = 8
+    ready_tone_enabled: bool = True
     vocabulary_path: Path | None = None
     obsidian_inbox_path: str = ""
     obsidian_quick_note_polish: bool = True
@@ -211,6 +212,7 @@ class Settings:
             ),
             dictation_polish_enabled=_env_bool("DICTATION_POLISH_ENABLED", True),
             dictation_polish_min_chars=max(1, _env_int("DICTATION_POLISH_MIN_CHARS", 8)),
+            ready_tone_enabled=_env_bool("READY_TONE_ENABLED", True),
             vocabulary_path=vocab_path,
             obsidian_inbox_path=os.environ.get("OBSIDIAN_INBOX_PATH", "").strip(),
             obsidian_quick_note_polish=_env_bool("OBSIDIAN_QUICK_NOTE_POLISH", True),

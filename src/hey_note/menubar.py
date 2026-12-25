@@ -209,6 +209,15 @@ class HeyNoteMenuBarController(NSObject):
         )
         self.menu.addItem_(self.polish_item)
 
+        self.ready_tone_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "开麦提示音", "onToggleReadyTone:", ""
+        )
+        self.ready_tone_item.setTarget_(self)
+        self.ready_tone_item.setState_(
+            NSOnState if self.settings.ready_tone_enabled else NSOffState
+        )
+        self.menu.addItem_(self.ready_tone_item)
+
         self.autostart_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
             "开机自动启动", "onToggleAutostart:", ""
         )
@@ -412,9 +421,15 @@ class HeyNoteMenuBarController(NSObject):
             self.polish_item.setState_(
                 NSOnState if self.daemon.dictation_polish_enabled else NSOffState
             )
+            self.ready_tone_item.setState_(
+                NSOnState if self.daemon.ready_tone_enabled else NSOffState
+            )
         else:
             self.polish_item.setState_(
                 NSOnState if self.settings.dictation_polish_enabled else NSOffState
+            )
+            self.ready_tone_item.setState_(
+                NSOnState if self.settings.ready_tone_enabled else NSOffState
             )
 
         if self.daemon is not None and self.daemon.aec_active:
@@ -476,6 +491,13 @@ class HeyNoteMenuBarController(NSObject):
         new_enabled = not self.daemon.dictation_polish_enabled
         self.daemon.set_dictation_polish(new_enabled)
         self.polish_item.setState_(NSOnState if new_enabled else NSOffState)
+
+    def onToggleReadyTone_(self, sender) -> None:
+        if self.daemon is None:
+            return
+        new_enabled = not self.daemon.ready_tone_enabled
+        self.daemon.set_ready_tone(new_enabled)
+        self.ready_tone_item.setState_(NSOnState if new_enabled else NSOffState)
 
     def onOpenInbox_(self, sender) -> None:
         target_path, _ = resolve_note_path(self.settings.obsidian_inbox_path)
