@@ -271,15 +271,16 @@ def build_core_registry(
             description=(
                 "将整理后的干净内容或选区摘录写入 Obsidian 笔记。仅在用户明确要记下/摘录/存进笔记时调用"
                 "（只说“记一条笔记”无正文且未指代选区时应调 enter_note_mode）。"
-                "原样摘录刚读取的选区时，务必传 use_last_selection=true（零拷贝保真并自动附来源，禁止复述大段原文），"
-                "可在 content 传入批注、tags 传入标签；若要存翻译/总结等加工结果，则写入 content 并传 include_selection_source=true。"
+                "原样摘录刚读取的选区时，务必传 use_last_selection=true（零拷贝保真并自动附来源，严禁复述大段原文），"
+                "可在 content 传入简短批注；若要存翻译/总结等加工结果，则写入 content 并传 include_selection_source=true。"
+                "新建笔记时如需标签请直接在本次 tags 中一次传入，切勿在 save_note 后立刻追加 modify_last_note。"
             ),
             parameters={
                 "type": "object",
                 "properties": {
                     "content": {
                         "type": "string",
-                        "description": "正文或批注（无时间戳和指令词）。配合 use_last_selection=true 时作为批注。",
+                        "description": "正文或批注（勿带“批注：”前缀、时间戳或指令词）。配合 use_last_selection=true 时仅放简短批注，严禁复述选区原文。",
                     },
                     "use_last_selection": {
                         "type": "boolean",
@@ -289,17 +290,10 @@ def build_core_registry(
                         "type": "boolean",
                         "description": "为 true 时把刚 read_selection 读到的出处链接附到加工后的 content 末尾。",
                     },
-                    "quote": {
-                        "type": "string",
-                        "description": "可选：显式引用块正文（优先使用 use_last_selection=true）。",
-                    },
-                    "source_title": {"type": "string", "description": "可选：来源标题。"},
-                    "source_url": {"type": "string", "description": "可选：来源网址。"},
-                    "source_app": {"type": "string", "description": "可选：来源应用名。"},
                     "tags": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "可选：标签列表（不含 # 也可，如 ['选题', '素材']）。",
+                        "description": "可选：仅当用户本轮明确要求打标签时传入（不含 #，如 ['选题']）；未要求时不要传，切勿沿用上一条笔记的标签。",
                     },
                 },
                 "required": [],
@@ -315,8 +309,9 @@ def build_core_registry(
         ToolSpec(
             name="modify_last_note",
             description=(
-                "修改、追加批注、补充标签、改写或删除本会话最近写入的一条笔记（10分钟内且未被外部改动时生效）。"
+                "修改、追加批注、补充标签、改写或删除本会话最近写入的一条笔记（30分钟内且未被外部改动时生效）。"
                 "用户说“给刚才那条补句批注/打个标签/改短一点/删掉刚才那条摘录”时必调，切勿重复新建。"
+                "仅用于修改已存在的上一条笔记，切勿在同轮刚调完 save_note 后立刻追加调用。"
             ),
             parameters={
                 "type": "object",

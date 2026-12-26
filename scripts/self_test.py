@@ -381,6 +381,28 @@ def test_kws(settings: Settings, tmp_dir: Path) -> None:
     assert not neg_hit, f"WakeWordDetector falsely triggered on '你好，今天天气真不错': {neg_hit!r}"
     print("[PASS] KWS negative phrase check passed")
 
+    # Concurrency stress test: concurrent accept_chunk() and reset() must not crash
+    import threading as _threading
+
+    kws_errs: list[BaseException] = []
+    silence_chunk = np.zeros(1600, dtype=np.float32)
+
+    def _kws_resetter() -> None:
+        try:
+            for _ in range(80):
+                detector.reset()
+        except BaseException as exc:
+            kws_errs.append(exc)
+
+    t_kws = _threading.Thread(target=_kws_resetter)
+    t_kws.start()
+    for _ in range(80):
+        detector.accept_chunk(silence_chunk)
+    t_kws.join(timeout=5.0)
+    assert not kws_errs, f"KWS concurrent reset error: {kws_errs}"
+    detector.reset()
+    print("[PASS] KWS concurrent accept_chunk + reset check passed")
+
 
 def test_vad_and_stt(settings: Settings, tmp_dir: Path) -> None:
     wav = tmp_dir / "cmd_test.wav"
@@ -401,6 +423,31 @@ def test_vad_and_stt(settings: Settings, tmp_dir: Path) -> None:
     wav.unlink(missing_ok=True)
     assert captured is not None and captured.size > 1600, "Silero VAD failed to detect speech"
     print(f"[PASS] Silero VAD captured {captured.size / 16000:.2f}s of speech")
+
+    # Concurrency stress test: concurrent accept_chunk()/is_speech_chunk() and reset() must not crash
+    import threading as _threading
+
+    vad_errs: list[BaseException] = []
+    vad_chunk = np.zeros(1600, dtype=np.float32)
+
+    def _vad_resetter() -> None:
+        try:
+            for _ in range(80):
+                collector.reset()
+        except BaseException as exc:
+            vad_errs.append(exc)
+
+    t_vad = _threading.Thread(target=_vad_resetter)
+    t_vad.start()
+    for i in range(80):
+        if i % 2 == 0:
+            collector.accept_chunk(vad_chunk, initial_timeout=10.0)
+        else:
+            collector.is_speech_chunk(vad_chunk)
+    t_vad.join(timeout=5.0)
+    assert not vad_errs, f"VAD concurrent reset error: {vad_errs}"
+    collector.reset()
+    print("[PASS] Silero VAD concurrent accept_chunk/is_speech_chunk + reset check passed")
 
     stt = SenseVoiceSTT(stt_dir=settings.stt_dir, num_threads=4)
     text, ms = stt.transcribe(captured, 16000)
@@ -756,6 +803,17 @@ def test_polish_and_obsidian(tmp_dir: Path) -> None:
     assert r"\[测试\]" in sanitized_note
     assert "…" in sanitized_note and "\n这" not in sanitized_note
 
+    # Annotation prefix dedup (avoid "**批注**：批注：...")
+    dup1 = format_note_body("批注：去重测试", quote="原话")
+    assert "**批注**：去重测试" in dup1 and "**批注**：批注：" not in dup1
+    dup2 = format_note_body("**批注**：去重测试", quote="原话")
+    assert "**批注**：去重测试" in dup2 and "**批注**：**批注**：" not in dup2
+
+    # Slim save_note schema omits redundant quote arg; modify_last_note synced to 30 min
+    schemas_by_name = {s["function"]["name"]: s["function"] for s in executor.openai_schemas()}
+    assert "quote" not in schemas_by_name["save_note"]["parameters"]["properties"]
+    assert "30分钟" in schemas_by_name["modify_last_note"]["description"]
+
     # Default LastNoteTracker window is 1800s (30 min)
     assert LastNoteTracker().window_sec == 1800.0
 
@@ -777,8 +835,9 @@ def test_polish_and_obsidian(tmp_dir: Path) -> None:
     assert ln_tracker.modify_last("add_tags", tags=["选题", "深挖"])["ok"] is True
     after_tags = ln_path.read_text(encoding="utf-8")
     assert "#选题 #素材 #深挖" in after_tags and after_tags.count("#选题") == 1
-    assert ln_tracker.modify_last("append", content="再补一句")["ok"] is True
+    assert ln_tracker.modify_last("append", content="批注：再补一句")["ok"] is True
     after_append = ln_path.read_text(encoding="utf-8")
+    assert "**批注**：再补一句" in after_append and "**批注**：批注：" not in after_append
     assert after_append.index("**批注**：再补一句") < after_append.index("#选题 #素材 #深挖")
     assert ln_tracker.modify_last("replace", content="精简后的版本")["ok"] is True
     assert "精简后的版本" in ln_path.read_text(encoding="utf-8") and "## 09:05:00" in ln_path.read_text(encoding="utf-8")

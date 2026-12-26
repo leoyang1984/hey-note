@@ -5,6 +5,7 @@ from __future__ import annotations
 import signal
 import subprocess
 import threading
+import traceback
 
 import objc
 from AppKit import (
@@ -370,7 +371,7 @@ class HeyNoteMenuBarController(NSObject):
                 self.daemon = daemon
                 daemon.run(enable_stdin=False)
             except Exception as exc:
-                print(f"[MenuBar Error] {exc}")
+                print(f"[MenuBar Error] {exc}\n{traceback.format_exc()}", flush=True)
                 AppHelper.callAfter(self._update_state_ui, STATE_MUTED, f"启动失败: {exc}")
 
         self.daemon_thread = threading.Thread(target=_runner, daemon=True)

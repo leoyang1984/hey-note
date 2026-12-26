@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import threading
 import time
 
 import numpy as np
@@ -22,6 +23,7 @@ class SenseVoiceSTT:
             raise FileNotFoundError(
                 f"SenseVoice model files missing in {stt_dir}; run scripts/download_models.py first."
             )
+        self._lock = threading.Lock()
         self._recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
             model=str(model_path),
             tokens=str(tokens_path),
@@ -36,10 +38,11 @@ class SenseVoiceSTT:
             return "", 0
         audio = np.asarray(samples, dtype=np.float32).reshape(-1)
         t0 = time.perf_counter()
-        stream = self._recognizer.create_stream()
-        stream.accept_waveform(sample_rate, audio)
-        self._recognizer.decode_stream(stream)
-        raw = stream.result.text or ""
+        with self._lock:
+            stream = self._recognizer.create_stream()
+            stream.accept_waveform(sample_rate, audio)
+            self._recognizer.decode_stream(stream)
+            raw = stream.result.text or ""
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         cleaned = _TAG_RE.sub("", raw).strip()
         return cleaned, elapsed_ms

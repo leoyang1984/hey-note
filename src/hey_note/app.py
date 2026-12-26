@@ -10,6 +10,7 @@ import json
 import queue
 import threading
 import time
+import traceback
 
 import numpy as np
 
@@ -983,6 +984,7 @@ class HeyNoteDaemon:
     def _tool_save_note_rich(self, args: dict[str, object]) -> dict[str, object]:
         raw_content = str(args.get("content", "")).strip()
         raw_quote = str(args.get("quote", "")).strip()
+        orig_quote_len = len(raw_quote)
         use_last_sel = bool(args.get("use_last_selection", False))
         include_sel_src = bool(args.get("include_selection_source", False))
         source_title = str(args.get("source_title", "")).strip()
@@ -1036,7 +1038,11 @@ class HeyNoteDaemon:
         )
         snippet_src = cleaned_content or raw_quote or final_text
         snippet = snippet_src if len(snippet_src) <= 22 else snippet_src[:22] + "…"
-        print(f"[Tool:save_note] 已写入 {path} ({len(final_text)} chars, src={has_source}, zero_copy={use_last_sel})", flush=True)
+        dropped_info = f", dropped_quote={orig_quote_len}" if (use_last_sel and orig_quote_len > 0) else ""
+        print(
+            f"[Tool:save_note] 已写入 {path} ({len(final_text)} chars, src={has_source}, zero_copy={use_last_sel}{dropped_info})",
+            flush=True,
+        )
         self._emit_activity(f"已写入：{snippet}")
         self._emit_toast(toast_label)
         self._notify_walkie_result("ok", "NOTE SAVED", 2500)
@@ -2415,48 +2421,74 @@ class HeyNoteDaemon:
             ).start()
 
         try:
+            consecutive_loop_errors = 0
             while not self.stop_event.is_set():
-                chunk = self.audio_io.read_mic_chunk(timeout=0.1)
-                if chunk is None:
-                    if self.audio_io.is_stalled(3.5):
-                        print("[Audio] 检测到音频流中断，正在自动重启音频通道...", flush=True)
-                        try:
-                            self.audio_io.close()
-                        except Exception:
-                            pass
-                        self.audio_io = create_audio_io(self.settings)
-                        self.wake.reset()
-                        self.vad.reset()
-                        self.dictate_vad.reset()
-                        self.barge_vad.reset()
-                        if self._get_state() in (STATE_LISTENING, STATE_DICTATING, STATE_NOTE_CAPTURING):
-                            self._set_state(STATE_IDLE)
-                    continue
+                try:
+                    chunk = self.audio_io.read_mic_chunk(timeout=0.1)
+                    if chunk is None:
+                        if self.audio_io.is_stalled(3.5):
+                            print("[Audio] 检测到音频流中断，正在自动重启音频通道...", flush=True)
+                            try:
+                                self.audio_io.close()
+                            except Exception:
+                                pass
+                            self.audio_io = create_audio_io(self.settings)
+                            self.wake.reset()
+                            self.vad.reset()
+                            self.dictate_vad.reset()
+                            self.barge_vad.reset()
+                            if self._get_state() in (STATE_LISTENING, STATE_DICTATING, STATE_NOTE_CAPTURING):
+                                self._set_state(STATE_IDLE)
+                        consecutive_loop_errors = 0
+                        continue
 
-                state = self._get_state()
-                if state == STATE_MUTED:
-                    continue
-                if state == STATE_IDLE:
-                    hit = self.wake.accept_chunk(chunk)
-                    if hit:
-                        print(f"[Wake] 检测到唤醒词: {hit}")
-                        self.idle_vad.reset()
-                        self._warmup_connections()
-                        self._begin_cue_turn("wake", "listen")
-                    elif self.settings.enable_bilingual_wake_fallback and not self._idle_wake_busy:
-                        w_status, w_seg = self.idle_vad.accept_chunk(chunk, initial_timeout=999999.0)
-                        if w_status == "utterance" and w_seg is not None and w_seg.size >= 4800:
-                            self._idle_wake_busy = True
-                            threading.Thread(
-                                target=self._check_idle_wake_fallback,
-                                args=(w_seg,),
-                                daemon=True,
-                            ).start()
-                elif state == STATE_LISTENING:
-                    if self._force_finish_capture.is_set():
-                        self._force_finish_capture.clear()
-                        utterance = self.vad.flush()
-                        if utterance is not None and utterance.size >= 1600:
+                    state = self._get_state()
+                    if state == STATE_MUTED:
+                        consecutive_loop_errors = 0
+                        continue
+                    if state == STATE_IDLE:
+                        hit = self.wake.accept_chunk(chunk)
+                        if hit:
+                            print(f"[Wake] 检测到唤醒词: {hit}")
+                            self.idle_vad.reset()
+                            self._warmup_connections()
+                            self._begin_cue_turn("wake", "listen")
+                        elif self.settings.enable_bilingual_wake_fallback and not self._idle_wake_busy:
+                            w_status, w_seg = self.idle_vad.accept_chunk(chunk, initial_timeout=999999.0)
+                            if w_status == "utterance" and w_seg is not None and w_seg.size >= 4800:
+                                self._idle_wake_busy = True
+                                threading.Thread(
+                                    target=self._check_idle_wake_fallback,
+                                    args=(w_seg,),
+                                    daemon=True,
+                                ).start()
+                    elif state == STATE_LISTENING:
+                        if self._force_finish_capture.is_set():
+                            self._force_finish_capture.clear()
+                            utterance = self.vad.flush()
+                            if utterance is not None and utterance.size >= 1600:
+                                turn_id = self._begin_thinking_turn()
+                                self.worker_thread = threading.Thread(
+                                    target=self._handle_utterance,
+                                    args=(utterance, turn_id),
+                                    daemon=True,
+                                )
+                                self.worker_thread.start()
+                            else:
+                                play_sleep()
+                                self._notify_walkie_result("error", "NO SPEECH", 1800)
+                                self.wake.reset()
+                                self.idle_vad.reset()
+                                self._set_state(STATE_IDLE)
+                            consecutive_loop_errors = 0
+                            continue
+                        timeout = (
+                            self.settings.followup_seconds
+                            if self.followup_mode
+                            else self.settings.initial_listen_timeout
+                        )
+                        status, utterance = self.vad.accept_chunk(chunk, initial_timeout=timeout)
+                        if status == "utterance" and utterance is not None:
                             turn_id = self._begin_thinking_turn()
                             self.worker_thread = threading.Thread(
                                 target=self._handle_utterance,
@@ -2464,39 +2496,37 @@ class HeyNoteDaemon:
                                 daemon=True,
                             )
                             self.worker_thread.start()
-                        else:
-                            play_sleep()
-                            self._notify_walkie_result("error", "NO SPEECH", 1800)
+                        elif status == "timeout":
+                            if not self.followup_mode:
+                                play_sleep()
+                            print("[State] 未检测到说话，回到待机。")
                             self.wake.reset()
                             self.idle_vad.reset()
                             self._set_state(STATE_IDLE)
-                        continue
-                    timeout = (
-                        self.settings.followup_seconds
-                        if self.followup_mode
-                        else self.settings.initial_listen_timeout
-                    )
-                    status, utterance = self.vad.accept_chunk(chunk, initial_timeout=timeout)
-                    if status == "utterance" and utterance is not None:
-                        turn_id = self._begin_thinking_turn()
-                        self.worker_thread = threading.Thread(
-                            target=self._handle_utterance,
-                            args=(utterance, turn_id),
-                            daemon=True,
+                    elif state == STATE_DICTATING:
+                        if self._force_finish_capture.is_set():
+                            self._force_finish_capture.clear()
+                            utterance = self.dictate_vad.flush()
+                            if utterance is not None and utterance.size >= 1600:
+                                turn_id = self._begin_thinking_turn()
+                                self.worker_thread = threading.Thread(
+                                    target=self._handle_dictation,
+                                    args=(utterance, turn_id),
+                                    daemon=True,
+                                )
+                                self.worker_thread.start()
+                            else:
+                                play_sleep()
+                                self._notify_walkie_result("error", "NO SPEECH", 1800)
+                                self.wake.reset()
+                                self.idle_vad.reset()
+                                self._set_state(STATE_IDLE)
+                            consecutive_loop_errors = 0
+                            continue
+                        status, utterance = self.dictate_vad.accept_chunk(
+                            chunk, initial_timeout=10.0
                         )
-                        self.worker_thread.start()
-                    elif status == "timeout":
-                        if not self.followup_mode:
-                            play_sleep()
-                        print("[State] 未检测到说话，回到待机。")
-                        self.wake.reset()
-                        self.idle_vad.reset()
-                        self._set_state(STATE_IDLE)
-                elif state == STATE_DICTATING:
-                    if self._force_finish_capture.is_set():
-                        self._force_finish_capture.clear()
-                        utterance = self.dictate_vad.flush()
-                        if utterance is not None and utterance.size >= 1600:
+                        if status == "utterance" and utterance is not None:
                             turn_id = self._begin_thinking_turn()
                             self.worker_thread = threading.Thread(
                                 target=self._handle_dictation,
@@ -2504,37 +2534,38 @@ class HeyNoteDaemon:
                                 daemon=True,
                             )
                             self.worker_thread.start()
-                        else:
+                        elif status == "timeout":
                             play_sleep()
-                            self._notify_walkie_result("error", "NO SPEECH", 1800)
+                            print("[State] 未检测到语音输入，回到待机。")
+                            self._emit_activity("语音输入超时")
+                            self._notify_walkie_result("error", "NOT TYPED", 1800)
                             self.wake.reset()
                             self.idle_vad.reset()
                             self._set_state(STATE_IDLE)
-                        continue
-                    status, utterance = self.dictate_vad.accept_chunk(
-                        chunk, initial_timeout=10.0
-                    )
-                    if status == "utterance" and utterance is not None:
-                        turn_id = self._begin_thinking_turn()
-                        self.worker_thread = threading.Thread(
-                            target=self._handle_dictation,
-                            args=(utterance, turn_id),
-                            daemon=True,
+                    elif state == STATE_NOTE_CAPTURING:
+                        if self._force_finish_capture.is_set():
+                            self._force_finish_capture.clear()
+                            utterance = self.dictate_vad.flush()
+                            if utterance is not None and utterance.size >= 1600:
+                                turn_id = self._begin_thinking_turn()
+                                self.worker_thread = threading.Thread(
+                                    target=self._handle_quick_note_capture,
+                                    args=(utterance, turn_id),
+                                    daemon=True,
+                                )
+                                self.worker_thread.start()
+                            else:
+                                play_sleep()
+                                self._notify_walkie_result("error", "NO SPEECH", 1800)
+                                self.wake.reset()
+                                self.idle_vad.reset()
+                                self._set_state(STATE_IDLE)
+                            consecutive_loop_errors = 0
+                            continue
+                        status, utterance = self.dictate_vad.accept_chunk(
+                            chunk, initial_timeout=10.0
                         )
-                        self.worker_thread.start()
-                    elif status == "timeout":
-                        play_sleep()
-                        print("[State] 未检测到语音输入，回到待机。")
-                        self._emit_activity("语音输入超时")
-                        self._notify_walkie_result("error", "NOT TYPED", 1800)
-                        self.wake.reset()
-                        self.idle_vad.reset()
-                        self._set_state(STATE_IDLE)
-                elif state == STATE_NOTE_CAPTURING:
-                    if self._force_finish_capture.is_set():
-                        self._force_finish_capture.clear()
-                        utterance = self.dictate_vad.flush()
-                        if utterance is not None and utterance.size >= 1600:
+                        if status == "utterance" and utterance is not None:
                             turn_id = self._begin_thinking_turn()
                             self.worker_thread = threading.Thread(
                                 target=self._handle_quick_note_capture,
@@ -2542,66 +2573,66 @@ class HeyNoteDaemon:
                                 daemon=True,
                             )
                             self.worker_thread.start()
-                        else:
+                        elif status == "timeout":
                             play_sleep()
-                            self._notify_walkie_result("error", "NO SPEECH", 1800)
+                            print("[State] 未检测到速记内容，回到待机。")
+                            self._emit_activity("语音速记超时")
+                            self._notify_walkie_result("error", "NOT SAVED", 2000)
                             self.wake.reset()
                             self.idle_vad.reset()
                             self._set_state(STATE_IDLE)
-                        continue
-                    status, utterance = self.dictate_vad.accept_chunk(
-                        chunk, initial_timeout=10.0
+                    elif state == STATE_THINKING:
+                        hit = self.wake.accept_chunk(chunk)
+                        if hit:
+                            self._trigger_barge_in(f"检测到唤醒词 {hit}")
+                    elif state == STATE_SPEAKING:
+                        self._barge_preroll.append(chunk)
+                        # Always keep wake-word interrupt working as a reliable trigger
+                        hit = self.wake.accept_chunk(chunk)
+                        if hit:
+                            self._trigger_barge_in(f"检测到唤醒词 {hit}")
+                            consecutive_loop_errors = 0
+                            continue
+                        # Wake-word-free direct barge-in when hardware AEC is active
+                        if (
+                            self.aec_active
+                            and self.direct_barge_in_enabled
+                            and (time.monotonic() - self._speaking_started_at) >= 0.35
+                        ):
+                            rms = float(np.sqrt(np.mean(chunk * chunk)))
+                            is_speech = (
+                                rms >= self.settings.barge_in_min_rms
+                                and self.barge_vad.is_speech_chunk(chunk)
+                            )
+                            if is_speech:
+                                self._barge_speech_streak += 1
+                                if self._barge_speech_streak >= 3:
+                                    preroll_copy = list(self._barge_preroll)
+                                    self._trigger_barge_in(
+                                        f"免唤醒直接插话 (rms={rms:.3f})",
+                                        start_listen=True,
+                                        play_chime=False,
+                                        preroll=preroll_copy,
+                                    )
+                            else:
+                                self._barge_speech_streak = 0
+                    consecutive_loop_errors = 0
+                except Exception as exc:
+                    consecutive_loop_errors += 1
+                    print(
+                        f"[AudioLoop Error] ({consecutive_loop_errors}) {exc}\n{traceback.format_exc()}",
+                        flush=True,
                     )
-                    if status == "utterance" and utterance is not None:
-                        turn_id = self._begin_thinking_turn()
-                        self.worker_thread = threading.Thread(
-                            target=self._handle_quick_note_capture,
-                            args=(utterance, turn_id),
-                            daemon=True,
-                        )
-                        self.worker_thread.start()
-                    elif status == "timeout":
-                        play_sleep()
-                        print("[State] 未检测到速记内容，回到待机。")
-                        self._emit_activity("语音速记超时")
-                        self._notify_walkie_result("error", "NOT SAVED", 2000)
-                        self.wake.reset()
-                        self.idle_vad.reset()
+                    for comp in (self.wake, self.vad, self.dictate_vad, self.barge_vad, self.idle_vad):
+                        try:
+                            comp.reset()
+                        except Exception:
+                            pass
+                    if self._get_state() != STATE_MUTED:
                         self._set_state(STATE_IDLE)
-                elif state == STATE_THINKING:
-                    hit = self.wake.accept_chunk(chunk)
-                    if hit:
-                        self._trigger_barge_in(f"检测到唤醒词 {hit}")
-                elif state == STATE_SPEAKING:
-                    self._barge_preroll.append(chunk)
-                    # Always keep wake-word interrupt working as a reliable trigger
-                    hit = self.wake.accept_chunk(chunk)
-                    if hit:
-                        self._trigger_barge_in(f"检测到唤醒词 {hit}")
-                        continue
-                    # Wake-word-free direct barge-in when hardware AEC is active
-                    if (
-                        self.aec_active
-                        and self.direct_barge_in_enabled
-                        and (time.monotonic() - self._speaking_started_at) >= 0.35
-                    ):
-                        rms = float(np.sqrt(np.mean(chunk * chunk)))
-                        is_speech = (
-                            rms >= self.settings.barge_in_min_rms
-                            and self.barge_vad.is_speech_chunk(chunk)
-                        )
-                        if is_speech:
-                            self._barge_speech_streak += 1
-                            if self._barge_speech_streak >= 3:
-                                preroll_copy = list(self._barge_preroll)
-                                self._trigger_barge_in(
-                                    f"免唤醒直接插话 (rms={rms:.3f})",
-                                    start_listen=True,
-                                    play_chime=False,
-                                    preroll=preroll_copy,
-                                )
-                        else:
-                            self._barge_speech_streak = 0
+                    time.sleep(0.05)
+                    if consecutive_loop_errors >= 10:
+                        raise
         except KeyboardInterrupt:
             print("\n[Exit] 正在退出 Hey Note...")
         finally:

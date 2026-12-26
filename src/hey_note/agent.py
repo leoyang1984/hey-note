@@ -232,6 +232,7 @@ class ConversationEngine:
             else:
                 extra_note = ""
 
+            round_t0 = time.perf_counter()
             state = StreamTurnState()
             gen = self._brain.stream_with_tools(
                 cancel_event=cancel_event,
@@ -283,6 +284,11 @@ class ConversationEngine:
 
             if not state.tool_calls:
                 break
+
+            round_ms = int((time.perf_counter() - round_t0) * 1000)
+            tool_names = ",".join(tc.name for tc in state.tool_calls)
+            args_chars = sum(len(tc.arguments or "") for tc in state.tool_calls)
+            print(f"[Agent:r{round_idx}] llm={round_ms}ms tools=[{tool_names}] args={args_chars}c", flush=True)
 
             # Play a non-blocking cached transition cue ("好，我看一下。") for slow or multi-step chains
             if round_idx == 0 and not working_cue_fired and on_working_cue is not None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 import time
 
 import numpy as np
@@ -46,6 +47,7 @@ class WakeWordDetector:
             raise FileNotFoundError(f"Missing tokens.txt in {kws_dir}")
 
         self._sample_rate = sample_rate
+        self._lock = threading.Lock()
         self._spotter = sherpa_onnx.KeywordSpotter(
             tokens=str(tokens),
             encoder=str(encoder),
@@ -60,20 +62,22 @@ class WakeWordDetector:
         self._stream = self._spotter.create_stream()
 
     def reset(self) -> None:
-        self._spotter.reset_stream(self._stream)
+        with self._lock:
+            self._spotter.reset_stream(self._stream)
 
     def accept_chunk(self, samples: np.ndarray) -> str | None:
         """Feed a float32 mono chunk. Returns matched keyword label if triggered."""
         if samples.size == 0:
             return None
         audio = np.asarray(samples, dtype=np.float32).reshape(-1)
-        self._stream.accept_waveform(self._sample_rate, audio)
-        while self._spotter.is_ready(self._stream):
-            self._spotter.decode_stream(self._stream)
-            result = self._spotter.get_result(self._stream)
-            if result:
-                self._spotter.reset_stream(self._stream)
-                return result
+        with self._lock:
+            self._stream.accept_waveform(self._sample_rate, audio)
+            while self._spotter.is_ready(self._stream):
+                self._spotter.decode_stream(self._stream)
+                result = self._spotter.get_result(self._stream)
+                if result:
+                    self._spotter.reset_stream(self._stream)
+                    return result
         return None
 
 
@@ -108,16 +112,18 @@ class UtteranceCollector:
             num_threads=1,
         )
         self._window_size = window_size
+        self._lock = threading.Lock()
         self._vad = sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=60.0)
         self._remainder = np.zeros(0, dtype=np.float32)
         self._started_at = time.monotonic()
         self._saw_speech = False
 
     def reset(self) -> None:
-        self._vad.reset()
-        self._remainder = np.zeros(0, dtype=np.float32)
-        self._started_at = time.monotonic()
-        self._saw_speech = False
+        with self._lock:
+            self._vad.reset()
+            self._remainder = np.zeros(0, dtype=np.float32)
+            self._started_at = time.monotonic()
+            self._saw_speech = False
 
     def accept_chunk(
         self,
@@ -132,66 +138,69 @@ class UtteranceCollector:
           - ("timeout", None): user stayed silent past initial_timeout
         """
         audio = np.asarray(samples, dtype=np.float32).reshape(-1)
-        if audio.size > 0:
-            merged = np.concatenate([self._remainder, audio]) if self._remainder.size else audio
-            offset = 0
-            while offset + self._window_size <= merged.size:
-                frame = merged[offset : offset + self._window_size]
-                self._vad.accept_waveform(frame)
-                if self._vad.is_speech_detected():
-                    self._saw_speech = True
-                offset += self._window_size
-            self._remainder = merged[offset:]
+        with self._lock:
+            if audio.size > 0:
+                merged = np.concatenate([self._remainder, audio]) if self._remainder.size else audio
+                offset = 0
+                while offset + self._window_size <= merged.size:
+                    frame = merged[offset : offset + self._window_size]
+                    self._vad.accept_waveform(frame)
+                    if self._vad.is_speech_detected():
+                        self._saw_speech = True
+                    offset += self._window_size
+                self._remainder = merged[offset:]
 
-        if not self._vad.empty():
-            segments: list[np.ndarray] = []
-            while not self._vad.empty():
-                seg = np.asarray(self._vad.front.samples, dtype=np.float32)
-                if seg.size > 0:
-                    segments.append(seg)
-                self._vad.pop()
-            if segments:
-                return "utterance", np.concatenate(segments)
+            if not self._vad.empty():
+                segments: list[np.ndarray] = []
+                while not self._vad.empty():
+                    seg = np.asarray(self._vad.front.samples, dtype=np.float32)
+                    if seg.size > 0:
+                        segments.append(seg)
+                    self._vad.pop()
+                if segments:
+                    return "utterance", np.concatenate(segments)
 
-        if not self._saw_speech and (time.monotonic() - self._started_at) >= initial_timeout:
-            return "timeout", None
+            if not self._saw_speech and (time.monotonic() - self._started_at) >= initial_timeout:
+                return "timeout", None
 
-        return "listening", None
+            return "listening", None
 
     def is_speech_chunk(self, samples: np.ndarray) -> bool:
         """Feed chunk into Silero VAD and return True if speech is currently active."""
         audio = np.asarray(samples, dtype=np.float32).reshape(-1)
         if audio.size == 0:
             return False
-        merged = np.concatenate([self._remainder, audio]) if self._remainder.size else audio
-        offset = 0
-        detected = False
-        while offset + self._window_size <= merged.size:
-            frame = merged[offset : offset + self._window_size]
-            self._vad.accept_waveform(frame)
-            if self._vad.is_speech_detected():
-                detected = True
-            offset += self._window_size
-        self._remainder = merged[offset:]
-        # Drain queued segments so internal buffer never grows during long playback
-        while not self._vad.empty():
-            self._vad.pop()
-        return detected or self._vad.is_speech_detected()
+        with self._lock:
+            merged = np.concatenate([self._remainder, audio]) if self._remainder.size else audio
+            offset = 0
+            detected = False
+            while offset + self._window_size <= merged.size:
+                frame = merged[offset : offset + self._window_size]
+                self._vad.accept_waveform(frame)
+                if self._vad.is_speech_detected():
+                    detected = True
+                offset += self._window_size
+            self._remainder = merged[offset:]
+            # Drain queued segments so internal buffer never grows during long playback
+            while not self._vad.empty():
+                self._vad.pop()
+            return detected or self._vad.is_speech_detected()
 
     def flush(self) -> np.ndarray | None:
         """Flush buffered audio (useful for offline testing)."""
-        if self._remainder.size > 0:
-            padded = np.zeros(self._window_size, dtype=np.float32)
-            padded[: self._remainder.size] = self._remainder
-            self._vad.accept_waveform(padded)
-            self._remainder = np.zeros(0, dtype=np.float32)
-        self._vad.flush()
-        segments: list[np.ndarray] = []
-        while not self._vad.empty():
-            seg = np.asarray(self._vad.front.samples, dtype=np.float32)
-            if seg.size > 0:
-                segments.append(seg)
-            self._vad.pop()
-        if not segments:
-            return None
-        return np.concatenate(segments)
+        with self._lock:
+            if self._remainder.size > 0:
+                padded = np.zeros(self._window_size, dtype=np.float32)
+                padded[: self._remainder.size] = self._remainder
+                self._vad.accept_waveform(padded)
+                self._remainder = np.zeros(0, dtype=np.float32)
+            self._vad.flush()
+            segments: list[np.ndarray] = []
+            while not self._vad.empty():
+                seg = np.asarray(self._vad.front.samples, dtype=np.float32)
+                if seg.size > 0:
+                    segments.append(seg)
+                self._vad.pop()
+            if not segments:
+                return None
+            return np.concatenate(segments)

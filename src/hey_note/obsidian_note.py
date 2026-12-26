@@ -291,6 +291,14 @@ def _format_source_line(source_title: str = "", source_url: str = "", source_app
     return head or app
 
 
+_LEADING_ANNOTATION_RE = re.compile(r"^(?:\*\*|__)?批注(?:\*\*|__)?\s*[:：]\s*")
+
+
+def _strip_annotation_prefix(text: str) -> str:
+    stripped = _LEADING_ANNOTATION_RE.sub("", text.strip()).strip()
+    return stripped or text.strip()
+
+
 def format_note_body(
     content: str = "",
     *,
@@ -317,7 +325,7 @@ def format_note_body(
             if "\n" in c:
                 parts.append(c)
             else:
-                parts.append(f"**批注**：{c}")
+                parts.append(f"**批注**：{_strip_annotation_prefix(c)}")
     else:
         if c:
             parts.append(c)
@@ -432,7 +440,11 @@ class LastNoteTracker:
                 if not note:
                     return {"ok": False, "error": "empty_append_content"}
                 sep = "\n\n" if rec.note_format == "heading" else "\n  "
-                addition = f"**批注**：{note}" if (rec.note_format == "heading" and "\n" not in note) else note
+                addition = (
+                    f"**批注**：{_strip_annotation_prefix(note)}"
+                    if (rec.note_format == "heading" and "\n" not in note)
+                    else note
+                )
                 body_part, existing_tag_line = _split_trailing_tag_line(old_entry, rec.note_format)
                 if existing_tag_line:
                     new_entry = f"{body_part}\n\n{addition}\n\n{existing_tag_line}"
