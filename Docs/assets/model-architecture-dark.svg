@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 438" width="1080" height="438" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif' role="img" aria-label="hey-note 端到端模型架构与降级链">
+  <defs>
+    <marker id="m-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M0,1.2 L8.8,5 L0,8.8 z" fill="#8b949e"/>
+    </marker>
+    <marker id="m-arrow-cloud" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M0,1.2 L8.8,5 L0,8.8 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="m-arrow-local" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M0,1.2 L8.8,5 L0,8.8 z" fill="#3fb950"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1080" height="438" rx="8" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+
+  <text x="20" y="26" fill="#e6edf3" font-size="13" font-weight="600">hey-note · 端到端模型流水线与降级链（什么模型处理什么）</text>
+  <circle cx="888" cy="22" r="3.5" fill="#3fb950"/>
+  <text x="898" y="26" fill="#8b949e" font-size="12">本地 0-Token</text>
+  <circle cx="988" cy="22" r="3.5" fill="#58a6ff"/>
+  <text x="998" y="26" fill="#8b949e" font-size="12">云端按需</text>
+  <line x1="0" y1="38" x2="1080" y2="38" stroke="#21262d" stroke-width="1"/>
+
+  <g transform="translate(0,38)">
+    <line x1="676" y1="20" x2="676" y2="320" stroke="#21262d" stroke-width="1" stroke-dasharray="4 4"/>
+    <line x1="20" y1="334" x2="1064" y2="334" stroke="#30363d" stroke-width="1"/>
+
+    <text x="104" y="34" fill="#8b949e" font-size="12" font-weight="600">本地实时与离线域（0 Token · 数据不出本机）</text>
+    <text x="698" y="34" fill="#8b949e" font-size="12" font-weight="600">云端按需 API 域</text>
+
+    <path d="M 260 88 L 296 88" stroke="#8b949e" stroke-width="1.3" fill="none" marker-end="url(#m-arrow)"/>
+    <path d="M 220 128 L 220 198 L 296 198" stroke="#8b949e" stroke-width="1.3" fill="none" marker-end="url(#m-arrow)"/>
+    <path d="M 164 128 L 164 174 L 296 174" stroke="#8b949e" stroke-width="1.2" stroke-dasharray="4 3" fill="none" marker-end="url(#m-arrow)"/>
+
+    <path d="M 378 128 L 378 156" stroke="#8b949e" stroke-width="1.3" fill="none" marker-end="url(#m-arrow)"/>
+    <path d="M 460 190 L 496 190" stroke="#8b949e" stroke-width="1.3" fill="none" marker-end="url(#m-arrow)"/>
+    <path d="M 576 224 L 576 248" stroke="#8b949e" stroke-width="1.3" fill="none" marker-end="url(#m-arrow)"/>
+    <path d="M 576 156 L 576 92 L 460 92" stroke="#8b949e" stroke-width="1.2" stroke-dasharray="4 3" fill="none" marker-end="url(#m-arrow)"/>
+    <text x="518" y="83" text-anchor="middle" fill="#8b949e" font-size="12">二段唤醒</text>
+
+    <path d="M 496 280 L 460 280" stroke="#3fb950" stroke-width="1.4" fill="none" marker-end="url(#m-arrow-local)"/>
+    <path d="M 656 268 L 668 268 L 668 92 L 698 92" stroke="#58a6ff" stroke-width="1.4" fill="none" marker-end="url(#m-arrow-cloud)"/>
+    <path d="M 656 290 L 684 290 L 684 190 L 698 190" stroke="#58a6ff" stroke-width="1.3" stroke-dasharray="4 3" fill="none" marker-end="url(#m-arrow-cloud)"/>
+
+    <path d="M 1056 92 L 1068 92 L 1068 280 L 1056 280" stroke="#58a6ff" stroke-width="1.4" fill="none" marker-end="url(#m-arrow-cloud)"/>
+
+    <path d="M 296 280 L 72 280 L 72 98 L 104 98" stroke="#3fb950" stroke-width="1.3" stroke-dasharray="4 3" fill="none" marker-end="url(#m-arrow-local)"/>
+    <path d="M 876 312 L 876 324 L 44 324 L 44 118 L 104 118" stroke="#58a6ff" stroke-width="1.3" stroke-dasharray="5 3" fill="none" marker-end="url(#m-arrow-cloud)"/>
+
+    <text x="278" y="80" text-anchor="middle" fill="#8b949e" font-size="12">16k</text>
+    <text x="478" y="182" text-anchor="middle" fill="#8b949e" font-size="12">语音</text>
+    <text x="596" y="241" fill="#8b949e" font-size="12">文本</text>
+
+    <rect x="104" y="56" width="156" height="72" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+    <circle cx="120" cy="79" r="3" fill="#3fb950"/>
+    <text x="129" y="83" fill="#e6edf3" font-size="12.5" font-weight="600">VoiceProcessingIO</text>
+    <text x="118" y="102" fill="#8b949e" font-size="12">系统 DSP · 硬件 AEC</text>
+    <text x="118" y="119" fill="#8b949e" font-size="12">16kHz F32 / 24kHz</text>
+
+    <rect x="296" y="56" width="164" height="72" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+    <circle cx="312" cy="79" r="3" fill="#3fb950"/>
+    <text x="321" y="83" fill="#e6edf3" font-size="12.5" font-weight="600">WenetSpeech 3.3M</text>
+    <text x="310" y="102" fill="#8b949e" font-size="12">Zipformer KWS int8</text>
+    <text x="310" y="119" fill="#8b949e" font-size="12">唤醒 / 硬打断 · 36 MB</text>
+
+    <rect x="296" y="156" width="164" height="68" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+    <circle cx="312" cy="179" r="3" fill="#3fb950"/>
+    <text x="321" y="183" fill="#e6edf3" font-size="12.5" font-weight="600">Silero VAD × 4</text>
+    <text x="310" y="201" fill="#8b949e" font-size="12">ONNX · 632 KB</text>
+    <text x="310" y="217" fill="#8b949e" font-size="12">分场景静音判停</text>
+
+    <rect x="496" y="156" width="160" height="68" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+    <circle cx="512" cy="179" r="3" fill="#3fb950"/>
+    <text x="521" y="183" fill="#e6edf3" font-size="12.5" font-weight="600">SenseVoice-small</text>
+    <text x="510" y="201" fill="#8b949e" font-size="12">int8 STT · 229 MB</text>
+    <text x="510" y="217" fill="#8b949e" font-size="12">40–90 ms · 5 语种</text>
+
+    <rect x="496" y="248" width="160" height="64" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+    <circle cx="512" cy="270" r="3" fill="#3fb950"/>
+    <text x="521" y="274" fill="#e6edf3" font-size="12.5" font-weight="600">快路由 + 词表</text>
+    <text x="510" y="293" fill="#8b949e" font-size="12">router.py · &lt;1 ms</text>
+    <text x="510" y="308" fill="#8b949e" font-size="12">高频指令 0-Token</text>
+
+    <rect x="296" y="248" width="164" height="64" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+    <circle cx="312" cy="270" r="3" fill="#3fb950"/>
+    <text x="321" y="274" fill="#e6edf3" font-size="12.5" font-weight="600">本地预缓存提示音</text>
+    <text x="310" y="293" fill="#8b949e" font-size="12">10 条 PCM · &lt;30 ms</text>
+    <text x="310" y="308" fill="#8b949e" font-size="12">+ 115 ms 开麦音</text>
+
+    <rect x="698" y="56" width="358" height="72" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+    <circle cx="715" cy="79" r="3" fill="#58a6ff"/>
+    <text x="725" y="83" fill="#e6edf3" font-size="13" font-weight="600">DeepSeek · deepseek-flash</text>
+    <text x="712" y="102" fill="#8b949e" font-size="12">流式 SSE · 5 轮 ReAct · 15 工具 + MCP</text>
+    <text x="712" y="119" fill="#8b949e" font-size="12">默认关思考 · 触发词按需开启推理</text>
+
+    <rect x="698" y="156" width="358" height="68" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+    <circle cx="715" cy="179" r="3" fill="#58a6ff"/>
+    <text x="725" y="183" fill="#e6edf3" font-size="13" font-weight="600">DeepSeek · 听写与速记润色</text>
+    <text x="712" y="201" fill="#8b949e" font-size="12">≥8 字触发 · 4 场景 Prompt（chat/notes/code/general）</text>
+    <text x="712" y="217" fill="#8b949e" font-size="12">附 vocabulary.json 30 词专名提示</text>
+
+    <rect x="698" y="248" width="358" height="64" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+    <circle cx="715" cy="270" r="3" fill="#58a6ff"/>
+    <text x="725" y="274" fill="#e6edf3" font-size="13" font-weight="600">Doubao Seed-TTS 3.0</text>
+    <text x="712" y="293" fill="#8b949e" font-size="12">双向 WS 预热 · 24 kHz Int16 PCM · 首块即播</text>
+    <text x="712" y="308" fill="#8b949e" font-size="12">菜单栏热切：小何 / 玲玲 / 女声 3.0</text>
+
+    <line x1="368" y1="348" x2="368" y2="386" stroke="#21262d" stroke-width="1"/>
+    <line x1="722" y1="348" x2="722" y2="386" stroke="#21262d" stroke-width="1"/>
+
+    <text x="28" y="362" fill="#8b949e" font-size="12">音频通道降级链</text>
+    <text x="28" y="381" fill="#e6edf3" font-size="12" font-weight="500">VoiceProcessingIO → SoundDeviceAudioIO</text>
+
+    <text x="384" y="362" fill="#8b949e" font-size="12">唤醒兜底链</text>
+    <text x="384" y="381" fill="#e6edf3" font-size="12" font-weight="500">WenetSpeech KWS → idle_vad + SenseVoice</text>
+
+    <text x="738" y="362" fill="#8b949e" font-size="12">语音合成降级链</text>
+    <text x="738" y="381" fill="#e6edf3" font-size="12" font-weight="500">Doubao WS → HTTP PCM → macOS say</text>
+  </g>
+</svg>

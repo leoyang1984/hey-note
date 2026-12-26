@@ -4,6 +4,14 @@ Lightweight macOS menu bar full-duplex voice assistant with local Chinese `"你�
 
 ## Architecture
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="Docs/assets/system-architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="Docs/assets/system-architecture-light.svg">
+  <img alt="hey-note System Architecture (L0–L3 Funnel)" src="Docs/assets/system-architecture-light.svg" width="100%">
+</picture>
+
+> Interactive version (module inspector, keyboard navigation, and 6-scenario tracer): open [`Docs/architecture.html`](Docs/architecture.html) locally or host via GitHub Pages. Full architectural contract: [`Docs/ARCHITECTURE.md`](Docs/ARCHITECTURE.md).
+
 - **Wake word (local, ~3.3M)**: `sherpa-onnx` **WenetSpeech Zipformer KWS** (`3.3M`, tone-marked Chinese pinyin initials + finals, including Mandarin 3rd-tone sandhi `ní hǎo`) listening for `"你好露西"`, backed by Stage-2 local `SenseVoice` fallback.
 - **VAD (local, ~0.6 MB)**: 4 dedicated `silero_vad.onnx` pipelines for normal conversation (`0.60s`), long dictation/note capture (`1.4s`, up to `45s`), direct barge-in (`0.4s`), and idle wake fallback (`0.45s`).
 - **STT (local, ~40–90 ms on M1)**: `SenseVoice-small int8` via `sherpa-onnx` for Chinese/English mixed speech recognition.
@@ -12,6 +20,35 @@ Lightweight macOS menu bar full-duplex voice assistant with local Chinese `"你�
 - **Hardware AEC & direct barge-in**: Native Swift `AVAudioEngine` (`VoiceProcessingIO`) bridge (`HeyNoteAudioBridge`) owns mic capture and TTS playback for true echo cancellation on external speakers + USB condenser mics, enabling wake-word-free barge-in with `0.8s` pre-roll and a `3.5s` stall watchdog (graceful `sounddevice` fallback).
 - **Voice output**: Direct `Doubao Seed-TTS 3.0` **Bidirectional WebSocket** (`wss://.../streaming-input`) pre-warmed on wake & follow-up with 6-char first-chunk flush (`24 kHz` mono `int16` PCM, fast `1.2s` fallback to warm HTTP PCM → macOS `say`), plus **10 locally cached Xiaohe 3.0 PCM voice cues** (`<30 ms`, `0` token cost).
 - **Native macOS shell**: PyObjC `NSStatusBar` menu bar app (`HeyNote.app`, `LSUIElement=true`) with 7 SF Symbol states, non-activating floating capsule HUD, global hotkeys (`⌥ Space` / `⌥ D`), LaunchAgent login autostart, modifier-release-safe full-pasteboard snapshot/restore injection (`Cmd+V` + optional `Return` / `⌘+Return`), and selection reading (`Cmd+C`).
+
+### Model Architecture (What Model Handles What)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="Docs/assets/model-architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="Docs/assets/model-architecture-light.svg">
+  <img alt="hey-note End-to-End Model Pipeline & Fallback Chains" src="Docs/assets/model-architecture-light.svg" width="100%">
+</picture>
+
+| Model / Component | Runtime & Footprint | Handles | Trigger / Fallback |
+| :--- | :--- | :--- | :--- |
+| **Apple VoiceProcessingIO** | Local system DSP · `16k/24k` · `0` token | Hardware full-duplex AEC (cancels speaker output for wake-word-free barge-in with `0.8s` pre-roll) | Always on; falls back to `SoundDeviceAudioIO` |
+| **WenetSpeech 3.3M KWS** | Local `sherpa-onnx` · `36 MB` int8 · `0` token | Streaming wake word (`"你好露西"`) & hard interrupt during playback (`19 MB` GigaSpeech EN also kept) | Idle & speaking; Stage-2 `idle_vad + SenseVoice` fallback |
+| **Silero VAD × 4** | Local ONNX · `632 KB` · `0` token | Speech activity detection & per-intent silence endpointing (chat / dictation / barge-in / idle fallback) | Switched automatically by state machine |
+| **SenseVoice-small int8** | Local `sherpa-onnx` · `229 MB` · `40–90 ms` · `0` token | Offline ZH/EN/JA/KO/YUE mixed STT + Stage-2 wake-phrase verification | Runs immediately after VAD captures a segment |
+| **DeepSeek (`deepseek-flash`)** | Cloud SSE API · `0.6–1.5s` first chunk | Open Q&A, up to 5-round ReAct tool calling (`15` built-in + MCP), on-demand deep thinking | Only on fast-router miss or compound multi-step requests |
+| **DeepSeek (Polish mode)** | Cloud API · `>= 8` chars | 4-scene filler-removal polishing (`chat` / `notes` / `code` / `general`) with `vocabulary.json` hints | Skips LLM below 8 chars (local vocab rules only) |
+| **Doubao Seed-TTS 3.0** | Cloud WS/HTTP · `24 kHz` int16 PCM | Natural bilingual streaming TTS with menu-bar hot voice switching | Bidirectional WS → HTTP PCM → macOS `say` |
+| **Fast Router + Vocabulary** | Deterministic rules · `<1 ms` · `0` token | Instant app/URL/folder launch, volume, time, notes, dictation, undo, sleep | Always runs before cloud LLM |
+| **Local Cues & Fallback Chains** | Cached PCM · `<30 ms` / `115 ms` · `0` token | 10 pre-cached short voice cues + `115 ms` synthesized ready chime | Plays synchronously via `audio_io` |
+
+**4-Way Silero VAD Parameters** (shared `models/silero_vad.onnx`, `632 KB`):
+
+| Instance | Threshold | Min Silence | Duration Limit | Scenario |
+| :--- | :---: | :---: | :--- | :--- |
+| `vad` | `0.55` | `0.60 s` | default / `≤20 s` | Normal conversation & 8s follow-up window |
+| `dictate_vad` | `0.55` | `1.40 s` | default / `≤45 s` | Voice dictation (`⌥ D`) & Obsidian long notes |
+| `barge_vad` | `0.65` | `0.40 s` | `≥0.20 s` (`RMS ≥0.012`) | Direct barge-in after `0.35s` of playback (`0.8s` pre-roll) |
+| `idle_vad` | `0.50` | `0.45 s` | `≥0.20 s` / `≤3.5 s` | Stage-2 idle Chinese wake-word fallback |
 
 ## Repository Structure
 
@@ -29,6 +66,8 @@ hey-note/
 ├── README.md
 ├── Docs/
 │   ├── ARCHITECTURE.md     # Single Source of Truth & cross-platform OS adapter contracts
+│   ├── architecture.html   # Self-contained interactive architecture & model tracer (offline / GitHub Pages)
+│   ├── assets/             # Light/dark SVG architecture diagrams for README
 │   ├── ROADMAP.md          # v0.2 baseline & phased development roadmap
 │   └── knowledge/          # Retrospective & reusable agent-blueprint skill docs
 ├── scripts/
@@ -152,6 +191,7 @@ Tools marked `risk_level: "confirm"` pause and require explicit voice confirmati
 
 ## Documentation & Roadmap
 
+- [Docs/architecture.html](Docs/architecture.html) — Self-contained interactive system architecture & model pipeline viewer (open locally or host via GitHub Pages).
 - [Docs/ARCHITECTURE.md](Docs/ARCHITECTURE.md) — Architecture SSOT, 4-stage funnel, 7-state machine, OS adapter contracts (macOS / Linux target), and 10 battle-tested invariants.
 - [Docs/knowledge/README.md](Docs/knowledge/README.md) — Retrospective guide (`building-hey-note.md`) and reusable Agent blueprint (`agent-blueprint/SKILL.md`).
 - [Docs/ROADMAP.md](Docs/ROADMAP.md) — `v0.2` baseline, ecosystem extensions, and stability backlog.

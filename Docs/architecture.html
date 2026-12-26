@@ -1,0 +1,1274 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>hey-note · 系统架构与模型分工</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --surface: #ffffff;
+      --surface-alt: #f6f8fa;
+      --border: #d0d7de;
+      --border-soft: #e5e7eb;
+      --fg: #1f2328;
+      --muted: #57606a;
+      --primary: #0969da;
+      --local: #1a7f37;
+      --code: #1f2328;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --bg: #0d1117;
+        --surface: #161b22;
+        --surface-alt: #0f141b;
+        --border: #30363d;
+        --border-soft: #21262d;
+        --fg: #e6edf3;
+        --muted: #8b949e;
+        --primary: #58a6ff;
+        --local: #3fb950;
+        --code: #e6edf3;
+      }
+    }
+
+    :root[data-theme="dark"] {
+      --bg: #0d1117;
+      --surface: #161b22;
+      --surface-alt: #0f141b;
+      --border: #30363d;
+      --border-soft: #21262d;
+      --fg: #e6edf3;
+      --muted: #8b949e;
+      --primary: #58a6ff;
+      --local: #3fb950;
+      --code: #e6edf3;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 28px 20px 40px;
+      display: flex;
+      flex-direction: column;
+      gap: 28px;
+      min-width: 0;
+    }
+
+    header { display: flex; flex-direction: column; gap: 18px; }
+    .header-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .eyebrow {
+      margin: 0;
+      font-size: 12px;
+      color: var(--muted);
+      font-family: var(--font-mono);
+    }
+    h1 {
+      margin: 6px 0 0;
+      font-size: 24px;
+      font-weight: 600;
+      line-height: 1.25;
+      text-wrap: balance;
+    }
+    .subtitle {
+      margin: 6px 0 0;
+      font-size: 14px;
+      color: var(--muted);
+      max-width: 680px;
+      text-wrap: pretty;
+    }
+
+    .theme-btn {
+      appearance: none;
+      background: var(--surface-alt);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-family: inherit;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .theme-btn:hover { border-color: var(--fg); }
+    .theme-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 0;
+      margin: 0;
+      gap: 12px 0;
+    }
+    .metrics > div { padding: 0 20px; border-left: 1px solid var(--border-soft); }
+    .metrics > div:first-child { padding-left: 0; border-left: none; }
+    .metrics dt { font-size: 12px; color: var(--muted); }
+    .metrics dd {
+      margin: 2px 0 0;
+      font-size: 16px;
+      font-weight: 600;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .tabs {
+      display: flex;
+      gap: 24px;
+      border-bottom: 1px solid var(--border);
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+    .tab-btn {
+      appearance: none;
+      background: none;
+      border: none;
+      border-bottom: 2px solid transparent;
+      padding: 0 0 10px;
+      margin-bottom: -1px;
+      font-size: 14px;
+      font-family: inherit;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .tab-btn:hover { color: var(--fg); }
+    .tab-btn[aria-selected="true"] {
+      color: var(--fg);
+      font-weight: 600;
+      border-bottom-color: var(--primary);
+    }
+    .tab-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+
+    .panel { display: flex; flex-direction: column; gap: 28px; min-width: 0; }
+    .hidden { display: none !important; }
+
+    .frame {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      overflow: hidden;
+    }
+    .frame-head {
+      padding: 12px 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px 16px;
+    }
+    .frame-title-group { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+    h2 {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+      text-wrap: balance;
+    }
+    .hint { font-size: 12px; color: var(--muted); }
+    .legend { display: flex; align-items: center; gap: 16px; font-size: 12px; color: var(--muted); }
+    .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+    .dot { display: inline-block; width: 7px; height: 7px; border-radius: 2px; flex-shrink: 0; }
+    .dot-local { background: var(--local); }
+    .dot-cloud { background: var(--primary); }
+
+    .svg-wrap { width: 100%; overflow-x: auto; padding: 14px 12px; }
+    .svg-wrap svg { display: block; width: 100%; min-width: 880px; height: auto; }
+    .sm-svg-wrap svg { min-width: 560px; }
+
+    .svg-node { cursor: pointer; outline: none; }
+    .svg-node rect.node-box,
+    .svg-edge {
+      transition: opacity 150ms ease-out, stroke 150ms ease-out, stroke-width 150ms ease-out;
+    }
+    .svg-node:hover rect.node-box { stroke: var(--fg); stroke-width: 1.5; }
+    .svg-node:focus-visible rect.node-box { stroke: var(--primary); stroke-width: 2.2; }
+    .svg-node.is-selected rect.node-box,
+    .svg-node.active-node rect.node-box { stroke: var(--primary); stroke-width: 2.2; }
+    .dimmed { opacity: 0.2; }
+    .active-edge { stroke: var(--primary) !important; stroke-width: 2.4 !important; opacity: 1 !important; }
+
+    .inspector {
+      border-top: 1px solid var(--border);
+      background: var(--surface-alt);
+      padding: 16px 18px;
+      display: grid;
+      grid-template-columns: 5fr 7fr;
+      gap: 16px 24px;
+    }
+    .insp-meta { font-size: 12px; font-family: var(--font-mono); color: var(--muted); font-variant-numeric: tabular-nums; }
+    .insp-title { margin: 4px 0; font-size: 14px; font-weight: 600; }
+    .insp-files { margin: 0; font-size: 12px; font-family: var(--font-mono); color: var(--primary); word-break: break-word; }
+    .insp-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; font-size: 12px; }
+    .insp-label { font-weight: 600; margin-bottom: 4px; color: var(--fg); }
+    .insp-text { margin: 0; color: var(--muted); text-wrap: pretty; }
+
+    .lower-grid {
+      border-top: 1px solid var(--border);
+      padding-top: 22px;
+      display: grid;
+      grid-template-columns: 7fr 5fr;
+      gap: 28px;
+    }
+    .section-block { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 10px 16px;
+    }
+    .section-desc { margin: 2px 0 0; font-size: 12px; color: var(--muted); text-wrap: pretty; }
+    .core-list { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.65; }
+    .core-list strong { color: var(--fg); font-weight: 600; }
+    .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+    .seg-group { display: flex; flex-wrap: wrap; gap: 4px; }
+    .seg-btn {
+      appearance: none;
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 5px;
+      padding: 4px 10px;
+      font-size: 12px;
+      font-family: inherit;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .seg-btn:hover { color: var(--fg); }
+    .seg-btn.is-active {
+      background: var(--surface-alt);
+      border-color: var(--primary);
+      color: var(--primary);
+      font-weight: 600;
+    }
+    .seg-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+
+    .scenario-bar {
+      padding: 10px 18px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-alt);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 16px;
+      font-size: 12px;
+    }
+    .scenario-title { font-weight: 600; color: var(--fg); }
+    .scenario-path { font-family: var(--font-mono); color: var(--muted); }
+    .scenario-metrics { font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--fg); white-space: nowrap; }
+
+    .table-wrap { width: 100%; overflow-x: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      text-align: left;
+    }
+    .wide-table { min-width: 720px; }
+    .vad-table { min-width: 580px; }
+    th {
+      padding: 9px 14px 9px 0;
+      font-weight: 600;
+      color: var(--muted);
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    td {
+      padding: 11px 14px 11px 0;
+      vertical-align: top;
+      border-bottom: 1px solid var(--border-soft);
+      color: var(--muted);
+    }
+    tbody tr:last-child td { border-bottom: none; }
+    tbody tr.is-highlighted { background: var(--surface-alt); }
+    .cell-title { display: flex; align-items: center; gap: 7px; font-weight: 600; color: var(--fg); }
+    .cell-sub { font-family: var(--font-mono); color: var(--muted); margin-top: 2px; padding-left: 14px; }
+    .cell-fg { color: var(--fg); }
+    .nowrap { white-space: nowrap; }
+
+    footer {
+      border-top: 1px solid var(--border-soft);
+      padding-top: 14px;
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    footer a { color: var(--primary); text-decoration: none; }
+    footer a:hover { text-decoration: underline; }
+
+    @media (max-width: 900px) {
+      .inspector, .lower-grid { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 640px) {
+      .container { padding: 20px 16px 32px; gap: 22px; }
+      .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .metrics > div:nth-child(odd) { padding-left: 0; border-left: none; }
+      .metrics > div:nth-child(even) { padding-left: 16px; }
+      .insp-cols { grid-template-columns: 1fr; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .svg-node rect.node-box, .svg-edge { transition: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="header-top">
+        <div>
+          <p class="eyebrow">hey-note · macOS Apple Silicon 全双工语音助手 · 唤醒词「你好露西」</p>
+          <h1>系统架构与模型分工</h1>
+          <p class="subtitle">高频控制在本地 1–90 ms 内 0-Token 闭环；开放规划、长句润色与自然发声按需路由至云端。</p>
+        </div>
+        <button id="theme-toggle" type="button" class="theme-btn" aria-label="切换明暗主题">切换主题</button>
+      </div>
+
+      <dl class="metrics">
+        <div><dt>本地常驻模型</dt><dd>≈ 266 MB</dd></div>
+        <div><dt>独立 Silero VAD</dt><dd>4 路</dd></div>
+        <div><dt>内置工具与扩展</dt><dd>15 + MCP</dd></div>
+        <div><dt>CoreS3 UDP / WS</dt><dd>4215 / 8790</dd></div>
+      </dl>
+
+      <nav class="tabs" role="tablist" aria-label="架构视图切换">
+        <button id="tab-btn-system" type="button" role="tab" aria-selected="true" aria-controls="tab-panel-system" data-tab="system" class="tab-btn">系统架构</button>
+        <button id="tab-btn-models" type="button" role="tab" aria-selected="false" aria-controls="tab-panel-models" data-tab="models" class="tab-btn">模型分工</button>
+      </nav>
+    </header>
+
+    <main id="tab-panel-system" role="tabpanel" aria-labelledby="tab-btn-system" class="panel">
+      <section class="frame">
+        <div class="frame-head">
+          <div class="frame-title-group">
+            <h2>四级延迟漏斗与模块分层（L0 → L3）</h2>
+            <span class="hint">点击或回车选中模块查看详情</span>
+          </div>
+          <div class="legend">
+            <span class="legend-item"><span class="dot dot-local"></span>本地 0-Token</span>
+            <span class="legend-item"><span class="dot dot-cloud"></span>云端按需</span>
+          </div>
+        </div>
+
+        <div class="svg-wrap">
+          <svg id="system-svg" viewBox="0 0 1080 510" role="img" aria-label="hey-note 四级分层系统架构图">
+            <defs>
+              <marker id="sys-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M0,1.2 L8.8,5 L0,8.8 z" fill="var(--muted)"></path>
+              </marker>
+              <marker id="sys-arrow-active" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M0,1.2 L8.8,5 L0,8.8 z" fill="var(--primary)"></path>
+              </marker>
+            </defs>
+
+            <line x1="16" y1="114" x2="1032" y2="114" stroke="var(--border-soft)" stroke-width="1" stroke-dasharray="4 4"></line>
+            <line x1="16" y1="224" x2="1032" y2="224" stroke="var(--border-soft)" stroke-width="1" stroke-dasharray="4 4"></line>
+            <line x1="16" y1="334" x2="1032" y2="334" stroke="var(--border-soft)" stroke-width="1" stroke-dasharray="4 4"></line>
+            <line x1="60" y1="28" x2="60" y2="496" stroke="var(--border-soft)" stroke-width="1"></line>
+
+            <text x="14" y="61" fill="var(--fg)" font-size="12" font-weight="600">L0</text>
+            <text x="14" y="79" fill="var(--muted)" font-size="12">入口层</text>
+            <text x="14" y="169" fill="var(--fg)" font-size="12" font-weight="600">L1</text>
+            <text x="14" y="187" fill="var(--muted)" font-size="12">感知层</text>
+            <text x="14" y="279" fill="var(--fg)" font-size="12" font-weight="600">L2</text>
+            <text x="14" y="297" fill="var(--muted)" font-size="12">快路由</text>
+            <text x="14" y="424" fill="var(--fg)" font-size="12" font-weight="600">L3</text>
+            <text x="14" y="442" fill="var(--muted)" font-size="12">云端层</text>
+
+            <path class="svg-edge" d="M 204 92 L 204 142" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#sys-arrow)"></path>
+            <path class="svg-edge" d="M 310 92 L 310 120 L 456 120 L 456 142" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#sys-arrow)"></path>
+            <path class="svg-edge" d="M 548 92 L 548 142" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="4 3" fill="none" marker-end="url(#sys-arrow)"></path>
+            <path class="svg-edge" d="M 877 92 L 877 142" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#sys-arrow)"></path>
+
+            <path class="svg-edge" d="M 332 172 L 376 172" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#sys-arrow)"></path>
+            <path class="svg-edge" d="M 640 172 L 684 172" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#sys-arrow)"></path>
+            <path class="svg-edge" d="M 855 202 L 855 234 L 204 234 L 204 252" stroke="var(--primary)" stroke-width="1.5" fill="none" marker-end="url(#sys-arrow-active)"></path>
+
+            <path class="svg-edge" d="M 332 282 L 376 282" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#sys-arrow)"></path>
+            <path class="svg-edge" d="M 764 282 L 808 282" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#sys-arrow)"></path>
+
+            <path class="svg-edge" d="M 204 312 L 204 362" stroke="var(--primary)" stroke-width="1.5" fill="none" marker-end="url(#sys-arrow-active)"></path>
+            <text x="212" y="352" fill="var(--muted)" font-size="12">未命中 / 多步</text>
+
+            <path class="svg-edge" d="M 500 312 L 500 340 L 386 340 L 386 469 L 364 469" stroke="var(--primary)" stroke-width="1.3" stroke-dasharray="4 3" fill="none" marker-end="url(#sys-arrow-active)"></path>
+            <text x="508" y="328" fill="var(--muted)" font-size="12">润色 ≥8 字</text>
+
+            <path class="svg-edge" d="M 364 393 L 408 393" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#sys-arrow)"></path>
+            <path class="svg-edge" d="M 708 393 L 752 393" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#sys-arrow)"></path>
+            <path class="svg-edge" d="M 220 424 L 220 442" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#sys-arrow)"></path>
+            <path class="svg-edge" d="M 340 424 L 340 433 L 448 433 L 448 442" stroke="var(--primary)" stroke-width="1.5" fill="none" marker-end="url(#sys-arrow-active)"></path>
+
+            <path class="svg-edge" d="M 1026 282 L 1054 282" stroke="var(--local)" stroke-width="1.3" stroke-dasharray="5 3" fill="none"></path>
+            <path class="svg-edge" d="M 1026 469 L 1054 469 L 1054 18 L 222 18 L 222 36" stroke="var(--local)" stroke-width="1.3" stroke-dasharray="5 3" fill="none" marker-end="url(#sys-arrow)"></path>
+            <text x="640" y="13" text-anchor="middle" fill="var(--muted)" font-size="12">24 kHz PCM 播报与提示音回环</text>
+
+            <g class="svg-node is-selected" data-node="audio_bridge" tabindex="0" role="button" aria-label="HeyNoteAudioBridge 硬件 AEC">
+              <rect class="node-box" x="76" y="36" width="292" height="56" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <circle cx="93" cy="57" r="3" fill="var(--local)"></circle>
+              <text x="103" y="61" fill="var(--fg)" font-size="13" font-weight="600">HeyNoteAudioBridge（AEC）</text>
+              <text x="90" y="80" fill="var(--muted)" font-size="12">VoiceProcessingIO · 5B 帧 · Pre-roll</text>
+            </g>
+
+            <g class="svg-node" data-node="desktop_shell" tabindex="0" role="button" aria-label="HeyNote.app 桌面壳与热键">
+              <rect class="node-box" x="396" y="36" width="304" height="56" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <circle cx="413" cy="57" r="3" fill="var(--local)"></circle>
+              <text x="423" y="61" fill="var(--fg)" font-size="13" font-weight="600">HeyNote.app 桌面壳与热键</text>
+              <text x="410" y="80" fill="var(--muted)" font-size="12">menubar · hud · ⌥Space/⌥D · 自启</text>
+            </g>
+
+            <g class="svg-node" data-node="device_gateway" tabindex="0" role="button" aria-label="CoreS3 移动对讲机网关">
+              <rect class="node-box" x="728" y="36" width="298" height="56" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <circle cx="745" cy="57" r="3" fill="var(--local)"></circle>
+              <text x="755" y="61" fill="var(--fg)" font-size="13" font-weight="600">CoreS3 对讲机网关</text>
+              <text x="742" y="80" fill="var(--muted)" font-size="12">UDP 4215 · WS 8790 HMAC · PTT</text>
+            </g>
+
+            <g class="svg-node" data-node="kws" tabindex="0" role="button" aria-label="WenetSpeech 3.3M KWS">
+              <rect class="node-box" x="76" y="142" width="256" height="60" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <circle cx="93" cy="165" r="3" fill="var(--local)"></circle>
+              <text x="103" y="169" fill="var(--fg)" font-size="13" font-weight="600">WenetSpeech 3.3M KWS</text>
+              <text x="90" y="189" fill="var(--muted)" font-size="12">流式唤醒「你好露西」· 36 MB</text>
+            </g>
+
+            <g class="svg-node" data-node="vad4" tabindex="0" role="button" aria-label="4 路 Silero VAD 判停">
+              <rect class="node-box" x="376" y="142" width="264" height="60" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <circle cx="393" cy="165" r="3" fill="var(--local)"></circle>
+              <text x="403" y="169" fill="var(--fg)" font-size="13" font-weight="600">4 路 Silero VAD 判停</text>
+              <text x="390" y="189" fill="var(--muted)" font-size="12">对话 / 听写 / 插话 / 兜底 · 632 KB</text>
+            </g>
+
+            <g class="svg-node" data-node="stt" tabindex="0" role="button" aria-label="SenseVoice-small int8 STT">
+              <rect class="node-box" x="684" y="142" width="342" height="60" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <circle cx="701" cy="165" r="3" fill="var(--local)"></circle>
+              <text x="711" y="169" fill="var(--fg)" font-size="13" font-weight="600">SenseVoice-small int8（STT + 兜底）</text>
+              <text x="698" y="189" fill="var(--muted)" font-size="12">5 语种混说 · M1 40–90 ms · 229 MB</text>
+            </g>
+
+            <g class="svg-node" data-node="router" tabindex="0" role="button" aria-label="router.py 确定性快路由">
+              <rect class="node-box" x="76" y="252" width="256" height="60" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <circle cx="93" cy="275" r="3" fill="var(--local)"></circle>
+              <text x="103" y="279" fill="var(--fg)" font-size="13" font-weight="600">router.py 快路由</text>
+              <text x="90" y="299" fill="var(--muted)" font-size="12">严格优先级 · 谐音容错 · &lt;1 ms</text>
+            </g>
+
+            <g class="svg-node" data-node="local_exec" tabindex="0" role="button" aria-label="本地即时执行">
+              <rect class="node-box" x="376" y="252" width="388" height="60" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <circle cx="393" cy="275" r="3" fill="var(--local)"></circle>
+              <text x="403" y="279" fill="var(--fg)" font-size="13" font-weight="600">本地执行（指令表 / 速记 / 注入 / 提醒）</text>
+              <text x="390" y="299" fill="var(--muted)" font-size="12">commands.yaml · obsidian · 4 重撤回 · reminders</text>
+            </g>
+
+            <g class="svg-node" data-node="cues" tabindex="0" role="button" aria-label="本地语音反馈与开麦音">
+              <rect class="node-box" x="808" y="252" width="218" height="60" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <circle cx="825" cy="275" r="3" fill="var(--local)"></circle>
+              <text x="835" y="279" fill="var(--fg)" font-size="13" font-weight="600">本地提示音与开麦音</text>
+              <text x="822" y="299" fill="var(--muted)" font-size="12">10 条 PCM · 115 ms E5→A5</text>
+            </g>
+
+            <g class="svg-node" data-node="agent" tabindex="0" role="button" aria-label="agent.py 与 llm.py DeepSeek">
+              <rect class="node-box" x="76" y="362" width="288" height="62" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <circle cx="93" cy="385" r="3" fill="var(--primary)"></circle>
+              <text x="103" y="389" fill="var(--fg)" font-size="13" font-weight="600">agent.py + llm.py（DeepSeek）</text>
+              <text x="90" y="409" fill="var(--muted)" font-size="12">5 轮 ReAct · 按需思考 · 45s 确认</text>
+            </g>
+
+            <g class="svg-node" data-node="tools" tabindex="0" role="button" aria-label="ToolRegistry 15 个内置工具">
+              <rect class="node-box" x="408" y="362" width="300" height="62" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <circle cx="425" cy="385" r="3" fill="var(--local)"></circle>
+              <text x="435" y="389" fill="var(--fg)" font-size="13" font-weight="600">ToolRegistry（15 内置工具）</text>
+              <text x="422" y="409" fill="var(--muted)" font-size="12">速记 / 输入 / 撤回 / 应用 / 音量 / 提醒</text>
+            </g>
+
+            <g class="svg-node" data-node="extensions" tabindex="0" role="button" aria-label="外部扩展与 MCP">
+              <rect class="node-box" x="752" y="362" width="274" height="62" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <circle cx="769" cy="385" r="3" fill="var(--primary)"></circle>
+              <text x="779" y="389" fill="var(--fg)" font-size="13" font-weight="600">扩展与 stdio MCP</text>
+              <text x="766" y="409" fill="var(--muted)" font-size="12">custom_tools (shell=False) · confirm</text>
+            </g>
+
+            <g class="svg-node" data-node="memory_polish" tabindex="0" role="button" aria-label="memory.md 与 polish.py">
+              <rect class="node-box" x="76" y="442" width="288" height="54" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <circle cx="93" cy="463" r="3" fill="var(--primary)"></circle>
+              <text x="103" y="467" fill="var(--fg)" font-size="13" font-weight="600">memory.md + polish.py</text>
+              <text x="90" y="485" fill="var(--muted)" font-size="12">记忆 ≤1200 字 · 4 场景润色 + 词表</text>
+            </g>
+
+            <g class="svg-node" data-node="tts" tabindex="0" role="button" aria-label="Doubao Seed-TTS 3.0 降级链">
+              <rect class="node-box" x="408" y="442" width="618" height="54" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <circle cx="425" cy="463" r="3" fill="var(--primary)"></circle>
+              <text x="435" y="467" fill="var(--fg)" font-size="13" font-weight="600">Doubao Seed-TTS 3.0 播报降级链</text>
+              <text x="422" y="485" fill="var(--muted)" font-size="12">双向 WebSocket 预热（首块即播） → HTTP 原生 PCM 流式 → macOS say 本地兜底</text>
+            </g>
+          </svg>
+        </div>
+
+        <div id="node-inspector" class="inspector">
+          <div>
+            <div class="insp-meta"><span id="insp-badge"></span> · <span id="insp-metric"></span></div>
+            <h3 id="insp-title" class="insp-title"></h3>
+            <p id="insp-files" class="insp-files"></p>
+          </div>
+          <div class="insp-cols">
+            <div>
+              <div class="insp-label">核心职责</div>
+              <p id="insp-desc" class="insp-text"></p>
+            </div>
+            <div>
+              <div class="insp-label">工程护栏</div>
+              <p id="insp-invariant" class="insp-text"></p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <div class="lower-grid">
+        <section class="section-block">
+          <div>
+            <h2>七态状态机（app.py）</h2>
+            <p class="section-desc">支持免唤醒 AEC 插话、8 秒连续追问与长停顿听写/速记态切换。</p>
+          </div>
+          <div class="frame svg-wrap sm-svg-wrap">
+            <svg viewBox="0 0 660 232" role="img" aria-label="七态状态机流转图">
+              <defs>
+                <marker id="sm-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M0,1.2 L8.8,5 L0,8.8 z" fill="var(--muted)"></path>
+                </marker>
+                <marker id="sm-arrow-active" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M0,1.2 L8.8,5 L0,8.8 z" fill="var(--primary)"></path>
+                </marker>
+              </defs>
+
+              <path d="M 108 115 L 168 115" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#sm-arrow)"></path>
+              <text x="138" y="106" text-anchor="middle" fill="var(--muted)" font-size="12">唤醒/⌥Space</text>
+              <path d="M 64 140 L 64 176" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#sm-arrow)"></path>
+              <text x="72" y="162" fill="var(--muted)" font-size="12">静音</text>
+              <path d="M 88 140 L 88 198 L 168 198" stroke="var(--muted)" stroke-width="1.2" fill="none" marker-end="url(#sm-arrow)"></path>
+              <text x="128" y="191" text-anchor="middle" fill="var(--muted)" font-size="12">⌥D</text>
+              <path d="M 296 115 L 366 115" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#sm-arrow)"></path>
+              <text x="331" y="106" text-anchor="middle" fill="var(--muted)" font-size="12">VAD 捕获</text>
+              <path d="M 296 48 L 426 48 L 426 90" stroke="var(--muted)" stroke-width="1.2" fill="none" marker-end="url(#sm-arrow)"></path>
+              <text x="360" y="40" text-anchor="middle" fill="var(--muted)" font-size="12">1.4s 停顿</text>
+              <path d="M 296 198 L 426 198 L 426 140" stroke="var(--muted)" stroke-width="1.2" fill="none" marker-end="url(#sm-arrow)"></path>
+              <text x="360" y="216" text-anchor="middle" fill="var(--muted)" font-size="12">1.4s 停顿 (dictate_vad)</text>
+              <path d="M 486 115 L 540 115" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#sm-arrow)"></path>
+              <text x="513" y="106" text-anchor="middle" fill="var(--muted)" font-size="12">播报</text>
+              <path d="M 592 140 L 592 162 L 260 162 L 260 140" stroke="var(--primary)" stroke-width="1.5" stroke-dasharray="4 3" fill="none" marker-end="url(#sm-arrow-active)"></path>
+              <text x="516" y="179" text-anchor="middle" fill="var(--primary)" font-size="12">8s 追问 / 插话 ≥0.35s</text>
+              <path d="M 592 90 L 592 16 L 64 16 L 64 90" stroke="var(--muted)" stroke-width="1.1" stroke-dasharray="4 4" fill="none" marker-end="url(#sm-arrow)"></path>
+              <text x="328" y="12" text-anchor="middle" fill="var(--muted)" font-size="12">休眠 / 完成 / 超时回待机</text>
+
+              <rect x="20" y="90" width="88" height="50" rx="6" fill="var(--surface-alt)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <text x="64" y="112" text-anchor="middle" fill="var(--fg)" font-size="12" font-weight="600">IDLE</text>
+              <text x="64" y="129" text-anchor="middle" fill="var(--muted)" font-size="12">待机</text>
+
+              <rect x="20" y="176" width="88" height="44" rx="6" fill="var(--surface-alt)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <text x="64" y="195" text-anchor="middle" fill="var(--fg)" font-size="12" font-weight="600">MUTED</text>
+              <text x="64" y="211" text-anchor="middle" fill="var(--muted)" font-size="12">暂停唤醒</text>
+
+              <rect x="168" y="26" width="128" height="44" rx="6" fill="var(--surface-alt)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <text x="232" y="45" text-anchor="middle" fill="var(--fg)" font-size="12" font-weight="600">NOTE_CAPTURING</text>
+              <text x="232" y="61" text-anchor="middle" fill="var(--muted)" font-size="12">长速记</text>
+
+              <rect x="168" y="90" width="128" height="50" rx="6" fill="var(--surface-alt)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <text x="232" y="112" text-anchor="middle" fill="var(--fg)" font-size="12" font-weight="600">LISTENING</text>
+              <text x="232" y="129" text-anchor="middle" fill="var(--muted)" font-size="12">对话 / 追问</text>
+
+              <rect x="168" y="176" width="128" height="44" rx="6" fill="var(--surface-alt)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <text x="232" y="195" text-anchor="middle" fill="var(--fg)" font-size="12" font-weight="600">DICTATING</text>
+              <text x="232" y="211" text-anchor="middle" fill="var(--muted)" font-size="12">语音输入</text>
+
+              <rect x="366" y="90" width="120" height="50" rx="6" fill="var(--surface-alt)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <text x="426" y="112" text-anchor="middle" fill="var(--fg)" font-size="12" font-weight="600">THINKING</text>
+              <text x="426" y="129" text-anchor="middle" fill="var(--muted)" font-size="12">识别 / 规划</text>
+
+              <rect x="540" y="90" width="104" height="50" rx="6" fill="var(--surface-alt)" stroke="var(--primary)" stroke-width="1.5"></rect>
+              <text x="592" y="112" text-anchor="middle" fill="var(--fg)" font-size="12" font-weight="600">SPEAKING</text>
+              <text x="592" y="129" text-anchor="middle" fill="var(--muted)" font-size="12">流式播报</text>
+            </svg>
+          </div>
+        </section>
+
+        <section class="section-block">
+          <div>
+            <h2>Core（~80%）与薄 OS 适配层（~20%）</h2>
+            <p class="section-desc">跨端移植边界：macOS 已验证，Linux 可按 4 个接口替换。</p>
+          </div>
+          <p class="core-list">
+            <strong>平台无关核心：</strong>
+            <span class="mono">wake_vad</span> · <span class="mono">stt</span> · <span class="mono">router</span> · <span class="mono">agent</span> · <span class="mono">llm</span> · <span class="mono">tools</span> · <span class="mono">extensions</span> · <span class="mono">mcp_client</span> · <span class="mono">polish</span> · <span class="mono">memory</span> · <span class="mono">commands</span> · <span class="mono">reminders</span> · <span class="mono">obsidian_note</span> · <span class="mono">voice_cues</span> · <span class="mono">device_gateway</span>
+          </p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>适配接口</th><th>macOS（已验证）</th><th>Linux（目标参考）</th></tr>
+              </thead>
+              <tbody>
+                <tr><td class="mono cell-fg">AudioBridge</td><td>Swift VoiceProcessingIO</td><td>PipeWire AEC</td></tr>
+                <tr><td class="mono cell-fg">InputInjector</td><td>NSPasteboard + CGEvent</td><td>wl-copy + wtype</td></tr>
+                <tr><td class="mono cell-fg">HotkeyManager</td><td>CGEventTap 吞键</td><td>Hyprland IPC</td></tr>
+                <tr><td class="mono cell-fg">DesktopShell</td><td>NSStatusBar + LaunchAgent</td><td>Tray + systemd</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <main id="tab-panel-models" role="tabpanel" aria-labelledby="tab-btn-models" class="panel hidden">
+      <section class="frame">
+        <div class="frame-head">
+          <div class="frame-title-group">
+            <h2>端到端模型流水线</h2>
+            <span class="hint">选择场景高亮实际调用路径，或点击节点定位下表</span>
+          </div>
+          <div id="scenario-buttons" class="seg-group">
+            <button type="button" data-scenario="all" class="seg-btn scenario-btn is-active">全部视图</button>
+            <button type="button" data-scenario="open_app" class="seg-btn scenario-btn">打开 Obsidian</button>
+            <button type="button" data-scenario="get_time" class="seg-btn scenario-btn">问现在几点</button>
+            <button type="button" data-scenario="dictation" class="seg-btn scenario-btn">⌥D 长句润色</button>
+            <button type="button" data-scenario="deep_plan" class="seg-btn scenario-btn">深度思考 + 工具</button>
+            <button type="button" data-scenario="barge_in" class="seg-btn scenario-btn">免唤醒插话</button>
+            <button type="button" data-scenario="walkie_note" class="seg-btn scenario-btn">CoreS3 速记</button>
+          </div>
+        </div>
+
+        <div id="scenario-summary" class="scenario-bar hidden">
+          <div>
+            <div id="sc-title" class="scenario-title"></div>
+            <div id="sc-path" class="scenario-path"></div>
+          </div>
+          <div class="scenario-metrics"><span id="sc-latency"></span> | <span id="sc-cost"></span></div>
+        </div>
+
+        <div class="svg-wrap">
+          <svg id="model-svg" viewBox="0 0 1080 400" role="img" aria-label="端到端模型架构与数据流图">
+            <defs>
+              <marker id="m-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M0,1.2 L8.8,5 L0,8.8 z" fill="var(--muted)"></path>
+              </marker>
+            </defs>
+
+            <line x1="676" y1="20" x2="676" y2="320" stroke="var(--border-soft)" stroke-width="1" stroke-dasharray="4 4"></line>
+            <line x1="20" y1="334" x2="1064" y2="334" stroke="var(--border)" stroke-width="1"></line>
+
+            <text x="104" y="34" fill="var(--muted)" font-size="12" font-weight="600">本地实时与离线域（0 Token · 数据不出本机）</text>
+            <text x="698" y="34" fill="var(--muted)" font-size="12" font-weight="600">云端按需 API 域</text>
+
+            <path data-edge="aec_kws" class="svg-edge" d="M 260 88 L 296 88" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#m-arrow)"></path>
+            <path data-edge="aec_vad" class="svg-edge" d="M 220 128 L 220 198 L 296 198" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#m-arrow)"></path>
+            <path data-edge="aec_barge" class="svg-edge" d="M 164 128 L 164 174 L 296 174" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="4 3" fill="none" marker-end="url(#m-arrow)"></path>
+            <path data-edge="kws_vad" class="svg-edge" d="M 378 128 L 378 156" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#m-arrow)"></path>
+            <path data-edge="vad_stt" class="svg-edge" d="M 460 190 L 496 190" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#m-arrow)"></path>
+            <path data-edge="stt_router" class="svg-edge" d="M 576 224 L 576 248" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#m-arrow)"></path>
+            <path data-edge="stt_idle_wake" class="svg-edge" d="M 576 156 L 576 92 L 460 92" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="4 3" fill="none" marker-end="url(#m-arrow)"></path>
+            <text x="518" y="83" text-anchor="middle" fill="var(--muted)" font-size="12">二段唤醒</text>
+            <path data-edge="router_cues" class="svg-edge" d="M 496 280 L 460 280" stroke="var(--local)" stroke-width="1.4" fill="none" marker-end="url(#m-arrow)"></path>
+            <path data-edge="router_deepseek" class="svg-edge" d="M 656 268 L 668 268 L 668 92 L 698 92" stroke="var(--primary)" stroke-width="1.4" fill="none" marker-end="url(#m-arrow)"></path>
+            <path data-edge="router_polish" class="svg-edge" d="M 656 290 L 684 290 L 684 190 L 698 190" stroke="var(--primary)" stroke-width="1.3" stroke-dasharray="4 3" fill="none" marker-end="url(#m-arrow)"></path>
+            <path data-edge="deepseek_tts" class="svg-edge" d="M 1056 92 L 1068 92 L 1068 280 L 1056 280" stroke="var(--primary)" stroke-width="1.4" fill="none" marker-end="url(#m-arrow)"></path>
+            <path data-edge="cues_out" class="svg-edge" d="M 296 280 L 72 280 L 72 98 L 104 98" stroke="var(--local)" stroke-width="1.3" stroke-dasharray="4 3" fill="none" marker-end="url(#m-arrow)"></path>
+            <path data-edge="tts_out" class="svg-edge" d="M 876 312 L 876 324 L 44 324 L 44 118 L 104 118" stroke="var(--primary)" stroke-width="1.3" stroke-dasharray="5 3" fill="none" marker-end="url(#m-arrow)"></path>
+
+            <text x="278" y="80" text-anchor="middle" fill="var(--muted)" font-size="12">16k</text>
+            <text x="478" y="182" text-anchor="middle" fill="var(--muted)" font-size="12">语音</text>
+            <text x="596" y="241" fill="var(--muted)" font-size="12">文本</text>
+
+            <g data-mnode="m_aec" class="svg-node" tabindex="0" role="button" aria-label="VoiceProcessingIO 硬件 AEC">
+              <rect class="node-box" x="104" y="56" width="156" height="72" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <circle cx="120" cy="79" r="3" fill="var(--local)"></circle>
+              <text x="129" y="83" fill="var(--fg)" font-size="12.5" font-weight="600">VoiceProcessingIO</text>
+              <text x="118" y="102" fill="var(--muted)" font-size="12">系统 DSP · 硬件 AEC</text>
+              <text x="118" y="119" fill="var(--muted)" font-size="12">16kHz F32 / 24kHz</text>
+            </g>
+
+            <g data-mnode="m_kws" class="svg-node" tabindex="0" role="button" aria-label="WenetSpeech 3.3M KWS">
+              <rect class="node-box" x="296" y="56" width="164" height="72" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <circle cx="312" cy="79" r="3" fill="var(--local)"></circle>
+              <text x="321" y="83" fill="var(--fg)" font-size="12.5" font-weight="600">WenetSpeech 3.3M</text>
+              <text x="310" y="102" fill="var(--muted)" font-size="12">Zipformer KWS int8</text>
+              <text x="310" y="119" fill="var(--muted)" font-size="12">唤醒 / 硬打断 · 36 MB</text>
+            </g>
+
+            <g data-mnode="m_vad" class="svg-node" tabindex="0" role="button" aria-label="Silero VAD 四路实例">
+              <rect class="node-box" x="296" y="156" width="164" height="68" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <circle cx="312" cy="179" r="3" fill="var(--local)"></circle>
+              <text x="321" y="183" fill="var(--fg)" font-size="12.5" font-weight="600">Silero VAD × 4</text>
+              <text x="310" y="201" fill="var(--muted)" font-size="12">ONNX · 632 KB</text>
+              <text x="310" y="217" fill="var(--muted)" font-size="12">分场景静音判停</text>
+            </g>
+
+            <g data-mnode="m_stt" class="svg-node" tabindex="0" role="button" aria-label="SenseVoice-small int8">
+              <rect class="node-box" x="496" y="156" width="160" height="68" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <circle cx="512" cy="179" r="3" fill="var(--local)"></circle>
+              <text x="521" y="183" fill="var(--fg)" font-size="12.5" font-weight="600">SenseVoice-small</text>
+              <text x="510" y="201" fill="var(--muted)" font-size="12">int8 STT · 229 MB</text>
+              <text x="510" y="217" fill="var(--muted)" font-size="12">40–90 ms · 5 语种</text>
+            </g>
+
+            <g data-mnode="m_router" class="svg-node" tabindex="0" role="button" aria-label="快路由规则与局部词表">
+              <rect class="node-box" x="496" y="248" width="160" height="64" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <circle cx="512" cy="270" r="3" fill="var(--local)"></circle>
+              <text x="521" y="274" fill="var(--fg)" font-size="12.5" font-weight="600">快路由 + 词表</text>
+              <text x="510" y="293" fill="var(--muted)" font-size="12">router.py · &lt;1 ms</text>
+              <text x="510" y="308" fill="var(--muted)" font-size="12">高频指令 0-Token</text>
+            </g>
+
+            <g data-mnode="m_cues" class="svg-node" tabindex="0" role="button" aria-label="本地预缓存提示音">
+              <rect class="node-box" x="296" y="248" width="164" height="64" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <circle cx="312" cy="270" r="3" fill="var(--local)"></circle>
+              <text x="321" y="274" fill="var(--fg)" font-size="12.5" font-weight="600">本地预缓存提示音</text>
+              <text x="310" y="293" fill="var(--muted)" font-size="12">10 条 PCM · &lt;30 ms</text>
+              <text x="310" y="308" fill="var(--muted)" font-size="12">+ 115 ms 开麦音</text>
+            </g>
+
+            <g data-mnode="m_deepseek" class="svg-node" tabindex="0" role="button" aria-label="DeepSeek deepseek-flash 对话与规划">
+              <rect class="node-box" x="698" y="56" width="358" height="72" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <circle cx="715" cy="79" r="3" fill="var(--primary)"></circle>
+              <text x="725" y="83" fill="var(--fg)" font-size="13" font-weight="600">DeepSeek · deepseek-flash</text>
+              <text x="712" y="102" fill="var(--muted)" font-size="12">流式 SSE · 5 轮 ReAct · 15 工具 + MCP</text>
+              <text x="712" y="119" fill="var(--muted)" font-size="12">默认关思考 · 触发词按需开启推理</text>
+            </g>
+
+            <g data-mnode="m_polish" class="svg-node" tabindex="0" role="button" aria-label="DeepSeek 听写与速记润色">
+              <rect class="node-box" x="698" y="156" width="358" height="68" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <circle cx="715" cy="179" r="3" fill="var(--primary)"></circle>
+              <text x="725" y="183" fill="var(--fg)" font-size="13" font-weight="600">DeepSeek · 听写与速记润色</text>
+              <text x="712" y="201" fill="var(--muted)" font-size="12">≥8 字触发 · 4 场景 Prompt（chat/notes/code/general）</text>
+              <text x="712" y="217" fill="var(--muted)" font-size="12">附 vocabulary.json 30 词专名提示</text>
+            </g>
+
+            <g data-mnode="m_tts" class="svg-node" tabindex="0" role="button" aria-label="Doubao Seed-TTS 3.0">
+              <rect class="node-box" x="698" y="248" width="358" height="64" rx="6" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2"></rect>
+              <circle cx="715" cy="270" r="3" fill="var(--primary)"></circle>
+              <text x="725" y="274" fill="var(--fg)" font-size="13" font-weight="600">Doubao Seed-TTS 3.0</text>
+              <text x="712" y="293" fill="var(--muted)" font-size="12">双向 WS 预热 · 24 kHz Int16 PCM · 首块即播</text>
+              <text x="712" y="308" fill="var(--muted)" font-size="12">菜单栏热切：小何 / 玲玲 / 女声 3.0</text>
+            </g>
+
+            <line x1="368" y1="348" x2="368" y2="386" stroke="var(--border-soft)" stroke-width="1"></line>
+            <line x1="722" y1="348" x2="722" y2="386" stroke="var(--border-soft)" stroke-width="1"></line>
+
+            <text x="28" y="362" fill="var(--muted)" font-size="12">音频通道降级链</text>
+            <text x="28" y="381" fill="var(--fg)" font-size="12" font-weight="500">VoiceProcessingIO → SoundDeviceAudioIO</text>
+            <text x="384" y="362" fill="var(--muted)" font-size="12">唤醒兜底链</text>
+            <text x="384" y="381" fill="var(--fg)" font-size="12" font-weight="500">WenetSpeech KWS → idle_vad + SenseVoice</text>
+            <text x="738" y="362" fill="var(--muted)" font-size="12">语音合成降级链</text>
+            <text x="738" y="381" fill="var(--fg)" font-size="12" font-weight="500">Doubao WS → HTTP PCM → macOS say</text>
+          </svg>
+        </div>
+      </section>
+
+      <section class="section-block">
+        <div class="section-head">
+          <div>
+            <h2>模型职责分工表（什么模型处理什么）</h2>
+            <p class="section-desc">按运行位置与成本筛选，区分本地常驻、云端按需与规则兜底。</p>
+          </div>
+          <div id="model-filters" class="seg-group">
+            <button type="button" data-filter="all" class="seg-btn filter-btn is-active">全部 (9)</button>
+            <button type="button" data-filter="local" class="seg-btn filter-btn">本地离线 (4)</button>
+            <button type="button" data-filter="cloud" class="seg-btn filter-btn">云端按需 (3)</button>
+            <button type="button" data-filter="fallback" class="seg-btn filter-btn">规则与兜底 (2)</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="wide-table">
+            <thead>
+              <tr><th>模型 / 组件</th><th>运行域与规格</th><th>负责处理什么</th><th>触发与降级策略</th></tr>
+            </thead>
+            <tbody id="model-table-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="section-block" style="border-top: 1px solid var(--border); padding-top: 22px;">
+        <div>
+          <h2>四路 Silero VAD 分流参数</h2>
+          <p class="section-desc">共用 <span class="mono">models/silero_vad.onnx</span>（632 KB），按场景实例化 4 组独立阈值与静音判停。</p>
+        </div>
+        <div class="table-wrap">
+          <table class="vad-table">
+            <thead>
+              <tr><th>实例名</th><th>触发阈值</th><th>静音判停</th><th>时长约束</th><th>适用场景</th></tr>
+            </thead>
+            <tbody>
+              <tr><td class="mono cell-fg">vad</td><td class="mono cell-fg">0.55</td><td class="mono cell-fg">0.60 s</td><td class="mono">默认 / ≤20 s</td><td>普通对话与 8 秒追问窗口</td></tr>
+              <tr><td class="mono cell-fg">dictate_vad</td><td class="mono cell-fg">0.55</td><td class="mono cell-fg">1.40 s</td><td class="mono">默认 / ≤45 s</td><td>语音听写（⌥D）与 Obsidian 长速记</td></tr>
+              <tr><td class="mono cell-fg">barge_vad</td><td class="mono cell-fg">0.65</td><td class="mono cell-fg">0.40 s</td><td class="mono">≥0.20 s（RMS ≥0.012）</td><td>播报满 0.35s 后的免唤醒插话（0.8s Pre-roll）</td></tr>
+              <tr><td class="mono cell-fg">idle_vad</td><td class="mono cell-fg">0.50</td><td class="mono cell-fg">0.45 s</td><td class="mono">≥0.20 s / ≤3.5 s</td><td>待机二段唤醒兜底（切短句交 SenseVoice 复核）</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <span>零外部依赖单页 · 可本地双击打开或直接由 GitHub Pages 托管</span>
+      <span><a href="../README.md">README</a> · <a href="ARCHITECTURE.md">ARCHITECTURE.md</a> · <a href="ROADMAP.md">ROADMAP.md</a></span>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      const rootEl = document.documentElement;
+      const themeBtn = document.getElementById("theme-toggle");
+      function isDarkNow() {
+        const attr = rootEl.getAttribute("data-theme");
+        if (attr) return attr === "dark";
+        return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      }
+      function updateThemeLabel() {
+        themeBtn.textContent = isDarkNow() ? "浅色模式" : "深色模式";
+      }
+      themeBtn.addEventListener("click", () => {
+        rootEl.setAttribute("data-theme", isDarkNow() ? "light" : "dark");
+        updateThemeLabel();
+      });
+      if (window.matchMedia) {
+        window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", updateThemeLabel);
+      }
+      updateThemeLabel();
+
+      const NODE_DETAILS = {
+        audio_bridge: {
+          badge: "L0 · 薄 OS 适配",
+          metric: "实时全双工 · 0 Token",
+          title: "HeyNoteAudioBridge（硬件 AEC）",
+          files: "src/hey_note/audio_bridge.py · scripts/audio_bridge.swift",
+          desc: "Swift AVAudioEngine + VoiceProcessingIO 独立子进程，通过 5 字节小端定长帧（R/M/D/L ↔ P/E/S/Q）输出 16kHz 清洗麦流并播放 24kHz Int16 PCM。",
+          invariant: "遇 AVAudioEngineConfigurationChange 在 0.15s 去抖队列内进程内重建；优先按 mtime 加载 bin/ 下新版二进制，避免重签名主 App 丢失辅助功能权限。"
+        },
+        desktop_shell: {
+          badge: "L0 · 薄 OS 适配",
+          metric: "常驻托盘 · 自启守护",
+          title: "HeyNote.app 桌面壳与全局热键",
+          files: "src/hey_note/menubar.py · hud.py · hotkeys.py · autostart.py",
+          desc: "Swift 启动器 dlopen(libpython) 保留独立 Bundle 身份；托管 7 态菜单栏、非激活小胶囊、⌥Space / ⌥D 吞键热键与登录自启 LaunchAgent。",
+          invariant: "LaunchAgent 等待 Dock 与 CoreAudio 稳定 8s 后启动，含半启动清理与 3 次就绪重试；menubar.py 内置 1.5s ensureLaunched() 幂等兜底。"
+        },
+        device_gateway: {
+          badge: "L0 · 硬件网关",
+          metric: "UDP 4215 / WS 8790",
+          title: "CoreS3 移动露西对讲机网关",
+          files: "src/hey_note/device_gateway.py",
+          desc: "为 CoreS3 手持对讲机提供 UDP 广播发现与 WebSocket HMAC 鉴权长连接；接收 PTT 音频流并回传状态快照与语音答复。",
+          invariant: "拒绝未授权连接，新连接自动驱逐同设备旧连接；配对 Token 文件限制访问权限。"
+        },
+        kws: {
+          badge: "L1 · 本地模型",
+          metric: "36 MB int8 · 0 Token",
+          title: "WenetSpeech 3.3M Zipformer KWS",
+          files: "src/hey_note/wake_vad.py · models/hey_note_keywords.txt",
+          desc: "sherpa-onnx 离线关键词检测器，持续监听「你好露西」及多变体，在待机态唤醒、在播报态触发硬打断。仓库另备 19 MB GigaSpeech 3.3M 英文模型。",
+          invariant: "回声消除后流式送入 100ms 音频块，配合负样本校验防止日常对话误触发。"
+        },
+        vad4: {
+          badge: "L1 · 本地模型",
+          metric: "4 路 · 632 KB · 0 Token",
+          title: "Silero VAD 四路场景判停",
+          files: "src/hey_note/wake_vad.py · src/hey_note/app.py",
+          desc: "复用同一份 silero_vad.onnx 实例化 4 路检测器：vad（0.60s）、dictate_vad（1.40s）、barge_vad（0.40s）、idle_vad（0.45s）。",
+          invariant: "播报满 0.35s 才开放免唤醒插话；命中时将 deque(maxlen=8) 共 0.8s Pre-roll 帧回灌下一态 VAD，不吞首字。"
+        },
+        stt: {
+          badge: "L1 · 本地模型",
+          metric: "40–90 ms · 229 MB · 0 Token",
+          title: "SenseVoice-small int8（STT + 二段兜底）",
+          files: "src/hey_note/stt.py",
+          desc: "离线转写中/英/日/韩/粤混说语音段为文本；待机态接收 idle_vad 切出的短句，承担「你好露西」二段中文唤醒词兜底。",
+          invariant: "纯本地推理无网络依赖，兼顾隐私与零云端 ASR 成本。"
+        },
+        router: {
+          badge: "L2 · 规则引擎",
+          metric: "<1 ms · 0 Token",
+          title: "router.py 严格优先级快路由",
+          files: "src/hey_note/router.py",
+          desc: "按 clear_memory → send_now → undo_input → dictate_mode → sleep → quick_note_mode → 复合多步旁路 → time/volume/actions → one-shot → selection → open 顺序拦截。",
+          invariant: "内置高频 ASR 谐音容错（如「借条笔记」「撤销上次输出」）；复合多步指令自动放行至 DeepSeek。"
+        },
+        local_exec: {
+          badge: "L2 · 本地执行",
+          metric: "即时完成 · 0 Token",
+          title: "指令表 / 速记 / 注入 / 撤回 / 提醒",
+          files: "commands.py · obsidian_note.py · input_injector.py · reminders.py",
+          desc: "执行 commands.yaml（应用/网址/目录/动作）、Obsidian 速记与检索、全类型剪贴板无痕粘贴、划词读取与本地定时提醒。",
+          invariant: "无显式发送意图时强制 send=False；撤回受 25s 窗 / 未发送 / 非终端 / 同窗口四重护栏保护且单次消费。"
+        },
+        cues: {
+          badge: "L2 · 本地反馈",
+          metric: "<30 ms / 115 ms · 0 Token",
+          title: "本地预缓存提示音与合成开麦音",
+          files: "src/hey_note/voice_cues.py · src/hey_note/sounds.py",
+          desc: "按当前音色缓存 10 条短语音 PCM，配合 numpy 合成的 115ms E5→A5 开麦音（-15 dBFS），替代冗余寒暄与外部 afplay 进程。",
+          invariant: "开麦提示音同步走 audio_io，播完短等并清空麦队列后再开麦，防止自触发 Silero VAD。"
+        },
+        agent: {
+          badge: "L3 · 云端大脑",
+          metric: "首块 0.6–1.5 s · 按需计费",
+          title: "agent.py + llm.py（DeepSeek 流式 ReAct）",
+          files: "src/hey_note/agent.py · src/hey_note/llm.py",
+          desc: "调用 deepseek-flash 流式接口执行开放问答与最多 5 轮 ReAct 工具规划；默认关思考保速度，检出深度思考触发词时按需开启。",
+          invariant: "WS 首块逗号切分下预读短开场词，拦截「假装切模式」并强制 tool_choice=required；历史截断不留孤儿消息。"
+        },
+        tools: {
+          badge: "L3 · 工具总线",
+          metric: "15 个内置原子工具",
+          title: "ToolRegistry 原子工具注册表",
+          files: "src/hey_note/tools.py · src/hey_note/system_tools.py",
+          desc: "单一事实源维护 Schema 与能力清单：save_note、read_today_notes、search_recent_notes、enter_note_mode、type_text、press_send、undo_last_input、enter_dictation_mode、read_selection、get_frontmost_app、open_app、open_url、get_current_time、set_system_volume、manage_reminder。",
+          invariant: "按 read / write / confirm 分级隔离；confirm 级操作强制走 45 秒语音确认闸门。"
+        },
+        extensions: {
+          badge: "L3 · 开放扩展",
+          metric: "白名单 · 默认 confirm",
+          title: "custom_tools.json 与 stdio MCP",
+          files: "src/hey_note/extensions.py · src/hey_note/mcp_client.py",
+          desc: "支持配置本地自定义 CLI 工具与纯标准库实现的 stdio JSON-RPC 2.0 MCP 服务，菜单栏支持热重载。",
+          invariant: "custom_tools 强制 shell=False；MCP 强制 allow_tools 白名单，未显式声明 read_only 的工具默认 confirm。"
+        },
+        memory_polish: {
+          badge: "L3 · 记忆与润色",
+          metric: "≤1200 字 · 4 场景 Prompt",
+          title: "memory.md + polish.py",
+          files: "src/hey_note/memory.py · src/hey_note/polish.py",
+          desc: "注入个人记忆（≤1200 字）供对话参考；为听写和长速记提供 chat / notes / code / general 四场景去口癖润色与 30 词自定义词表提示。",
+          invariant: "短句（<8 字）跳过 LLM 润色；纯 ASCII 别名仅作 Prompt 提示，不做盲目正则替换。"
+        },
+        tts: {
+          badge: "L3 · 云端合成",
+          metric: "WS 预热 · 3 级降级",
+          title: "Doubao Seed-TTS 3.0 播报降级链",
+          files: "src/hey_note/tts.py",
+          desc: "唤醒与追问窗开启时提前预热双向 WebSocket，首块文本到达即增量合成 24kHz Int16 PCM；支持菜单栏热切音色。",
+          invariant: "WS 握手超时或断连自动回退 HTTP 原生 PCM 流式，再异常回退本地 macOS say。"
+        }
+      };
+
+      const MODEL_ROWS = [
+        {
+          id: "m_aec",
+          category: "local",
+          name: "Apple VoiceProcessingIO",
+          domain: "本地系统 DSP",
+          spec: "实时流 · 16k/24k · 0 Token",
+          handles: "硬件级全双工回声消除，从麦克风信号中扣除扬声器播报声，支持免唤醒直插话（0.8s Pre-roll）。",
+          trigger: "全程常驻；不可用时降级 SoundDeviceAudioIO。",
+          file: "scripts/audio_bridge.swift"
+        },
+        {
+          id: "m_kws",
+          category: "local",
+          name: "WenetSpeech 3.3M KWS",
+          domain: "本地离线模型",
+          spec: "36 MB int8 · 0 Token",
+          handles: "流式检测唤醒词「你好露西」及多变体，并在播报态支持硬打断；另备 19 MB GigaSpeech 英文模型。",
+          trigger: "待机与播报态常驻；漏检由 idle_vad + SenseVoice 兜底。",
+          file: "src/hey_note/wake_vad.py"
+        },
+        {
+          id: "m_vad",
+          category: "local",
+          name: "Silero VAD（4 路实例）",
+          domain: "本地离线模型",
+          spec: "632 KB ONNX · 0 Token",
+          handles: "语音活动检测与分场景静音判停（普通对话 / 长听写速记 / 播报插话 / 待机兜底）。",
+          trigger: "按当前状态机态自动切换对应实例。",
+          file: "src/hey_note/wake_vad.py"
+        },
+        {
+          id: "m_stt",
+          category: "local",
+          name: "SenseVoice-small int8",
+          domain: "本地离线模型",
+          spec: "229 MB · 40–90 ms · 0 Token",
+          handles: "中/英/日/韩/粤混说离线转写（STT），并承担待机二段中文唤醒词复核。",
+          trigger: "VAD 捕获语音段后立即执行；纯本地无网络依赖。",
+          file: "src/hey_note/stt.py"
+        },
+        {
+          id: "m_deepseek",
+          category: "cloud",
+          name: "DeepSeek（deepseek-flash）",
+          domain: "云端按需 API",
+          spec: "首块 0.6–1.5 s · SSE 流式",
+          handles: "开放问答、最多 5 轮 ReAct 工具规划（15 工具 + MCP）及按需深度思考推理。",
+          trigger: "仅快路由未命中或复合多步任务触发；默认关思考。",
+          file: "src/hey_note/llm.py · agent.py"
+        },
+        {
+          id: "m_polish",
+          category: "cloud",
+          name: "DeepSeek（润色模式）",
+          domain: "云端按需 API",
+          spec: "≥8 字触发 · 4 场景 Prompt",
+          handles: "按前台应用路由 chat / notes / code / general 去口癖润色，附 30 词词表修正专名与标点。",
+          trigger: "小于 8 字短句直接跳过 LLM，仅做本地词表纠错。",
+          file: "src/hey_note/polish.py"
+        },
+        {
+          id: "m_tts",
+          category: "cloud",
+          name: "Doubao Seed-TTS 3.0",
+          domain: "云端按需 API",
+          spec: "24 kHz Int16 PCM · WS 预热",
+          handles: "自然中英混读流式语音合成，菜单栏热切小何 3.0 / 玲玲 3.0 / 女声 3.0。",
+          trigger: "双向 WS → HTTP 原生 PCM → macOS say 自动降级。",
+          file: "src/hey_note/tts.py"
+        },
+        {
+          id: "m_router",
+          category: "fallback",
+          name: "快路由规则 + 局部词表",
+          domain: "确定性规则（非模型）",
+          spec: "<1 ms · 0 Token",
+          handles: "拦截打开 App/网址/目录、调音量、查时间、速记、听写、撤回、休眠等高频动作。",
+          trigger: "优先于一切云端调用；复合多步自动放行给 DeepSeek。",
+          file: "src/hey_note/router.py"
+        },
+        {
+          id: "m_cues",
+          category: "fallback",
+          name: "本地提示音与降级链",
+          domain: "离线缓存与保底",
+          spec: "<30 ms / 115 ms · 0 Token",
+          handles: "10 条预缓存 PCM 语音反馈 + 115 ms 合成开麦音，搭配 HTTP PCM / macOS say / SoundDevice 兜底。",
+          trigger: "快路由命中即时播报；断网或音频异常自动切换。",
+          file: "voice_cues.py · sounds.py"
+        }
+      ];
+
+      const SCENARIOS = {
+        open_app: {
+          title: "「你好露西，帮我打开 Obsidian」",
+          path: "VoiceProcessingIO → WenetSpeech KWS → Silero VAD → SenseVoice-small → 快路由 open_app → 预缓存提示音",
+          latency: "50–120 ms",
+          cost: "0 Token · 纯本地",
+          nodes: ["m_aec", "m_kws", "m_vad", "m_stt", "m_router", "m_cues"],
+          edges: ["aec_kws", "kws_vad", "vad_stt", "stt_router", "router_cues", "cues_out"]
+        },
+        get_time: {
+          title: "追问「现在几点了？」",
+          path: "VoiceProcessingIO → Silero vad (0.60s) → SenseVoice-small → 快路由 get_time → 本地播报",
+          latency: "50–100 ms",
+          cost: "0 Token · 纯本地",
+          nodes: ["m_aec", "m_vad", "m_stt", "m_router", "m_cues"],
+          edges: ["aec_vad", "vad_stt", "stt_router", "router_cues", "cues_out"]
+        },
+        dictation: {
+          title: "按 ⌥D 说一段 25 字工作消息",
+          path: "VoiceProcessingIO → Silero dictate_vad (1.40s) → SenseVoice-small → 词表纠错 → DeepSeek 润色 (≥8字) → 无痕粘贴",
+          latency: "0.5–1.2 s",
+          cost: "仅润色少量 Token",
+          nodes: ["m_aec", "m_vad", "m_stt", "m_router", "m_polish"],
+          edges: ["aec_vad", "vad_stt", "stt_router", "router_polish"]
+        },
+        deep_plan: {
+          title: "「认真想想，把选中英文翻译记进笔记并打开 Obsidian」",
+          path: "VoiceProcessingIO → KWS → Silero vad → SenseVoice-small → 多步放行 → DeepSeek (开思考 + ReAct) → Doubao WS",
+          latency: "首声 1.2–2.8 s",
+          cost: "DeepSeek + Doubao 按需计费",
+          nodes: ["m_aec", "m_kws", "m_vad", "m_stt", "m_router", "m_deepseek", "m_tts"],
+          edges: ["aec_kws", "kws_vad", "vad_stt", "stt_router", "router_deepseek", "deepseek_tts", "tts_out"]
+        },
+        barge_in: {
+          title: "播报中免唤醒插话「停一下，换个问题」",
+          path: "VoiceProcessingIO (AEC) → Silero barge_vad (0.40s, RMS ≥0.012) → 25ms 淡出打断 → 0.8s Pre-roll 回灌 SenseVoice",
+          latency: "打断 <100 ms",
+          cost: "0 Token · 纯本地检测",
+          nodes: ["m_aec", "m_vad", "m_stt", "m_router"],
+          edges: ["aec_barge", "vad_stt", "stt_router"]
+        },
+        walkie_note: {
+          title: "按住 CoreS3 对讲机说 20 字速记",
+          path: "CoreS3 WS 8790 音频 → SenseVoice-small → 快路由速记 → DeepSeek 润色 (notes) → 写入 Obsidian + 提示音",
+          latency: "0.5–1.3 s",
+          cost: "仅润色少量 Token",
+          nodes: ["m_stt", "m_router", "m_polish", "m_cues"],
+          edges: ["stt_router", "router_polish", "router_cues"]
+        }
+      };
+
+      const tabBtns = document.querySelectorAll(".tab-btn");
+      const panels = {
+        system: document.getElementById("tab-panel-system"),
+        models: document.getElementById("tab-panel-models")
+      };
+      tabBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const target = btn.getAttribute("data-tab");
+          tabBtns.forEach((b) => {
+            b.setAttribute("aria-selected", b === btn ? "true" : "false");
+          });
+          Object.entries(panels).forEach(([k, el]) => el.classList.toggle("hidden", k !== target));
+        });
+      });
+
+      const inspBadge = document.getElementById("insp-badge");
+      const inspMetric = document.getElementById("insp-metric");
+      const inspTitle = document.getElementById("insp-title");
+      const inspFiles = document.getElementById("insp-files");
+      const inspDesc = document.getElementById("insp-desc");
+      const inspInvariant = document.getElementById("insp-invariant");
+
+      function selectSystemNode(key) {
+        const info = NODE_DETAILS[key];
+        if (!info) return;
+        document.querySelectorAll("#system-svg .svg-node").forEach((n) => {
+          n.classList.toggle("is-selected", n.getAttribute("data-node") === key);
+        });
+        inspBadge.textContent = info.badge;
+        inspMetric.textContent = info.metric;
+        inspTitle.textContent = info.title;
+        inspFiles.textContent = info.files;
+        inspDesc.textContent = info.desc;
+        inspInvariant.textContent = info.invariant;
+      }
+
+      document.querySelectorAll("#system-svg .svg-node").forEach((node) => {
+        const key = node.getAttribute("data-node");
+        node.addEventListener("click", () => selectSystemNode(key));
+        node.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            selectSystemNode(key);
+          }
+        });
+      });
+      selectSystemNode("audio_bridge");
+
+      const tbody = document.getElementById("model-table-body");
+      const filterBtns = document.querySelectorAll(".filter-btn");
+      let activeFilter = "all";
+      let highlightedRowId = null;
+
+      function renderModelTable(filter) {
+        activeFilter = filter;
+        const rows = filter === "all" ? MODEL_ROWS : MODEL_ROWS.filter((r) => r.category === filter);
+        tbody.innerHTML = rows.map((r) => {
+          const dotClass = r.category === "cloud" ? "dot dot-cloud" : "dot dot-local";
+          const hl = highlightedRowId === r.id ? "is-highlighted" : "";
+          return `
+            <tr data-row-id="${r.id}" class="${hl}">
+              <td>
+                <div class="cell-title"><span class="${dotClass}"></span><span>${r.name}</span></div>
+                <div class="cell-sub">${r.file}</div>
+              </td>
+              <td class="nowrap">
+                <div class="cell-fg">${r.domain}</div>
+                <div class="mono">${r.spec}</div>
+              </td>
+              <td>${r.handles}</td>
+              <td>${r.trigger}</td>
+            </tr>
+          `;
+        }).join("");
+      }
+
+      function setActiveFilter(filter) {
+        filterBtns.forEach((b) => b.classList.toggle("is-active", b.getAttribute("data-filter") === filter));
+        renderModelTable(filter);
+      }
+
+      filterBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          highlightedRowId = null;
+          setActiveFilter(btn.getAttribute("data-filter"));
+        });
+      });
+
+      function focusModelRow(nodeId) {
+        highlightedRowId = nodeId;
+        if (activeFilter !== "all") {
+          setActiveFilter("all");
+        } else {
+          renderModelTable("all");
+        }
+        document.querySelectorAll("#model-svg [data-mnode]").forEach((el) => {
+          el.classList.toggle("is-selected", el.getAttribute("data-mnode") === nodeId);
+        });
+        const row = tbody.querySelector(`tr[data-row-id="${nodeId}"]`);
+        if (row) row.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+
+      document.querySelectorAll("#model-svg [data-mnode]").forEach((node) => {
+        const key = node.getAttribute("data-mnode");
+        node.addEventListener("click", () => focusModelRow(key));
+        node.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            focusModelRow(key);
+          }
+        });
+      });
+
+      const summaryBar = document.getElementById("scenario-summary");
+      const scTitle = document.getElementById("sc-title");
+      const scPath = document.getElementById("sc-path");
+      const scLatency = document.getElementById("sc-latency");
+      const scCost = document.getElementById("sc-cost");
+      const scenarioBtns = document.querySelectorAll(".scenario-btn");
+
+      function applyScenario(key) {
+        scenarioBtns.forEach((b) => b.classList.toggle("is-active", b.getAttribute("data-scenario") === key));
+        const sc = SCENARIOS[key];
+        if (!sc) {
+          document.querySelectorAll("#model-svg [data-mnode]").forEach((el) => el.classList.remove("dimmed", "active-node"));
+          document.querySelectorAll("#model-svg [data-edge]").forEach((el) => el.classList.remove("dimmed", "active-edge"));
+          summaryBar.classList.add("hidden");
+          return;
+        }
+        const nodeSet = new Set(sc.nodes);
+        const edgeSet = new Set(sc.edges);
+        document.querySelectorAll("#model-svg [data-mnode]").forEach((el) => {
+          const hit = nodeSet.has(el.getAttribute("data-mnode"));
+          el.classList.toggle("active-node", hit);
+          el.classList.toggle("dimmed", !hit);
+        });
+        document.querySelectorAll("#model-svg [data-edge]").forEach((el) => {
+          const hit = edgeSet.has(el.getAttribute("data-edge"));
+          el.classList.toggle("active-edge", hit);
+          el.classList.toggle("dimmed", !hit);
+        });
+        scTitle.textContent = sc.title;
+        scPath.textContent = sc.path;
+        scLatency.textContent = "延迟 " + sc.latency;
+        scCost.textContent = sc.cost;
+        summaryBar.classList.remove("hidden");
+      }
+
+      scenarioBtns.forEach((btn) => {
+        btn.addEventListener("click", () => applyScenario(btn.getAttribute("data-scenario")));
+      });
+
+      renderModelTable("all");
+    })();
+  </script>
+</body>
+</html>
