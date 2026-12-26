@@ -25,11 +25,14 @@ from .input_injector import (
     press_send_key,
     press_undo_key,
     read_selected_text,
+    read_selection_with_context,
 )
 from .llm import DeepSeekBrain
 from .memory import load_personal_memory
 from .obsidian_note import (
+    LastNoteTracker,
     append_quick_note,
+    format_note_body,
     read_today_notes,
     search_recent_notes,
     strip_note_command_tail,
@@ -177,6 +180,9 @@ class HeyNoteDaemon:
         self.reminders = ReminderStore(
             resolve_reminders_path(settings.reminders_path, settings.project_root)
         )
+        self.last_note = LastNoteTracker()
+        self._last_selection: dict[str, str] | None = None
+        self._last_selection_ts: float = 0.0
         self._pending_due_reminders: deque[Reminder] = deque()
         self._reminder_lock = threading.Lock()
         self.walkie_mode: str = "chat"
@@ -224,7 +230,7 @@ class HeyNoteDaemon:
             min_chars=settings.dictation_polish_min_chars,
         )
         self.agent: ConversationEngine | None = (
-            ConversationEngine(self.brain, self.registry, max_tool_rounds=5)
+            ConversationEngine(self.brain, self.registry, max_tool_rounds=7)
             if self.brain is not None
             else None
         )
@@ -967,26 +973,110 @@ class HeyNoteDaemon:
             play_sleep()
             self._set_state_for_turn(turn_id, STATE_IDLE)
 
-    def _tool_save_note(self, content: str) -> dict[str, object]:
-        cleaned = strip_note_command_tail(content)
-        final_text = self.vocab.apply_local_replacements(cleaned)
+    def _get_fresh_selection(self, max_age_sec: float = 180.0) -> dict[str, str] | None:
+        if self._last_selection is None:
+            return None
+        if (time.monotonic() - self._last_selection_ts) > max_age_sec:
+            return None
+        return self._last_selection
+
+    def _tool_save_note_rich(self, args: dict[str, object]) -> dict[str, object]:
+        raw_content = str(args.get("content", "")).strip()
+        raw_quote = str(args.get("quote", "")).strip()
+        use_last_sel = bool(args.get("use_last_selection", False))
+        include_sel_src = bool(args.get("include_selection_source", False))
+        source_title = str(args.get("source_title", "")).strip()
+        source_url = str(args.get("source_url", "")).strip()
+        source_app = str(args.get("source_app", "")).strip()
+        raw_tags = args.get("tags")
+        tags = [str(t).strip() for t in raw_tags] if isinstance(raw_tags, list) else []
+
+        cleaned_content = self.vocab.apply_local_replacements(strip_note_command_tail(raw_content)) if raw_content else ""
+        if use_last_sel:
+            sel = self._get_fresh_selection()
+            if sel is None or not sel.get("text"):
+                return {"ok": False, "error": "no_cached_selection_call_read_selection_first"}
+            raw_quote = sel["text"]
+            source_title = source_title or sel.get("page_title") or sel.get("window_title") or ""
+            source_url = source_url or sel.get("url") or ""
+            source_app = source_app or sel.get("app_name") or ""
+        elif include_sel_src:
+            sel = self._get_fresh_selection()
+            if sel is not None:
+                source_title = source_title or sel.get("page_title") or sel.get("window_title") or ""
+                source_url = source_url or sel.get("url") or ""
+                source_app = source_app or sel.get("app_name") or ""
+
+        final_text = format_note_body(
+            cleaned_content,
+            quote=raw_quote,
+            source_title=source_title,
+            source_url=source_url,
+            source_app=source_app,
+            tags=tags,
+        )
+        if not final_text:
+            return {"ok": False, "error": "empty_note_content"}
+
         path, entry, is_custom = append_quick_note(
             final_text,
             configured_path=self.settings.obsidian_inbox_path,
             note_format=self.settings.obsidian_note_format,
         )
-        toast_label = "已速记到 Obsidian" if is_custom else "已速记到 HeyNote-Inbox.md"
-        snippet = final_text if len(final_text) <= 22 else final_text[:22] + "…"
-        print(f"[Tool:save_note] 已写入 {path}: {entry}", flush=True)
-        self._emit_activity(f"已速记：{snippet}")
+        self.last_note.record(
+            path=path,
+            entry=entry,
+            note_format=self.settings.obsidian_note_format,
+            preview=cleaned_content or raw_quote or final_text,
+        )
+        has_source = bool(source_title or source_url or source_app)
+        toast_label = (
+            "已摘录到 Obsidian" if (use_last_sel or raw_quote) and is_custom
+            else ("已速记到 Obsidian" if is_custom else "已写入 HeyNote-Inbox.md")
+        )
+        snippet_src = cleaned_content or raw_quote or final_text
+        snippet = snippet_src if len(snippet_src) <= 22 else snippet_src[:22] + "…"
+        print(f"[Tool:save_note] 已写入 {path} ({len(final_text)} chars, src={has_source}, zero_copy={use_last_sel})", flush=True)
+        self._emit_activity(f"已写入：{snippet}")
         self._emit_toast(toast_label)
         self._notify_walkie_result("ok", "NOTE SAVED", 2500)
         play_done()
         return {
             "ok": True,
             "file": path.name,
-            "saved_content": final_text,
+            "saved_chars": len(final_text),
+            "zero_copy_selection": use_last_sel,
+            "has_source": has_source,
+            "tags": tags,
+            "saved_content": final_text[:300] + ("…" if len(final_text) > 300 else ""),
         }
+
+    def _tool_save_note(self, content: str) -> dict[str, object]:
+        return self._tool_save_note_rich({"content": content})
+
+    def _tool_modify_last_note(self, action: str, content: str, tags: list[str]) -> dict[str, object]:
+        cleaned = (
+            self.vocab.apply_local_replacements(strip_note_command_tail(content))
+            if content and action in ("append", "replace")
+            else content
+        )
+        res = self.last_note.modify_last(action, content=cleaned, tags=tags)
+        if res.get("ok"):
+            labels = {
+                "append": "已补充批注",
+                "add_tags": "已补充标签",
+                "replace": "已更新刚才的笔记",
+                "delete": "已删掉刚才的笔记",
+            }
+            label = labels.get(action, "已更新笔记")
+            print(f"[Tool:modify_last_note] {action} -> {res.get('file')}", flush=True)
+            self._emit_activity(label)
+            self._emit_toast(label)
+            play_done()
+        else:
+            print(f"[Tool:modify_last_note] {action} 拒绝: {res}", flush=True)
+            play_sleep()
+        return res
 
     def _tool_read_today_notes(self) -> dict[str, object]:
         path, text, exists = read_today_notes(
@@ -1015,19 +1105,37 @@ class HeyNoteDaemon:
         return {"ok": False, "app": app_name, "error": "open_failed"}
 
     def _tool_read_selection(self) -> dict[str, object]:
-        selected, reason = read_selected_text()
+        ctx, reason = read_selection_with_context()
         if reason == "accessibility_required":
             self._emit_activity("需要开启辅助功能权限")
             self._emit_toast("需要开启辅助功能权限")
             return {"ok": False, "reason": "accessibility_required"}
-        if not selected:
+        if ctx is None or not ctx.get("text"):
+            app_name = ctx.get("app_name", "") if isinstance(ctx, dict) else ""
             self._emit_activity("未检测到选中文本")
             self._emit_toast("未检测到选中文本")
-            return {"ok": False, "reason": "empty_selection"}
-        clipped = selected[:4000]
-        print(f"[Tool:read_selection] 读取 {len(selected)} chars", flush=True)
+            return {"ok": False, "reason": "empty_selection", "app_name": app_name}
+        raw_text = ctx["text"]
+        clipped = raw_text[:3000]
+        cached = dict(ctx)
+        cached["text"] = raw_text[:6000]
+        self._last_selection = cached
+        self._last_selection_ts = time.monotonic()
+        print(
+            f"[Tool:read_selection] 读取 {len(raw_text)} chars "
+            f"app={cached.get('app_name')!r} url={cached.get('url')!r}",
+            flush=True,
+        )
         self._emit_activity(f"划词：{clipped[:18]}{'…' if len(clipped) > 18 else ''}")
-        return {"ok": True, "text": clipped}
+        return {
+            "ok": True,
+            "text": clipped,
+            "char_count": len(raw_text),
+            "app_name": cached.get("app_name", ""),
+            "window_title": cached.get("window_title", ""),
+            "url": cached.get("url", ""),
+            "page_title": cached.get("page_title", ""),
+        }
 
     def _tool_type_text(self, text: str, send: bool) -> dict[str, object]:
         app_name = get_frontmost_app_name()
@@ -1323,6 +1431,12 @@ class HeyNoteDaemon:
                 configured_path=self.settings.obsidian_inbox_path,
                 note_format=self.settings.obsidian_note_format,
             )
+            self.last_note.record(
+                path=path,
+                entry=bullet,
+                note_format=self.settings.obsidian_note_format,
+                preview=final_text,
+            )
             toast_label = "已速记到 Obsidian" if is_custom else "已速记到 HeyNote-Inbox.md"
             snippet = final_text if len(final_text) <= 22 else final_text[:22] + "…"
             print(f"[Note] 已速记到 {path}: {bullet}")
@@ -1429,6 +1543,8 @@ class HeyNoteDaemon:
             open_url_fn=self._tool_open_url,
             set_volume_fn=self._tool_set_system_volume,
             manage_reminder_fn=self._tool_manage_reminder,
+            save_note_rich_fn=self._tool_save_note_rich,
+            modify_last_note_fn=self._tool_modify_last_note,
             allowed_apps=tuple(self.command_table.apps.keys()),
         )
 
@@ -1759,8 +1875,18 @@ class HeyNoteDaemon:
                     return
 
                 if intent.kind == "undo_input":
-                    self._perform_undo(turn_id, redictate=(intent.target == "redictate"))
-                    return
+                    explicit_typing = any(w in cleaned for w in ("输入", "打字", "输出", "打的字"))
+                    inj_ts = self.last_injection.latest_timestamp()
+                    note_ts = self.last_note.latest_timestamp()
+                    should_delegate_to_planner = (
+                        intent.target != "redictate"
+                        and not explicit_typing
+                        and (inj_ts is None or (note_ts is not None and note_ts > inj_ts))
+                        and note_ts is not None
+                    )
+                    if not should_delegate_to_planner:
+                        self._perform_undo(turn_id, redictate=(intent.target == "redictate"))
+                        return
 
                 if intent.kind == "type_text":
                     self._perform_injection(turn_id, intent.target, auto_send=intent.auto_send)
@@ -1861,6 +1987,7 @@ class HeyNoteDaemon:
                     "read_today_notes": "正在查询今天笔记…",
                     "search_recent_notes": "正在检索最近笔记…",
                     "save_note": "正在保存笔记…",
+                    "modify_last_note": "正在更新刚才的笔记…",
                     "open_app": "正在打开应用…",
                     "open_url": "正在打开网页…",
                     "type_text": "正在输入文字…",

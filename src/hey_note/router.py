@@ -271,6 +271,12 @@ _SELECTION_REF_RE = re.compile(
     re.IGNORECASE,
 )
 
+_BACKREF_RE = re.compile(
+    r"(?:刚才那(?:条|段|句|个)|刚才记的|刚刚记的|刚记的|刚才摘录的|上面那(?:条|段|句)|上一条笔记|刚才那条笔记|刚才那条摘录)"
+)
+
+_NOTE_UNDO_TARGET_RE = re.compile(r"(?:笔记|摘录|记录|标签|批注)")
+
 
 _CN_DIGITS = {
     "零": 0,
@@ -623,7 +629,8 @@ def match_intent(
         return LocalIntent(kind="send_now", auto_send=True)
 
     # Guarded voice input undo / undo-and-redictate (handled before dictate_mode / sleep)
-    if len(compact) <= 18:
+    # Phrases explicitly targeting notes/clips bypass undo_input so the planner calls modify_last_note.
+    if len(compact) <= 18 and not _NOTE_UNDO_TARGET_RE.search(stripped):
         if _UNDO_REDICTATE_RE.match(stripped):
             return LocalIntent(kind="undo_input", target="redictate")
         if _UNDO_INPUT_RE.match(stripped):
@@ -687,20 +694,23 @@ def match_intent(
                     return LocalIntent(kind="system_action", target=act_id, reply_text=display)
 
     # One-shot quick note into Obsidian ("速记 明天记得买牛奶" / "记一条笔记 ...")
-    note_match = _QUICK_NOTE_PREFIX_RE.match(stripped)
-    if note_match:
-        raw_body = note_match.group(1).strip()
-        if not _compact(raw_body):
-            return LocalIntent(kind="quick_note_mode")
-        return LocalIntent(kind="quick_note", target=raw_body)
+    # Skip literal quick-note capture whenever the utterance references screen selection or prior notes.
+    has_dynamic_ref = bool(_SELECTION_REF_RE.search(stripped) or _BACKREF_RE.search(stripped))
+    if not has_dynamic_ref:
+        note_match = _QUICK_NOTE_PREFIX_RE.match(stripped)
+        if note_match:
+            raw_body = note_match.group(1).strip()
+            if not _compact(raw_body):
+                return LocalIntent(kind="quick_note_mode")
+            return LocalIntent(kind="quick_note", target=raw_body)
 
-    # Explicit trailing save command ("明天上午10点整整理文章大纲，请帮我记录。")
-    if not _QUESTION_WORD_RE.search(stripped):
-        tail_note_match = _QUICK_NOTE_TAIL_RE.search(stripped)
-        if tail_note_match:
-            body = stripped[: tail_note_match.start()].rstrip(" \t\r\n,，。.!！:：;；、")
-            if _compact(body):
-                return LocalIntent(kind="quick_note", target=body)
+        # Explicit trailing save command ("明天上午10点整整理文章大纲，请帮我记录。")
+        if not _QUESTION_WORD_RE.search(stripped):
+            tail_note_match = _QUICK_NOTE_TAIL_RE.search(stripped)
+            if tail_note_match:
+                body = stripped[: tail_note_match.start()].rstrip(" \t\r\n,，。.!！:：;；、")
+                if _compact(body):
+                    return LocalIntent(kind="quick_note", target=body)
 
     # One-shot dictation with inline text ("帮我输入 明天开会 并发送")
     dict_match = _DICTATE_PREFIX_RE.match(stripped)

@@ -119,9 +119,11 @@ def build_core_registry(
     open_url_fn: Callable[[str], dict[str, Any]] | None = None,
     set_volume_fn: Callable[[str, int | None], dict[str, Any]] | None = None,
     manage_reminder_fn: Callable[[str, str, float | None, str, bool], dict[str, Any]] | None = None,
+    save_note_rich_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    modify_last_note_fn: Callable[[str, str, list[str]], dict[str, Any]] | None = None,
     allowed_apps: Iterable[str] | None = None,
 ) -> ToolRegistry:
-    """Register the 15 core atomic tools for hey-note."""
+    """Register the 16 core atomic tools for hey-note."""
     reg = ToolRegistry()
     allowed_app_tuple = tuple(
         dict.fromkeys(
@@ -133,9 +135,53 @@ def build_core_registry(
 
     def _handle_save_note(args: dict[str, Any]) -> dict[str, Any]:
         content = str(args.get("content", "")).strip()
-        if not content:
+        quote = str(args.get("quote", "")).strip()
+        use_last_sel = bool(args.get("use_last_selection", False))
+        include_sel_src = bool(args.get("include_selection_source", False))
+        source_title = str(args.get("source_title", "")).strip()
+        source_url = str(args.get("source_url", "")).strip()
+        source_app = str(args.get("source_app", "")).strip()
+        raw_tags = args.get("tags")
+        tags = [str(t).strip() for t in raw_tags] if isinstance(raw_tags, list) else []
+        if not content and not quote and not use_last_sel:
             return {"ok": False, "error": "empty_note_content"}
-        return save_note_fn(content)
+        if save_note_rich_fn is not None:
+            return save_note_rich_fn(
+                {
+                    "content": content,
+                    "quote": quote,
+                    "use_last_selection": use_last_sel,
+                    "include_selection_source": include_sel_src,
+                    "source_title": source_title,
+                    "source_url": source_url,
+                    "source_app": source_app,
+                    "tags": tags,
+                }
+            )
+        from .obsidian_note import format_note_body
+
+        body = format_note_body(
+            content,
+            quote=quote,
+            source_title=source_title,
+            source_url=source_url,
+            source_app=source_app,
+            tags=tags,
+        )
+        if not body:
+            return {"ok": False, "error": "empty_note_content"}
+        return save_note_fn(body)
+
+    def _handle_modify_last_note(args: dict[str, Any]) -> dict[str, Any]:
+        if modify_last_note_fn is None:
+            return {"ok": False, "error": "modify_last_note_unavailable"}
+        action = str(args.get("action", "")).strip().lower()
+        content = str(args.get("content", "")).strip()
+        raw_tags = args.get("tags")
+        tags = [str(t).strip() for t in raw_tags] if isinstance(raw_tags, list) else []
+        if not action:
+            return {"ok": False, "error": "missing_action"}
+        return modify_last_note_fn(action, content, tags)
 
     def _handle_open_app(args: dict[str, Any]) -> dict[str, Any]:
         app_name = str(args.get("app_name", "")).strip()
@@ -223,23 +269,78 @@ def build_core_registry(
         ToolSpec(
             name="save_note",
             description=(
-                "将整理后的干净正文写入 Obsidian 笔记。仅在用户已给出具体内容并要记下时调用"
-                "（只说“记一条笔记”无正文时应调 enter_note_mode）。须去口癖、修谐音、去指令前后缀。"
+                "将整理后的干净内容或选区摘录写入 Obsidian 笔记。仅在用户明确要记下/摘录/存进笔记时调用"
+                "（只说“记一条笔记”无正文且未指代选区时应调 enter_note_mode）。"
+                "原样摘录刚读取的选区时，务必传 use_last_selection=true（零拷贝保真并自动附来源，禁止复述大段原文），"
+                "可在 content 传入批注、tags 传入标签；若要存翻译/总结等加工结果，则写入 content 并传 include_selection_source=true。"
             ),
             parameters={
                 "type": "object",
                 "properties": {
                     "content": {
                         "type": "string",
-                        "description": "干净正文（无时间戳和指令词）。",
-                    }
+                        "description": "正文或批注（无时间戳和指令词）。配合 use_last_selection=true 时作为批注。",
+                    },
+                    "use_last_selection": {
+                        "type": "boolean",
+                        "description": "为 true 时零拷贝直接引用刚 read_selection 读到的完整原文及出处。",
+                    },
+                    "include_selection_source": {
+                        "type": "boolean",
+                        "description": "为 true 时把刚 read_selection 读到的出处链接附到加工后的 content 末尾。",
+                    },
+                    "quote": {
+                        "type": "string",
+                        "description": "可选：显式引用块正文（优先使用 use_last_selection=true）。",
+                    },
+                    "source_title": {"type": "string", "description": "可选：来源标题。"},
+                    "source_url": {"type": "string", "description": "可选：来源网址。"},
+                    "source_app": {"type": "string", "description": "可选：来源应用名。"},
+                    "tags": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选：标签列表（不含 # 也可，如 ['选题', '素材']）。",
+                    },
                 },
-                "required": ["content"],
+                "required": [],
             },
             handler=_handle_save_note,
-            capability_summary="写入今天的 Obsidian 笔记",
+            capability_summary="写入今天的 Obsidian 笔记（支持选区零拷贝引用、出处与标签）",
             risk_level="write",
             cue_on_success="note_saved",
+        )
+    )
+
+    reg.register(
+        ToolSpec(
+            name="modify_last_note",
+            description=(
+                "修改、追加批注、补充标签、改写或删除本会话最近写入的一条笔记（10分钟内且未被外部改动时生效）。"
+                "用户说“给刚才那条补句批注/打个标签/改短一点/删掉刚才那条摘录”时必调，切勿重复新建。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["append", "add_tags", "replace", "delete"],
+                        "description": "append=追加批注，add_tags=补充标签，replace=替换正文，delete=删除该条。",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "append 或 replace 时的文本内容。",
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "add_tags 时的标签列表。",
+                    },
+                },
+                "required": ["action"],
+            },
+            handler=_handle_modify_last_note,
+            capability_summary="追加批注、补标签、改写或删除刚才写入的笔记",
+            risk_level="write",
         )
     )
 
@@ -344,10 +445,13 @@ def build_core_registry(
     reg.register(
         ToolSpec(
             name="read_selection",
-            description="读取屏幕上鼠标划选的文字。",
+            description=(
+                "读取屏幕上鼠标划选的文字及来源上下文（text, app_name, window_title, url, page_title, char_count），"
+                "并自动缓存在本地供 save_note(use_last_selection=true) 零拷贝引用。"
+            ),
             parameters={"type": "object", "properties": {}},
             handler=lambda _args: read_selection_fn(),
-            capability_summary="读取屏幕划选文本",
+            capability_summary="读取屏幕划选文本及来源应用/网页上下文",
             risk_level="read",
         )
     )
@@ -527,6 +631,8 @@ class ToolExecutor(ToolRegistry):
         open_url_fn: Callable[[str], dict[str, Any]] | None = None,
         set_volume_fn: Callable[[str, int | None], dict[str, Any]] | None = None,
         manage_reminder_fn: Callable[[str, str, float | None, str, bool], dict[str, Any]] | None = None,
+        save_note_rich_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        modify_last_note_fn: Callable[[str, str, list[str]], dict[str, Any]] | None = None,
         allowed_apps: Iterable[str] | None = None,
     ) -> None:
         super().__init__()
@@ -546,6 +652,8 @@ class ToolExecutor(ToolRegistry):
             open_url_fn=open_url_fn,
             set_volume_fn=set_volume_fn,
             manage_reminder_fn=manage_reminder_fn,
+            save_note_rich_fn=save_note_rich_fn,
+            modify_last_note_fn=modify_last_note_fn,
             allowed_apps=allowed_apps,
         )
         self._specs = dict(core._specs)

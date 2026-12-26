@@ -127,6 +127,13 @@ class LastInjectionTracker:
             self._record = None
             return rec
 
+    def latest_timestamp(self) -> float | None:
+        with self._lock:
+            rec = self._record
+            if rec is None or rec.sent or (self._now() - rec.timestamp) > self.undo_window_sec:
+                return None
+            return rec.timestamp
+
     def clear(self) -> None:
         with self._lock:
             self._record = None
@@ -323,6 +330,83 @@ def read_selected_text(timeout_sec: float = 0.25) -> tuple[str | None, str]:
         return cleaned, "ok"
     except Exception as exc:
         return None, str(exc)
+
+
+_CHROMIUM_BROWSERS = frozenset({"google chrome", "chrome", "arc", "microsoft edge", "brave browser"})
+
+
+def get_frontmost_context(timeout_sec: float = 1.2) -> dict[str, str]:
+    """Best-effort frontmost app name, window title, and browser page URL/title (0 token)."""
+    ctx = {"app_name": "", "window_title": "", "url": "", "page_title": ""}
+    if sys.platform != "darwin":
+        return ctx
+    try:
+        from AppKit import NSWorkspace
+
+        app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        app_name = str(app.localizedName() or "").strip() if app is not None else ""
+        ctx["app_name"] = app_name
+    except Exception:
+        return ctx
+
+    low = app_name.lower()
+    script = ""
+    if low == "safari":
+        script = (
+            'tell application "Safari"\n'
+            '  if (count of documents) > 0 then\n'
+            '    return (URL of front document) & "\t" & (name of front document)\n'
+            '  end if\n'
+            'end tell'
+        )
+    elif low in _CHROMIUM_BROWSERS:
+        script = (
+            f'tell application "{app_name}"\n'
+            '  if (count of windows) > 0 then\n'
+            '    return (URL of active tab of front window) & "\t" & (title of active tab of front window)\n'
+            '  end if\n'
+            'end tell'
+        )
+    if not script:
+        return ctx
+
+    try:
+        proc = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        if proc.returncode == 0:
+            raw = proc.stdout.strip()
+            if "\t" in raw:
+                url, title = raw.split("\t", 1)
+                ctx["url"] = url.strip()
+                ctx["page_title"] = title.strip()
+                ctx["window_title"] = title.strip()
+            elif raw:
+                ctx["url"] = raw
+    except Exception:
+        pass
+    return ctx
+
+
+def read_selection_with_context(timeout_sec: float = 0.25) -> tuple[dict[str, str] | None, str]:
+    """Read selected text via clipboard-preserving Cmd+C plus frontmost app/browser source context."""
+    ctx = get_frontmost_context()
+    selected, reason = read_selected_text(timeout_sec=timeout_sec)
+    if reason == "accessibility_required":
+        return None, reason
+    if not selected or reason != "ok":
+        return ctx, reason or "empty_selection"
+    return {
+        "text": selected,
+        "app_name": ctx["app_name"],
+        "window_title": ctx["window_title"],
+        "url": ctx["url"],
+        "page_title": ctx["page_title"],
+    }, "ok"
 
 
 def paste_text_and_maybe_send(

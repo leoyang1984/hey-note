@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 import re
+import threading
+import time
 
 DEFAULT_FALLBACK_INBOX = Path.home() / "Documents" / "HeyNote-Inbox.md"
 
@@ -228,3 +232,260 @@ def append_quick_note(
     chunks.append(f"{entry}\n")
     target_path.write_text("".join(chunks), encoding="utf-8")
     return target_path, entry, is_custom
+
+
+def _normalize_tags(tags: Iterable[str] | None) -> list[str]:
+    if not tags:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in tags:
+        clean = str(raw).strip().lstrip("#").strip()
+        clean = re.sub(r"\s+", "", clean)
+        if not clean:
+            continue
+        key = clean.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(f"#{clean}")
+    return out
+
+
+_TAG_LINE_RE = re.compile(r"^(?:#[^\s#]+)(?:\s+#[^\s#]+)*$")
+
+
+def _sanitize_source_title(raw: str, max_chars: int = 60) -> str:
+    title = re.sub(r"\s+", " ", raw).strip()
+    if not title:
+        return ""
+    title = re.sub(r"^(?:\(\d+\)|\[\d+\])\s*", "", title).strip()
+    if max_chars > 1 and len(title) > max_chars:
+        title = title[: max_chars - 1].rstrip(" ,，。:：;；\"'“”") + "…"
+    return title.replace("[", r"\[").replace("]", r"\]")
+
+
+def _split_trailing_tag_line(entry: str, note_format: str) -> tuple[str, str]:
+    if note_format == "heading":
+        idx = entry.rfind("\n\n")
+        if idx != -1:
+            tail = entry[idx + 2 :].strip()
+            if _TAG_LINE_RE.match(tail):
+                return entry[:idx], tail
+    return entry, ""
+
+
+def _format_source_line(source_title: str = "", source_url: str = "", source_app: str = "") -> str:
+    title = _sanitize_source_title(source_title)
+    url = source_url.strip()
+    app = source_app.strip()
+    if title and url:
+        head = f"[{title}]({url})"
+    elif url:
+        head = url
+    elif title:
+        head = title
+    else:
+        head = ""
+    if head and app:
+        return f"{head} · {app}"
+    return head or app
+
+
+def format_note_body(
+    content: str = "",
+    *,
+    quote: str = "",
+    source_title: str = "",
+    source_url: str = "",
+    source_app: str = "",
+    tags: Iterable[str] | None = None,
+) -> str:
+    """Build clean Markdown note body supporting verbatim quotes, provenance, annotations, and tags."""
+    q = quote.strip()
+    c = content.strip()
+    source_line = _format_source_line(source_title, source_url, source_app)
+    tag_list = _normalize_tags(tags)
+    parts: list[str] = []
+
+    if q:
+        q_lines = [f"> {line}" if line.strip() else ">" for line in q.splitlines()]
+        if source_line:
+            q_lines.append(">")
+            q_lines.append(f"> — 来源：{source_line}")
+        parts.append("\n".join(q_lines))
+        if c:
+            if "\n" in c:
+                parts.append(c)
+            else:
+                parts.append(f"**批注**：{c}")
+    else:
+        if c:
+            parts.append(c)
+        if source_line:
+            parts.append(f"来源：{source_line}")
+
+    if tag_list:
+        parts.append(" ".join(tag_list))
+
+    return "\n\n".join(parts).strip()
+
+
+@dataclass
+class LastNoteRecord:
+    path: Path
+    entry: str
+    created_at: float
+    note_format: str
+    preview: str
+
+
+class LastNoteTracker:
+    """Tracks the most recent note entry written in this session for safe modify/delete."""
+
+    def __init__(
+        self,
+        window_sec: float = 1800.0,
+        now_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.window_sec = window_sec
+        self._now = now_fn
+        self._lock = threading.Lock()
+        self._record: LastNoteRecord | None = None
+
+    def record(
+        self,
+        path: Path,
+        entry: str,
+        note_format: str = "bullet",
+        preview: str = "",
+    ) -> None:
+        with self._lock:
+            self._record = LastNoteRecord(
+                path=path,
+                entry=entry,
+                created_at=self._now(),
+                note_format=(note_format or "bullet").strip().lower(),
+                preview=(preview or entry).strip()[:80],
+            )
+
+    def latest_timestamp(self) -> float | None:
+        with self._lock:
+            rec = self._record
+            if rec is None or (self._now() - rec.created_at) > self.window_sec:
+                return None
+            return rec.created_at
+
+    def get_active(self) -> LastNoteRecord | None:
+        with self._lock:
+            rec = self._record
+            if rec is None or (self._now() - rec.created_at) > self.window_sec:
+                self._record = None
+                return None
+            return rec
+
+    def modify_last(
+        self,
+        action: str,
+        *,
+        content: str = "",
+        tags: Iterable[str] | None = None,
+    ) -> dict[str, object]:
+        act = (action or "").strip().lower()
+        if act not in ("append", "add_tags", "replace", "delete"):
+            return {"ok": False, "error": f"unsupported_action:{act}"}
+
+        with self._lock:
+            rec = self._record
+            if rec is None:
+                return {"ok": False, "reason": "no_recent_note"}
+            if (self._now() - rec.created_at) > self.window_sec:
+                self._record = None
+                return {"ok": False, "reason": "window_expired"}
+
+            _check_volume_mounted(rec.path)
+            if not rec.path.is_file():
+                return {"ok": False, "reason": "note_file_missing"}
+
+            full_text = rec.path.read_text(encoding="utf-8")
+            trimmed_full = full_text.rstrip()
+            old_entry = rec.entry.rstrip()
+            if not old_entry or not trimmed_full.endswith(old_entry):
+                return {"ok": False, "reason": "note_modified_externally"}
+
+            prefix = trimmed_full[: len(trimmed_full) - len(old_entry)]
+
+            if act == "delete":
+                new_full = prefix.rstrip("\n")
+                new_full = (new_full + "\n") if new_full else ""
+                rec.path.write_text(new_full, encoding="utf-8")
+                deleted_preview = rec.preview
+                self._record = None
+                return {
+                    "ok": True,
+                    "action": "delete",
+                    "file": rec.path.name,
+                    "deleted_preview": deleted_preview,
+                }
+
+            if act == "append":
+                note = content.strip()
+                if not note:
+                    return {"ok": False, "error": "empty_append_content"}
+                sep = "\n\n" if rec.note_format == "heading" else "\n  "
+                addition = f"**批注**：{note}" if (rec.note_format == "heading" and "\n" not in note) else note
+                body_part, existing_tag_line = _split_trailing_tag_line(old_entry, rec.note_format)
+                if existing_tag_line:
+                    new_entry = f"{body_part}\n\n{addition}\n\n{existing_tag_line}"
+                else:
+                    new_entry = f"{old_entry}{sep}{addition}"
+            elif act == "add_tags":
+                tag_list = _normalize_tags(tags)
+                if not tag_list and content.strip():
+                    tag_list = _normalize_tags(re.split(r"[\s,，、;；]+", content.strip()))
+                if not tag_list:
+                    return {"ok": False, "error": "empty_tags"}
+                existing_low = set(re.findall(r"#[^\s#]+", old_entry.lower()))
+                fresh = [t for t in tag_list if t.lower() not in existing_low]
+                if not fresh:
+                    return {
+                        "ok": True,
+                        "action": "add_tags",
+                        "file": rec.path.name,
+                        "tags": tag_list,
+                        "unchanged": True,
+                    }
+                tag_line = " ".join(fresh)
+                body_part, existing_tag_line = _split_trailing_tag_line(old_entry, rec.note_format)
+                if existing_tag_line:
+                    new_entry = f"{body_part}\n\n{existing_tag_line} {tag_line}"
+                else:
+                    sep = "\n\n" if rec.note_format == "heading" else " "
+                    new_entry = f"{old_entry}{sep}{tag_line}"
+            else:  # replace
+                body = content.strip()
+                if not body:
+                    return {"ok": False, "error": "empty_replace_content"}
+                if rec.note_format == "heading":
+                    m_head = re.match(r"^(##\s+\d{2}:\d{2}:\d{2}\n\n)", old_entry)
+                    header = m_head.group(1) if m_head else ""
+                    new_entry = f"{header}{body}"
+                else:
+                    m_bul = re.match(r"^(-\s+\d{2}:\d{2}\s+)", old_entry)
+                    header = m_bul.group(1) if m_bul else ""
+                    lines = body.splitlines()
+                    if len(lines) == 1:
+                        new_entry = f"{header}{lines[0].strip()}"
+                    else:
+                        cont = "\n".join(f"  {ln.rstrip()}" for ln in lines[1:])
+                        new_entry = f"{header}{lines[0].strip()}\n{cont}"
+
+            rec.path.write_text(f"{prefix}{new_entry}\n", encoding="utf-8")
+            rec.entry = new_entry
+            rec.created_at = self._now()
+            rec.preview = new_entry.strip()[:80]
+            return {
+                "ok": True,
+                "action": act,
+                "file": rec.path.name,
+                "preview": rec.preview,
+            }

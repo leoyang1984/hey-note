@@ -24,7 +24,9 @@ from hey_note.agent import ConversationEngine
 from hey_note.config import Settings
 from hey_note.llm import DeepSeekBrain
 from hey_note.obsidian_note import (
+    LastNoteTracker,
     append_quick_note,
+    format_note_body,
     read_today_notes,
     search_recent_notes,
     strip_note_command_tail,
@@ -41,6 +43,11 @@ class SandboxEnv:
     now: datetime = field(default_factory=lambda: datetime(2026, 12, 24, 17, 40, 0))
     fail_write_error: str | None = None
     selection_text: str = ""
+    selection_app: str = "Google Chrome"
+    selection_title: str = "示例文章标题"
+    selection_url: str = "https://example.com/article"
+    cached_selection: dict[str, str] | None = None
+    last_note: LastNoteTracker = field(default_factory=lambda: LastNoteTracker(window_sec=600.0))
     opened_apps: list[str] = field(default_factory=list)
     saved_entries: list[str] = field(default_factory=list)
     typed_texts: list[tuple[str, bool]] = field(default_factory=list)
@@ -48,18 +55,59 @@ class SandboxEnv:
     volume_ops: list[tuple[str, int | None]] = field(default_factory=list)
 
     def make_executor(self) -> ToolRegistry:
-        def _save_note(content: str) -> dict[str, Any]:
+        def _save_note_rich(args: dict[str, Any]) -> dict[str, Any]:
             if self.fail_write_error:
                 return {"ok": False, "error": self.fail_write_error}
-            cleaned = self.vocab.apply_local_replacements(strip_note_command_tail(content))
-            path, _entry, _custom = append_quick_note(
+            raw_content = str(args.get("content", "")).strip()
+            raw_quote = str(args.get("quote", "")).strip()
+            use_last = bool(args.get("use_last_selection", False))
+            inc_src = bool(args.get("include_selection_source", False))
+            src_title = str(args.get("source_title", "")).strip()
+            src_url = str(args.get("source_url", "")).strip()
+            src_app = str(args.get("source_app", "")).strip()
+            tags = list(args.get("tags") or [])
+            if use_last:
+                if not self.cached_selection:
+                    return {"ok": False, "error": "no_cached_selection_call_read_selection_first"}
+                raw_quote = self.cached_selection["text"]
+                src_title = src_title or self.cached_selection["page_title"]
+                src_url = src_url or self.cached_selection["url"]
+                src_app = src_app or self.cached_selection["app_name"]
+            elif inc_src and self.cached_selection:
+                src_title = src_title or self.cached_selection["page_title"]
+                src_url = src_url or self.cached_selection["url"]
+                src_app = src_app or self.cached_selection["app_name"]
+            cleaned = self.vocab.apply_local_replacements(strip_note_command_tail(raw_content)) if raw_content else ""
+            body = format_note_body(
                 cleaned,
+                quote=raw_quote,
+                source_title=src_title,
+                source_url=src_url,
+                source_app=src_app,
+                tags=tags,
+            )
+            path, entry, _custom = append_quick_note(
+                body,
                 configured_path=self.note_template,
                 now=self.now,
                 note_format="heading",
             )
-            self.saved_entries.append(cleaned)
-            return {"ok": True, "file": path.name, "saved_content": cleaned}
+            self.last_note.record(path, entry, note_format="heading", preview=cleaned or raw_quote)
+            self.saved_entries.append(body)
+            return {
+                "ok": True,
+                "file": path.name,
+                "saved_chars": len(body),
+                "zero_copy_selection": use_last,
+                "has_source": bool(src_title or src_url or src_app),
+                "saved_content": body[:300],
+            }
+
+        def _save_note(content: str) -> dict[str, Any]:
+            return _save_note_rich({"content": content})
+
+        def _modify_last_note(action: str, content: str, tags: list[str]) -> dict[str, Any]:
+            return self.last_note.modify_last(action, content=content, tags=tags)
 
         def _read_notes() -> dict[str, Any]:
             if self.fail_write_error:
@@ -76,8 +124,23 @@ class SandboxEnv:
 
         def _read_selection() -> dict[str, Any]:
             if not self.selection_text:
-                return {"ok": False, "reason": "empty_selection"}
-            return {"ok": True, "text": self.selection_text}
+                return {"ok": False, "reason": "empty_selection", "app_name": self.selection_app}
+            self.cached_selection = {
+                "text": self.selection_text,
+                "app_name": self.selection_app,
+                "window_title": self.selection_title,
+                "page_title": self.selection_title,
+                "url": self.selection_url,
+            }
+            return {
+                "ok": True,
+                "text": self.selection_text,
+                "char_count": len(self.selection_text),
+                "app_name": self.selection_app,
+                "window_title": self.selection_title,
+                "page_title": self.selection_title,
+                "url": self.selection_url,
+            }
 
         def _type_text(text: str, send: bool) -> dict[str, Any]:
             self.typed_texts.append((text, send))
@@ -107,6 +170,8 @@ class SandboxEnv:
             search_notes_fn=_search_notes,
             open_url_fn=_open_url,
             set_volume_fn=_set_volume,
+            save_note_rich_fn=_save_note_rich,
+            modify_last_note_fn=_modify_last_note,
         )
 
     def disk_text(self) -> str:
@@ -759,6 +824,148 @@ def run_all(settings: Settings) -> int:
                     "  USER: 算了，取消吧。",
                     f"  BOT : {o2.spoken_text} ({o2.llm_first_ms}ms)",
                 ],
+            )
+        )
+
+        # Helper for S19-S22 rich autonomous clipping scenarios
+        def _make_clip_engine(sb_local: SandboxEnv) -> tuple[DeepSeekBrain, ConversationEngine]:
+            reg = sb_local.make_executor()
+            br = DeepSeekBrain(
+                api_key=settings.deepseek_api_key,
+                model=settings.deepseek_model,
+                base_url=settings.deepseek_base_url,
+                disable_thinking=settings.deepseek_disable_thinking,
+                domain_vocab=sb_local.vocab.domain_vocabulary_str(),
+                tools_schema=reg.openai_schemas(),
+                capabilities_text=reg.describe_capabilities(),
+            )
+            return br, ConversationEngine(br, reg, max_tool_rounds=7)
+
+        # S19: Zero-copy verbatim selection clipping with annotation & provenance
+        long_quote = "Local-first voice assistants keep latency under 100ms for routine actions while reserving cloud reasoning for complex workflows. " * 4
+        sb19 = SandboxEnv(
+            str(base / "s19-{date}.md"),
+            vocab,
+            selection_text=long_quote.strip(),
+            selection_title="Local-First Voice Design",
+            selection_url="https://example.com/local-first-voice",
+        )
+        b19, e19 = _make_clip_engine(sb19)
+        r19, t19, ms19, tr19 = _run_turns(e19, ["把我选中的存进笔记，批注一句：这个思路很清晰"])
+        b19.close()
+        disk19 = sb19.disk_text()
+        used_zc19 = any(e["name"] == "save_note" and e["result"].get("zero_copy_selection") for e in t19)
+        ok19 = (
+            any(e["name"] == "read_selection" for e in t19)
+            and any(e["name"] == "save_note" for e in t19)
+            and used_zc19
+            and "Local-first voice assistants" in disk19
+            and "https://example.com/local-first-voice" in disk19
+            and "这个思路很清晰" in disk19
+        )
+        results.append(
+            ScenarioResult(
+                "S19_clip_zero_copy_source",
+                ok19,
+                [e["name"] for e in t19],
+                len(sb19.saved_entries),
+                sum(ms19) // max(1, len(ms19)),
+                f"zero_copy={used_zc19}, has_url={'https://example.com/local-first-voice' in disk19}",
+                tr19,
+            )
+        )
+
+        # S20: Multi-turn post-clip modification (tag + append + delete)
+        sb20 = SandboxEnv(
+            str(base / "s20-{date}.md"),
+            vocab,
+            selection_text="Good architecture removes accidental complexity before adding rules.",
+            selection_title="Simplicity Notes",
+            selection_url="https://example.com/simplicity",
+        )
+        b20, e20 = _make_clip_engine(sb20)
+        r20, t20, ms20, tr20 = _run_turns(
+            e20,
+            [
+                "把我选中的存进笔记",
+                "给刚才那条加上选题标签，再补一句批注：下期视频可用",
+                "把刚才那条摘录删掉",
+            ],
+        )
+        b20.close()
+        disk20 = sb20.disk_text()
+        ok20 = (
+            any(e["name"] == "modify_last_note" and e["result"].get("ok") for e in t20)
+            and "Good architecture removes" not in disk20
+            and "下期视频可用" not in disk20
+        )
+        results.append(
+            ScenarioResult(
+                "S20_clip_modify_and_delete",
+                ok20,
+                [e["name"] for e in t20],
+                len(sb20.saved_entries),
+                sum(ms20) // max(1, len(ms20)),
+                f"deleted_cleanly={'Good architecture removes' not in disk20}",
+                tr20,
+            )
+        )
+
+        # S21: Processed selection clipping keeps source provenance
+        sb21 = SandboxEnv(
+            str(base / "s21-{date}.md"),
+            vocab,
+            selection_text="Echo cancellation separates speaker playback from microphone capture in real time.",
+            selection_title="Full-Duplex Audio Primer",
+            selection_url="https://example.com/aec-primer",
+        )
+        b21, e21 = _make_clip_engine(sb21)
+        r21, t21, ms21, tr21 = _run_turns(e21, ["把我选中的英文翻译成中文，精简成一句话存进笔记"])
+        b21.close()
+        disk21 = sb21.disk_text()
+        ok21 = (
+            any(e["name"] == "read_selection" for e in t21)
+            and any(e["name"] == "save_note" for e in t21)
+            and "回声消除" in disk21
+            and "https://example.com/aec-primer" in disk21
+        )
+        results.append(
+            ScenarioResult(
+                "S21_clip_translated_source",
+                ok21,
+                [e["name"] for e in t21],
+                len(sb21.saved_entries),
+                sum(ms21) // max(1, len(ms21)),
+                f"has_zh={'回声消除' in disk21}, has_url={'https://example.com/aec-primer' in disk21}",
+                tr21,
+            )
+        )
+
+        # S22: Pure selection Q&A must NOT auto-save note
+        sb22 = SandboxEnv(
+            str(base / "s22-{date}.md"),
+            vocab,
+            selection_text="Idempotency means applying an operation multiple times has the same effect as applying it once.",
+            selection_title="API Design",
+            selection_url="https://example.com/idempotency",
+        )
+        b22, e22 = _make_clip_engine(sb22)
+        r22, t22, ms22, tr22 = _run_turns(e22, ["解释一下我选中的这个概念"])
+        b22.close()
+        ok22 = (
+            any(e["name"] == "read_selection" for e in t22)
+            and not any(e["name"] == "save_note" for e in t22)
+            and len(sb22.saved_entries) == 0
+        )
+        results.append(
+            ScenarioResult(
+                "S22_selection_qa_no_save",
+                ok22,
+                [e["name"] for e in t22],
+                len(sb22.saved_entries),
+                sum(ms22) // max(1, len(ms22)),
+                f"notes={len(sb22.saved_entries)}",
+                tr22,
             )
         )
 

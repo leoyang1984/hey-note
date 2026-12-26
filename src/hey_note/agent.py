@@ -30,7 +30,7 @@ _SHORT_FILLER_OPENING_RE = re.compile(
 _MODE_HANDOFF_NARRATION_RE = re.compile(
     r"^(?:好的?[，,。\s]*|没问题[，,。\s]*|可以[，,。\s]*|行[，,。\s]*)?"
     r"(?:"
-    r"(?:请说|你说吧|你念吧|直接说).*(?:输入|打进去|打字|记录|记下来|内容)"
+    r"(?:请说|你说吧|你念吧|直接说).*(?:输入|打进去|打字|记录|记下来|记进|存进|填到|填进|写进|内容)"
     r"|.*(?:(?:长停顿|语音)?(?:输入|听写|记笔记|速记)模式(?:已经?|已)?(?:开启|打开|就绪|准备好))"
     r"|.*(?:已经?准备好(?:输入|听写|记录|记笔记))"
     r")"
@@ -116,7 +116,7 @@ class ConversationEngine:
         self,
         brain: DeepSeekBrain,
         tool_executor: ToolRegistry,
-        max_tool_rounds: int = 5,
+        max_tool_rounds: int = 7,
     ) -> None:
         self._brain = brain
         self._tools = tool_executor
@@ -417,5 +417,6 @@ class ConversationEngine:
                         self._brain.append_assistant_text(outcome.spoken_text, interrupted=interrupted)
                         break
 
+        self._brain.compact_tool_history()
         outcome.total_ms = int((time.perf_counter() - turn_t0) * 1000)
         return outcome

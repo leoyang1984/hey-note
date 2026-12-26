@@ -569,12 +569,13 @@ def test_polish_and_obsidian(tmp_dir: Path) -> None:
         open_url_fn=lambda u: (opened_urls.append(u), {"ok": True, "url": u})[1],
         set_volume_fn=lambda a, l: (volume_ops.append((a, l)), {"ok": True, "action": a, "volume": l or 50, "muted": False})[1],
     )
-    assert len(executor.names()) == 15
-    assert len(executor.openai_schemas()) == 15
+    assert len(executor.names()) == 16
+    assert len(executor.openai_schemas()) == 16
     assert "undo_last_input" in executor.names()
     assert "manage_reminder" in executor.names()
+    assert "modify_last_note" in executor.names()
     caps = executor.describe_capabilities()
-    for name in ("save_note", "get_frontmost_app", "press_send", "undo_last_input", "get_current_time", "search_recent_notes", "open_url", "set_system_volume"):
+    for name in ("save_note", "modify_last_note", "get_frontmost_app", "press_send", "undo_last_input", "get_current_time", "search_recent_notes", "open_url", "set_system_volume"):
         assert name in caps
     assert executor.execute("undo_last_input", "{}")["ok"] is True
     assert executor.execute("get_current_time", "{}")["weekday"] == "星期四"
@@ -719,6 +720,94 @@ def test_polish_and_obsidian(tmp_dir: Path) -> None:
     assert _wants_deep_thinking("深度思考一下") is True
     assert _wants_deep_thinking("现在几点了") is False
     assert _wants_deep_thinking("帮我打开 Obsidian") is False
+
+    # Dynamic selection / backref router guards (must bypass literal quick_note & undo_input)
+    for phrase in ("记一下我选中的内容", "把我选中的存进笔记", "速记所选内容", "给刚才那条加个批注", "删掉刚才那条摘录"):
+        got = match_intent(phrase)
+        assert got.kind not in ("quick_note", "undo_input"), f"Should bypass literal fast-path: {phrase!r} -> {got}"
+    assert match_intent("删掉刚才那条笔记").kind == "none"
+    assert match_intent("把刚才那条摘录删掉").kind == "none"
+
+    # Rich selection formatting, LastNoteTracker safe edit/delete, and history compaction
+    from hey_note.obsidian_note import LastNoteTracker, format_note_body
+
+    formatted = format_note_body(
+        "可以当视频开头",
+        quote="第一行原话\n第二行原话",
+        source_title="示例文章",
+        source_url="https://example.com/post",
+        source_app="Google Chrome",
+        tags=["选题", "#选题", "素材"],
+    )
+    assert "> 第一行原话\n> 第二行原话" in formatted
+    assert "— 来源：[示例文章](https://example.com/post) · Google Chrome" in formatted
+    assert "**批注**：可以当视频开头" in formatted
+    assert "#选题 #素材" in formatted and formatted.count("#选题") == 1
+
+    # Source title sanitization: unread prefix, newlines, brackets, long truncation
+    long_title = "(1) 用户 [测试]\n" + "这是一段非常非常长的标题内容" * 6
+    sanitized_note = format_note_body(
+        "摘要",
+        source_title=long_title,
+        source_url="https://x.com/example/status/1",
+        source_app="Google Chrome",
+    )
+    assert "(1)" not in sanitized_note
+    assert r"\[测试\]" in sanitized_note
+    assert "…" in sanitized_note and "\n这" not in sanitized_note
+
+    # Default LastNoteTracker window is 1800s (30 min)
+    assert LastNoteTracker().window_sec == 1800.0
+
+    # Distinguish no_recent_note vs window_expired
+    ln_exp_now = [0.0]
+    ln_exp = LastNoteTracker(window_sec=10.0, now_fn=lambda: ln_exp_now[0])
+    assert ln_exp.modify_last("delete")["reason"] == "no_recent_note"
+    ln_exp.record(tmp_dir / "dummy.md", "## 09:00:00\n\nhi", note_format="heading", preview="hi")
+    ln_exp_now[0] = 15.0
+    assert ln_exp.modify_last("delete")["reason"] == "window_expired"
+    assert ln_exp.modify_last("delete")["reason"] == "no_recent_note"
+
+    # Heading mode keeps tags merged on a single bottom line across add_tags & append
+    ln_now = [10.0]
+    ln_tracker = LastNoteTracker(window_sec=60.0, now_fn=lambda: ln_now[0])
+    ln_tpl = str(tmp_dir / "ln-{date}.md")
+    ln_path, ln_entry, _ = append_quick_note(formatted, ln_tpl, now=t1, note_format="heading")
+    ln_tracker.record(ln_path, ln_entry, note_format="heading", preview="第一行原话")
+    assert ln_tracker.modify_last("add_tags", tags=["选题", "深挖"])["ok"] is True
+    after_tags = ln_path.read_text(encoding="utf-8")
+    assert "#选题 #素材 #深挖" in after_tags and after_tags.count("#选题") == 1
+    assert ln_tracker.modify_last("append", content="再补一句")["ok"] is True
+    after_append = ln_path.read_text(encoding="utf-8")
+    assert after_append.index("**批注**：再补一句") < after_append.index("#选题 #素材 #深挖")
+    assert ln_tracker.modify_last("replace", content="精简后的版本")["ok"] is True
+    assert "精简后的版本" in ln_path.read_text(encoding="utf-8") and "## 09:05:00" in ln_path.read_text(encoding="utf-8")
+    assert ln_tracker.modify_last("delete")["ok"] is True
+    assert "精简后的版本" not in ln_path.read_text(encoding="utf-8")
+    # Single-shot delete clears tracker
+    assert ln_tracker.modify_last("delete")["ok"] is False
+
+    # External edit guard refuses destructive modify/delete
+    ln_path2, ln_entry2, _ = append_quick_note("原始条目", ln_tpl, now=t2, note_format="heading")
+    ln_tracker.record(ln_path2, ln_entry2, note_format="heading", preview="原始条目")
+    ln_path2.write_text(ln_path2.read_text(encoding="utf-8") + "\n手写新增行\n", encoding="utf-8")
+    assert ln_tracker.modify_last("delete")["reason"] == "note_modified_externally"
+
+    # Long selection payload compaction keeps provenance intact
+    cb = DeepSeekBrain(api_key="dummy", model="deepseek-flash", max_turns=4)
+    tc_sel = ToolCall(id="sel1", name="read_selection", arguments="{}")
+    long_sel = "长文本摘录。" * 120
+    cb.append_tool_exchange(
+        [tc_sel],
+        [(tc_sel, {"ok": True, "text": long_sel, "app_name": "Google Chrome", "url": "https://example.com"})],
+    )
+    assert cb.compact_tool_history(max_text_chars=200) == 1
+    compacted_obj = _json.loads(cb._history[-1]["content"])
+    assert compacted_obj["compacted"] is True
+    assert "text" not in compacted_obj
+    assert compacted_obj["total_chars"] == len(long_sel)
+    assert compacted_obj["url"] == "https://example.com"
+    cb.close()
 
     print("[PASS] Polish/Vocabulary/ObsidianNote/Tools: scene routing, volume guard, safe tool memory OK")
 

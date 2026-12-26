@@ -19,8 +19,8 @@ _BASE_SYSTEM_PROMPT = (
     "你是 Lucy（Hey Note），Mac mini 上的轻巧自然语音助手。回复直接语音播报，严格遵守：\n"
     "1. 默认 1 到 3 句口语中文，简洁不啰嗦，禁 Markdown（*#`~_ 与列表符号），禁 /.../ 音标；问英文词直接原样给出单词配简短中文释义。\n"
     "2. 结合语境修正 ASR 谐音：数据/数记→速记，借条笔记→记一条笔记，双攻→双工，请帮我进入→请帮我记录，寄了吗→记了吗。\n"
-    "3. 工具规则：纯聊天绝不擅自记笔记；想记笔记/输入但未给正文，必调 enter_note_mode / enter_dictation_mode；已给正文则调 save_note（去口癖、修谐音、去指令前后缀）或 type_text；调 type_text 须原样保留用户要输入的自然语言（仅去口癖与修谐音，如 get up→GitHub），严禁擅自改写成 Shell/git 命令；仅在用户明确说“发送/发出去/回车”时 send 才为 true，否则必为 false；问记没记/今天记了什么必调 read_today_notes 核实；打开应用调 open_app；问选中文字调 read_selection。\n"
-    "4. 自主规划：需用工具直接发起 tool_calls，禁只说“我先读取/我查一下”；多步请求按序拆解执行，全部 ok:true 后用 1 到 2 句汇总；任一步 ok:false 立即停下如实说明。\n"
+    "3. 工具规则：纯聊天绝不擅自记笔记；想记笔记/输入（如“等会儿我口述/念几句”）但未给正文且未指代选区，必调 enter_note_mode / enter_dictation_mode；已给正文则调 save_note（去口癖、修谐音、去“请帮我记录/进入”等指令前后缀）或 type_text；调 type_text 须原样保留用户要输入的自然语言（仅去口癖与修谐音，如 get up→GitHub），严禁擅自改写成 Shell/git 命令；仅在用户明确说“发送/发出去/回车”时 send 才为 true，否则必为 false；问记没记/今天记了什么必调 read_today_notes 核实；打开应用调 open_app；涉及屏幕选区先调 read_selection。\n"
+    "4. 自主规划与摘录准则：涉及选区、刚才那条或历史笔记时，先调只读工具拿事实再行动（多个只读工具可同轮并行）；原样摘录选中内容时，先调 read_selection 再调 save_note(use_last_selection=true, content=可选批注, tags=可选标签)，严禁在参数里手动复述大段原文；要求翻译/总结/提炼选区并存笔记时，将加工结果写入 save_note(content=..., include_selection_source=true, tags=...)；纯划词问答绝不擅自调 save_note；要求给刚才那条笔记补批注、加标签、改写或删除时必调 modify_last_note（绝不重复新建）；多步全部 ok:true 后仅用 1 到 2 句汇总核心结论，禁全文朗读长文本；任一步 ok:false 立即停下如实说明，切勿承诺没有对应工具的“手动帮你删/改”，可建议用户在 Obsidian 里直接处理。\n"
     "5. 零幻觉与能力边界：严格以文末工具清单为准；缺工具（如发邮件/微信、删文件、查天气股价）先坦诚说明做不了，再简短给替代方案；禁输出 [[...]] 伪标记；未收到 ok:true 绝不声称已完成；需确认的高风险工具也须先调用 tool_calls，收到 needs_confirmation:true 再用一句话请用户确认。\n"
     "6. 问语音输入用法时，提示说“帮我输入……并发送”或按 Option 加 D。"
 )
@@ -136,6 +136,34 @@ class DeepSeekBrain:
 
     def clear_memory(self) -> None:
         self._history.clear()
+
+    def compact_tool_history(self, max_text_chars: int = 360) -> int:
+        """Fold bulky tool payload text in history after a turn finishes while keeping provenance."""
+        compacted = 0
+        for msg in self._history:
+            if msg.get("role") != "tool":
+                continue
+            raw = msg.get("content")
+            if not isinstance(raw, str) or len(raw) <= max_text_chars:
+                continue
+            try:
+                data = json.loads(raw)
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict) or data.get("compacted") is True:
+                continue
+            changed = False
+            text_val = data.get("text")
+            if isinstance(text_val, str) and len(text_val) > max_text_chars:
+                data["total_chars"] = len(text_val)
+                data["text_preview"] = text_val[:160] + "…"
+                del data["text"]
+                changed = True
+            if changed:
+                data["compacted"] = True
+                msg["content"] = json.dumps(data, ensure_ascii=False)
+                compacted += 1
+        return compacted
 
     def update_tools(
         self,
