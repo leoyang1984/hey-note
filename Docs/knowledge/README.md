@@ -6,7 +6,8 @@
 
 | 定位 | 文档 | 状态 | 适合什么时候读 |
 | :--- | :--- | :--- | :--- |
-| **共同底子 / 跨端契约** | [ARCHITECTURE.md](../ARCHITECTURE.md) | ✅ 已完成（阶段 1） | 理解 4 级漏斗、7 态状态机、Core vs OS Adapter 接口与 10 条实战不变量 |
+| **共同底子 / 跨端契约** | [ARCHITECTURE.md](../ARCHITECTURE.md) | ✅ 已完成（阶段 1） | 理解 4 级漏斗、7 态状态机、Core vs OS Adapter 接口与 11 条实战不变量 |
+| **交互式架构与模型视图** | [architecture.html](../architecture.html) | ✅ 已完成 | 零外部依赖单页：系统四级漏斗点击检视、6 场景模型路径追踪与分工表 |
 | **第 1 层：给人读的实战复盘** | [building-hey-note.md](./building-hey-note.md) | ✅ 已完成（阶段 2） | 半年后回顾“为什么这么做、踩了哪些反转坑”，或直接用作博客/分享文稿 |
 | **第 3 层：给 Agent 用的可执行蓝图** | [agent-blueprint/SKILL.md](./agent-blueprint/SKILL.md) | ✅ 已完成（阶段 3） | 起新桌面语音工具、移植 Linux/Omarchy 或让 AGY/Codex/Pi 接力施工时加载 |
 | **演进路线与待办** | [ROADMAP.md](../ROADMAP.md) | ✅ 持续维护 | 查看 v0.2 已完成基线、生态扩展与稳定性维护项 |

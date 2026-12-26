@@ -2,6 +2,7 @@
 
 > 本文档是 `hey-note`「**1 份真源 + 3 个投影**」知识库的唯一架构真源，同时承担**跨端移植契约**（macOS 已验证，Linux / Omarchy 为目标适配参考）。
 > 面向人的叙事复盘与面向 Agent 的可执行蓝图均从本文派生；如不变量或接口变化，优先更新本文。
+> 可视化视图：交互式单页 [architecture.html](./architecture.html)（含模块检视与 6 场景路径追踪） · 静态蓝图 [系统架构图](./assets/system-architecture-light.svg) / [深色](./assets/system-architecture-dark.svg) · [模型架构图](./assets/model-architecture-light.svg) / [深色](./assets/model-architecture-dark.svg)。
 
 ---
 
@@ -29,7 +30,7 @@ flowchart TD
     Router -->|"命中"| LocalExec["打开 App / 网址 / 目录 / 音量 / 时间 / 速记 / 听写 / 撤回 / 休眠"]
     LocalExec --> Cues["本地缓存 PCM 提示音 (<30 ms) + 合成开麦音 (115 ms)"]
     Router -->|"未命中 / 复合多步"| Brain["L3a: DeepSeek 流式 ReAct (默认关思考)"]
-    Brain --> Tools["ToolRegistry (14 内置原子工具 + custom_tools + stdio MCP)"]
+    Brain --> Tools["ToolRegistry (15 内置原子工具 + custom_tools + stdio MCP)"]
     Brain --> TTS["L3b: Doubao 3.0 双向 WS (预热 + 6 字首块) -> HTTP PCM -> macOS say"]
     Cues --> Mic
     TTS --> Mic
@@ -96,9 +97,10 @@ stateDiagram-v2
 
 - **语音感知编排**：`wake_vad.py`（KWS + 4 路 VAD）、`stt.py`（SenseVoice）
 - **快路由与配置**：`router.py`（严格优先级）、`commands.py`（`commands.yaml` 校验与降级）
-- **大脑与工具**：`llm.py`（流式 + 安全历史截断）、`agent.py`（最多 5 轮 ReAct + 按需深度思考 + 防假装切模式）、`tools.py`（14 个内置原子工具、单一事实源 Schema + 动态能力清单 + `read / write / confirm`）、`extensions.py`（`shell=False` 本地 CLI）、`mcp_client.py`（纯标准库 stdio JSON-RPC 2.0）
+- **大脑与工具**：`llm.py`（流式 + 安全历史截断）、`agent.py`（最多 5 轮 ReAct + 按需深度思考 + 防假装切模式）、`tools.py`（15 个内置原子工具，含本地持久化提醒 `reminders.py` / `manage_reminder`，单一事实源 Schema + 动态能力清单 + `read / write / confirm`）、`extensions.py`（`shell=False` 本地 CLI）、`mcp_client.py`（纯标准库 stdio JSON-RPC 2.0）
+- **硬件网关**：`device_gateway.py`（CoreS3 手持对讲机局域网 UDP 4215 自动发现 + WS 8790 HMAC 鉴权长连接，复用同一套识别/快路由/大脑/工具链）
 - **上下文与润色**：`memory.py`（`memory.md`，`1200` 字符上限）、`polish.py`（4 场景 Prompt + `<8` 字跳过 + Hex v6 词表）、`obsidian_note.py`（固定收件箱 / `{date}` 模板 / `heading` 格式）
-- **反馈与评测**：`voice_cues.py`（10 条预缓存 PCM）、`sounds.py`（`115 ms` 合成开麦音）、`scripts/self_test.py`、`scripts/eval_user_agent.py`
+- **反馈与评测**：`voice_cues.py`（10 条预缓存 PCM，支持按音色分目录缓存以配合菜单栏热切换音色）、`sounds.py`（`115 ms` 合成开麦音）、`scripts/self_test.py`、`scripts/eval_user_agent.py`
 
 ### 4.2 四个薄 OS 适配接口（Adapters）
 
@@ -133,7 +135,7 @@ stateDiagram-v2
 
 ---
 
-## 5. 十条真机实战护栏不变量（Battle-Tested Invariants）
+## 5. 十一条真机实战护栏不变量（Battle-Tested Invariants）
 
 每一条都对应一次真实踩坑，重构或跨端移植时**不要轻易删掉**：
 
@@ -147,6 +149,7 @@ stateDiagram-v2
 8. **确定性防误发送 + 物理修饰键释放等待**：`type_text` 未在用户原话检测到显式发送意图词时，在代码层强制 `send=False`（不只靠 Prompt）；发送任何合成快捷键前先轮询等待物理修饰键（如 `⌥ D`）松开，避免误拼出 `⌥⌘V`。
 9. **路由优先级、ASR 谐音与反词表抢词**：快路由严格按 `clear_memory → send_now → undo_input → dictate_mode → sleep → quick_note_mode → 复合多步旁路 → time/volume/actions → one-shot → selection → open` 执行；覆盖高频 ASR 谐音（如 `撤销上次输出`、`借条笔记`）；纯 ASCII 词表别名仅作 LLM 提示，不做盲目正则替换。
 10. **扩展风险分级隔离**：`commands.yaml` 仅限白名单零延迟本地动作（禁任意 Shell，URL 仅限 `http/https`）；`custom_tools.json` 强制 `shell=False`；stdio MCP 强制 `allow_tools` 白名单且默认 `risk_level="confirm"`（45 s 语音确认闸门）。
+11. **登录自启必须防早期硬件竞态、防清理脚本自杀并配 AppKit 兜底启动**：`autostart.py` 生成的 LaunchAgent 脚本先等待 `Dock`（Aqua 会话）就绪并静等 `8 s` 让 CoreAudio/菜单栏稳定，再轮询日志确认出现 `Hey Note 已启动`（最多 3 次重试）；清理半启动残留进程时使用 `^` 锚定完整路径的 POSIX ERE 正则（避免 `/bin/sh -c` 下 `pgrep`/`pkill -f` 误杀自身，并规避 18 字符 `HeyNoteAudioBridge` 触发 macOS `MAXCOMLEN=15` 截断）；同时 `menubar.py` 提供幂等 `ensureLaunched()` 与 `1.5 s` 兜底 `NSTimer`，防止系统在登录瞬间丢弃 `applicationDidFinishLaunching_`。
 
 ---
 
@@ -162,4 +165,4 @@ stateDiagram-v2
    - `[Hotkey] 全局快捷键已启用`
    - `[MenuBar] status_item visible=True`
    - `[Audio] 硬件级回声消除已启用 (HeyNoteAudioBridge)`（若出现 `config_changed_restarting` 紧接 `restarted aec_enabled=true` 属正常自愈）
-   - `本地提示语音: 10/10 条已缓存`、`自主规划工具: 14 个已注册`
+   - `本地提示语音: 10/10 条已缓存`、`自主规划工具: 15 个已注册`
