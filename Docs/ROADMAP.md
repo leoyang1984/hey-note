@@ -24,7 +24,9 @@
 - [x] 无痕剪贴板语音输入与发送（支持 `输入 ... 然后发出去`、`语音输入` 长听写、`发送`、物理修饰键释放等待、确定性防误发送护栏及 `Return` / `⌘+Return` 切换）
 - [x] 四重护栏语音听写撤回（`撤回` / `撤回重说` 发送单次 `⌘Z`：校验 25s 时间窗、未发送状态、前台 App 一致、非终端窗口，成功消费后防连撤）+ `undo_last_input` 工具（支持“改成……”连招）及本地听写/撤回同步进对话记忆
 - [x] 全局快捷键（`⌥ Space` 唤醒/打断切换、`⌥ D` 一键语音输入，`CGEventTap` 吞掉按键防误输入）
-- [x] 菜单栏一键开关开机自启（macOS `LaunchAgent`，含外部硬盘挂载等待）
+- [x] 菜单栏一键开关开机自启（macOS `LaunchAgent`：等待 `Dock` 就绪 + `8s` CoreAudio 稳定延迟 + 3 次日志就绪重试 + 半启动残留清理，配合 `menubar.py` `1.5s` `ensureLaunched` 幂等兜底）
+- [x] 菜单栏音色热切换（小何 3.0 / 玲玲 3.0 / 女声 3.0）与分音色 PCM 提示音缓存（切换后仍保持 `<30ms` 零延迟与音色一致）
+- [x] CoreS3 手持对讲机局域网网关（`device_gateway.py`：`UDP 4215` 自动发现 + `WS 8790` HMAC 鉴权，复用同一套识别 / 快路由 / DeepSeek / Obsidian 链路）
 - [x] 场景化语音输入去口癖润色（复用 `hex-config` 四场景 Prompt、`<8` 字跳过、反词表抢词 + 兼容 Hex v6 `vocabulary.json` + ASCII 命令不补中文句号）
 - [x] 划词即问（无痕备份/还原完整剪贴板，`Cmd+C` 读取选区直接提问 DeepSeek）
 - [x] 一句话与长停顿语音速记直写 Obsidian Markdown（支持固定收件箱、`{date}` 每日笔记模板与 `heading` 格式）
@@ -89,9 +91,27 @@
 
 ---
 
+## Phase 5：独立分发与 `.dmg` 安装包（产品化交付）
+
+目标：让没有 Python / `uv` / 终端背景的用户也能拖进 `/Applications` 开箱即用，并为后续正式对外发布或商业授权做好准备。
+
+### 5.1 自包含便携包、数据目录解耦与首次引导（阶段 1 · 可免开发者账号内测）
+- **独立运行时封装**：内置便携版 arm64 `python-build-standalone` + `site-packages`（约 89 MB）+ `src/hey_note` + `HeyNoteAudioBridge` 到 `HeyNote.app/Contents/Resources/`，Swift 启动器改为基于 `Bundle.main` 相对路径加载（彻底去除本机路径与开发机 Python 依赖）。
+- **用户数据与 App 包分离**：运行在 `/Applications/HeyNote.app`（只读）时，将 `.env`、`memory.md`、`commands.yaml`、`reminders.json`、`vocabulary.json`、`custom_tools.json`、`models/`、`voice_cache/` 统一落盘到 `~/Library/Application Support/HeyNote/`（保留仓库开发模式覆盖开关）。
+- **首次启动引导 / 设置窗口**：极简原生窗口（填写 DeepSeek / 豆包 API Key、带进度条一键下载约 266 MB 本地模型、引导授予「麦克风」与「辅助功能」权限）。
+- **一键打包脚本（`scripts/build_dmg.py`）**：使用 `hdiutil` 生成拖拽安装 `.dmg`——在线按需下模型版约 **50–70 MB**（推荐），可选离线全内置模型版约 **280–310 MB**。
+- **阶段验收**：在一台未安装 Python / `uv` / Homebrew 的 Apple Silicon Mac 上拖拽安装后，完成首次引导、唤醒、快路由、云端对话与硬件 AEC 插话。
+
+### 5.2 Apple Developer ID 签名、公证与自动更新（阶段 2 · 正式公开 / 商业交付）
+- **Developer ID 签名 + Hardened Runtime**：使用 Apple Developer ID 证书（`$99/年`）统一签发 `HeyNote.app` 与内嵌 `HeyNoteAudioBridge` / Python 动态库，保证同证书跨版本升级**不丢失 macOS 辅助功能权限**。
+- **官方公证（Notarization）**：接入 `xcrun notarytool` 提交公证并 `stapler staple`，消除 Gatekeeper「无法验证开发者 / 已损坏」拦截。
+- **可选自动更新**：后续视发布节奏接入 Sparkle 等轻量自动更新机制。
+
+---
+
 ## 推荐推进顺序（当前剩余待办）
 
-Phase 1–4 主线里程碑已全部完成，后续聚焦按需扩展与稳定性维护：
+Phase 1–4 主线里程碑已全部完成，后续聚焦按需扩展、稳定性维护与产品化分发：
 
 - [x] `1.1 灵动小胶囊 + 全局快捷键` / `1.2a 开机自启` / `1.2b 可配置指令表（commands.yaml）`
 - [x] `2.1 语音输入润色开关` / `2.2 划词即问` / `2.3 Obsidian 语音速记`
@@ -100,3 +120,5 @@ Phase 1–4 主线里程碑已全部完成，后续聚焦按需扩展与稳定�
 - [ ] **生态扩展（基于现有 `custom_tools.json` / MCP）**：按需接入提醒事项、日历、邮件草稿、天气、搜索等工具
 - [ ] **可选增强**：终端应用强制确认发送（复用 `is_terminal_app()`）、屏幕截图多模态视觉提问
 - [ ] **稳定性维护**：豆包双向 WS 偶发握手超时优化（硬件 AEC `config_changed` 进程内自动恢复已修复）
+- [ ] **`5.1 自包含便携包与 .dmg 内测版`**：内置 Python 运行时 + `Application Support` 数据目录解耦 + 首次引导设置窗 + `scripts/build_dmg.py`
+- [ ] **`5.2 Apple Developer ID 签名与公证`**：正式公开发布 / 商业授权前接入 Developer ID 签名、`notarytool` 公证及可选自动更新
