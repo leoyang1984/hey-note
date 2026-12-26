@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import plistlib
+import re
 import shlex
 import subprocess
 
@@ -13,17 +14,118 @@ LAUNCH_AGENTS_DIR = Path.home() / "Library" / "LaunchAgents"
 PLIST_PATH = LAUNCH_AGENTS_DIR / f"{LAUNCH_AGENT_LABEL}.plist"
 LOG_PATH = Path.home() / "Library" / "Logs" / "hey-note.log"
 
+READY_MARKER = "Hey Note 已启动"
+DEFAULT_STARTUP_DELAY_SEC = 8
+DEFAULT_READY_TIMEOUT_SEC = 30
+DEFAULT_MAX_ATTEMPTS = 3
+
+
+def _escape_ere(value: str) -> str:
+    """Escape POSIX extended regex metacharacters."""
+    return re.sub(r"([\\.^$*+?()\[\]{}|])", r"\\\1", value)
+
+
+def build_launch_agent_script(
+    app_path: Path,
+    log_path: Path = LOG_PATH,
+    *,
+    startup_delay_sec: int = DEFAULT_STARTUP_DELAY_SEC,
+    ready_timeout_sec: int = DEFAULT_READY_TIMEOUT_SEC,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+) -> str:
+    """Build POSIX /bin/sh startup script with Aqua wait, settle delay, cleanup, and retries."""
+    startup_delay_sec = max(0, int(startup_delay_sec))
+    ready_timeout_sec = max(2, int(ready_timeout_sec))
+    max_attempts = max(1, int(max_attempts))
+
+    bin_path = app_path / "Contents" / "MacOS" / "HeyNote"
+    app_pat = f"^{_escape_ere(str(bin_path))}($|[[:space:]])"
+    bridge_pat = (
+        f"^{_escape_ere(str(app_path.parent))}"
+        r"/(HeyNote\.app/Contents/MacOS|bin)/HeyNoteAudioBridge($|[[:space:]])"
+    )
+    ready_polls = max(1, (ready_timeout_sec + 1) // 2)
+
+    lines = [
+        f"APP_PATH={shlex.quote(str(app_path))}",
+        f"APP_BIN={shlex.quote(str(bin_path))}",
+        f"LOG_FILE={shlex.quote(str(log_path))}",
+        f"APP_PAT={shlex.quote(app_pat)}",
+        f"BRIDGE_PAT={shlex.quote(bridge_pat)}",
+        f"READY_MARKER={shlex.quote(READY_MARKER)}",
+        "stop_stale() {",
+        '  if pgrep -f "$APP_PAT" >/dev/null 2>&1 || pgrep -f "$BRIDGE_PAT" >/dev/null 2>&1; then',
+        '    pkill -TERM -f "$APP_PAT" >/dev/null 2>&1 || true',
+        '    pkill -TERM -f "$BRIDGE_PAT" >/dev/null 2>&1 || true',
+        "    s=0",
+        '    while [ "$s" -lt 5 ]; do',
+        '      if ! pgrep -f "$APP_PAT" >/dev/null 2>&1 && ! pgrep -f "$BRIDGE_PAT" >/dev/null 2>&1; then',
+        "        return 0",
+        "      fi",
+        "      sleep 1",
+        "      s=$((s+1))",
+        "    done",
+        '    if pgrep -f "$APP_PAT" >/dev/null 2>&1; then pkill -KILL -f "$APP_PAT" >/dev/null 2>&1 || true; fi',
+        '    if pgrep -f "$BRIDGE_PAT" >/dev/null 2>&1; then pkill -KILL -f "$BRIDGE_PAT" >/dev/null 2>&1 || true; fi',
+        "    sleep 1",
+        "  fi",
+        "}",
+        "i=0",
+        'while [ ! -x "$APP_BIN" ] && [ "$i" -lt 10 ]; do sleep 2; i=$((i+1)); done',
+        'if [ ! -x "$APP_BIN" ]; then echo "[AutoStart] binary not found: $APP_BIN"; exit 1; fi',
+        "w=0",
+        'while ! pgrep -x Dock >/dev/null 2>&1 && [ "$w" -lt 10 ]; do sleep 2; w=$((w+1)); done',
+    ]
+    if startup_delay_sec > 0:
+        lines.append(f"sleep {startup_delay_sec}")
+    lines.extend(
+        [
+            'if pgrep -f "$APP_PAT" >/dev/null 2>&1 && pgrep -f "$BRIDGE_PAT" >/dev/null 2>&1; then',
+            '  echo "[AutoStart] HeyNote already running cleanly, skipping."',
+            "  exit 0",
+            "fi",
+            "attempt=1",
+            f'while [ "$attempt" -le {max_attempts} ]; do',
+            "  stop_stale",
+            '  if [ -f "$LOG_FILE" ]; then START_LINE=$(wc -l < "$LOG_FILE" | tr -d " "); else START_LINE=0; fi',
+            f'  echo "[AutoStart] attempt $attempt/{max_attempts}: launching HeyNote.app"',
+            '  open -a "$APP_PATH"',
+            "  p=0",
+            f'  while [ "$p" -lt {ready_polls} ]; do',
+            "    sleep 2",
+            "    p=$((p+1))",
+            '    if pgrep -f "$APP_PAT" >/dev/null 2>&1 && tail -n +"$((START_LINE + 1))" "$LOG_FILE" 2>/dev/null | grep -qF "$READY_MARKER"; then',
+            '      echo "[AutoStart] HeyNote ready on attempt $attempt"',
+            "      exit 0",
+            "    fi",
+            "  done",
+            f'  echo "[AutoStart] attempt $attempt/{max_attempts} timed out, cleaning up..."',
+            "  stop_stale",
+            f'  if [ "$attempt" -lt {max_attempts} ]; then sleep 3; fi',
+            "  attempt=$((attempt+1))",
+            "done",
+            f'echo "[AutoStart] failed to verify startup after {max_attempts} attempts"',
+            "exit 1",
+        ]
+    )
+    return "\n".join(lines)
+
 
 def build_launch_agent_plist(
     app_path: Path,
     log_path: Path = LOG_PATH,
+    *,
+    startup_delay_sec: int = DEFAULT_STARTUP_DELAY_SEC,
+    ready_timeout_sec: int = DEFAULT_READY_TIMEOUT_SEC,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
 ) -> dict[str, object]:
-    """Build LaunchAgent plist waiting up to 20s for external volume mount before launching app."""
-    bin_path = app_path / "Contents" / "MacOS" / "HeyNote"
-    script = (
-        f'i=0; while [ ! -x {shlex.quote(str(bin_path))} ] && [ "$i" -lt 10 ]; do '
-        'sleep 2; i=$((i+1)); done; '
-        f'[ -x {shlex.quote(str(bin_path))} ] && exec open -a {shlex.quote(str(app_path))}'
+    """Build LaunchAgent plist waiting for volume/Aqua/audio settle with readiness retries."""
+    script = build_launch_agent_script(
+        app_path,
+        log_path=log_path,
+        startup_delay_sec=startup_delay_sec,
+        ready_timeout_sec=ready_timeout_sec,
+        max_attempts=max_attempts,
     )
     return {
         "Label": LAUNCH_AGENT_LABEL,

@@ -266,7 +266,7 @@ def test_macos_menubar_symbols() -> None:
     import hey_note.hotkeys as hotkeys
     from hey_note.hud import FloatingCapsuleHUD
     import hey_note.input_injector as injector
-    from hey_note.menubar import STATE_SYMBOLS, make_symbol_image
+    from hey_note.menubar import HeyNoteMenuBarController, STATE_SYMBOLS, make_symbol_image
 
     assert isinstance(injector.is_accessibility_trusted(), bool)
     for state, sym in STATE_SYMBOLS.items():
@@ -296,8 +296,26 @@ def test_macos_menubar_symbols() -> None:
     assert plist["Label"] == "com.local.heynote"
     assert plist["RunAtLoad"] is True
     assert plist["KeepAlive"] is False
-    assert "sleep 2" in plist["ProgramArguments"][2]
-    assert "open -a" in plist["ProgramArguments"][2]
+    script = plist["ProgramArguments"][2]
+    assert "sleep 2" in script
+    assert "open -a" in script
+    subprocess.run(["/bin/sh", "-n"], input=script, text=True, check=True)
+    assert "pgrep -x Dock" in script
+    assert "sleep 8" in script
+    assert "Hey Note 已启动" in script
+    assert "HeyNoteAudioBridge" in script
+    assert "stop_stale" in script
+    custom_plist = autostart.build_launch_agent_plist(
+        PROJECT_ROOT / "HeyNote.app",
+        startup_delay_sec=0,
+        ready_timeout_sec=4,
+        max_attempts=2,
+    )
+    custom_script = custom_plist["ProgramArguments"][2]
+    subprocess.run(["/bin/sh", "-n"], input=custom_script, text=True, check=True)
+    assert 'attempt" -le 2' in custom_script
+    assert "sleep 8" not in custom_script
+    assert hasattr(HeyNoteMenuBarController, "ensureLaunched")
     print(f"[PASS] MenuBar/HUD/Hotkeys/Autostart: {len(STATE_SYMBOLS)} SF Symbols & unit checks passed")
 
 

@@ -85,7 +85,9 @@ class HeyNoteMenuBarController(NSObject):
         self._launched = False
         return self
 
-    def applicationDidFinishLaunching_(self, notification) -> None:
+    def ensureLaunched(self) -> None:
+        if self._launched:
+            return
         self.setupUI()
         self.startDaemon()
         NSTimer.scheduledTimerWithTimeInterval_repeats_block_(
@@ -98,6 +100,9 @@ class HeyNoteMenuBarController(NSObject):
             False,
             lambda _t: self._log_status_item_state(),
         )
+
+    def applicationDidFinishLaunching_(self, notification) -> None:
+        self.ensureLaunched()
 
     def _log_status_item_state(self) -> None:
         if self.status_item is None:
@@ -714,6 +719,13 @@ def main() -> None:
 
     signal.signal(signal.SIGINT, _handle_sigint)
     signal.signal(signal.SIGTERM, _handle_sigint)
+
+    def _fallback_launch(_timer) -> None:
+        if not controller._launched:
+            print("[MenuBar] applicationDidFinishLaunching_ missed; running fallback launch")
+            controller.ensureLaunched()
+
+    NSTimer.scheduledTimerWithTimeInterval_repeats_block_(1.5, False, _fallback_launch)
 
     AppHelper.runEventLoop()
 
