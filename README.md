@@ -1,14 +1,12 @@
 # hey-note
 
+**English** | [简体中文](README.zh-CN.md)
+
 Lightweight macOS menu bar full-duplex voice assistant with local Chinese `"你好露西"` wake-word detection, ultra-fast `SenseVoice-small` STT, zero-latency local routing (apps, time, volume, dictation, Obsidian quick notes, instant sleep), `DeepSeek deepseek-flash` autonomous multi-step tool calling (with on-demand deep thinking & plain-text personal memory), and `Doubao Seed-TTS 3.0` Bidirectional WebSocket streaming playback with cached local voice cues.
 
 ## Architecture
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="Docs/assets/system-architecture-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="Docs/assets/system-architecture-light.svg">
-  <img alt="hey-note System Architecture (L0–L3 Funnel)" src="Docs/assets/system-architecture-light.svg" width="100%">
-</picture>
+![hey-note System Architecture (L0–L3 Funnel)](Docs/assets/system-architecture-light.svg)
 
 > Interactive version (module inspector, keyboard navigation, and 6-scenario tracer): open [`Docs/architecture.html`](Docs/architecture.html) locally or host via GitHub Pages. Full architectural contract: [`Docs/ARCHITECTURE.md`](Docs/ARCHITECTURE.md).
 
@@ -23,11 +21,7 @@ Lightweight macOS menu bar full-duplex voice assistant with local Chinese `"你�
 
 ### Model Architecture (What Model Handles What)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="Docs/assets/model-architecture-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="Docs/assets/model-architecture-light.svg">
-  <img alt="hey-note End-to-End Model Pipeline & Fallback Chains" src="Docs/assets/model-architecture-light.svg" width="100%">
-</picture>
+![hey-note End-to-End Model Pipeline & Fallback Chains](Docs/assets/model-architecture-light.svg)
 
 | Model / Component | Runtime & Footprint | Handles | Trigger / Fallback |
 | :--- | :--- | :--- | :--- |
@@ -61,9 +55,11 @@ hey-note/
 ├── custom_tools.example.json # Example local CLI tools (shell=False) & stdio MCP servers
 ├── memory.example.md       # Generic template for local plain-text personal memory
 ├── vocabulary.example.json # Hex v6-compatible vocabulary template
+├── LICENSE                 # PolyForm Noncommercial License 1.0.0 (commercial license required)
 ├── pyproject.toml          # Project dependencies and CLI entry points
 ├── uv.lock                 # Locked dependency graph
 ├── README.md
+├── README.zh-CN.md         # Chinese README
 ├── Docs/
 │   ├── ARCHITECTURE.md     # Single Source of Truth & cross-platform OS adapter contracts
 │   ├── architecture.html   # Self-contained interactive architecture & model tracer (offline / GitHub Pages)
@@ -195,3 +191,14 @@ Tools marked `risk_level: "confirm"` pause and require explicit voice confirmati
 - [Docs/ARCHITECTURE.md](Docs/ARCHITECTURE.md) — Architecture SSOT, 4-stage funnel, 7-state machine, OS adapter contracts (macOS / Linux target), and 10 battle-tested invariants.
 - [Docs/knowledge/README.md](Docs/knowledge/README.md) — Retrospective guide (`building-hey-note.md`) and reusable Agent blueprint (`agent-blueprint/SKILL.md`).
 - [Docs/ROADMAP.md](Docs/ROADMAP.md) — `v0.2` baseline, ecosystem extensions, and stability backlog.
+
+## License & Commercial Use
+
+Copyright © 2026 leoyang1984. All rights reserved.
+
+This project is released under the [PolyForm Noncommercial License 1.0.0](LICENSE):
+
+- **Personal & noncommercial use**: Free for personal study, experimentation, hobby projects, and noncommercial organizations.
+- **Commercial use**: **Prohibited** without a separate written commercial license.
+
+For commercial licensing or enterprise inquiries, please contact: `leo.crystalcg@gmail.com`
