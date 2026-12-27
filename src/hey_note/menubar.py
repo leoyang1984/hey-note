@@ -152,7 +152,7 @@ class HeyNoteMenuBarController(NSObject):
         self.menu.setDelegate_(self)
         if self.settings.light_entity_id:
             label = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                "露西 · 灯光开发版 fix6", None, ""
+                "露西 · 灯光开发版 fix7", None, ""
             )
             label.setEnabled_(False)
             self.menu.addItem_(label)

@@ -14,6 +14,7 @@ _KEYCODE_Z = 6
 _KEYCODE_C = 8
 _KEYCODE_V = 9
 _KEYCODE_RETURN = 36
+_PASTE_LOCK = threading.Lock()
 
 DEFAULT_UNDO_WINDOW_SEC = 25.0
 
@@ -413,38 +414,48 @@ def paste_text_and_maybe_send(
     text: str,
     send: bool = False,
     use_cmd_enter: bool = False,
+    cancelled: Callable[[], bool] = lambda: False,
 ) -> tuple[bool, str]:
     """Paste text into the currently focused field while preserving existing clipboard content."""
+    if cancelled():
+        return False, "turn_cancelled"
     if not is_accessibility_trusted():
         open_accessibility_settings(prompt=True)
         return False, "accessibility_required"
     cleaned = text.strip()
     if not cleaned:
         if send:
+            if cancelled():
+                return False, "turn_cancelled"
             return press_send_key(use_cmd_enter=use_cmd_enter)
         return True, "ok"
 
     try:
         from AppKit import NSPasteboard, NSPasteboardTypeString
 
-        pb = NSPasteboard.generalPasteboard()
-        snapshot = _snapshot_pasteboard(pb)
-
-        pb.clearContents()
-        pb.setString_forType_(cleaned, NSPasteboardTypeString)
-
-        # Allow pasteboard change to propagate before Cmd+V
-        time.sleep(0.04)
-        send_key_combo(_KEYCODE_V, command=True)
-        # Allow Electron / web / native inputs to consume pasted content
-        time.sleep(0.20)
-
-        if send:
-            send_key_combo(_KEYCODE_RETURN, command=use_cmd_enter)
-
-        time.sleep(0.30)
-        _restore_pasteboard(pb, snapshot)
-
-        return True, "ok"
+        with _PASTE_LOCK:
+            if cancelled():
+                return False, "turn_cancelled"
+            pb = NSPasteboard.generalPasteboard()
+            snapshot = _snapshot_pasteboard(pb)
+            pb.clearContents()
+            pb.setString_forType_(cleaned, NSPasteboardTypeString)
+            written = pb.changeCount()
+            try:
+                # Wait for the clipboard change, then for the target to consume Cmd+V.
+                time.sleep(0.04)
+                if cancelled():
+                    return False, "turn_cancelled"
+                send_key_combo(_KEYCODE_V, command=True)
+                time.sleep(0.20)
+                if cancelled():
+                    return False, "turn_cancelled"
+                if send:
+                    send_key_combo(_KEYCODE_RETURN, command=use_cmd_enter)
+                time.sleep(0.30)
+                return True, "ok"
+            finally:
+                if pb.changeCount() == written:
+                    _restore_pasteboard(pb, snapshot)
     except Exception as exc:
         return False, str(exc)

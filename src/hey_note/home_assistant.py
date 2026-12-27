@@ -9,6 +9,7 @@ import time
 import httpx
 
 from .performance import tool_event
+from .turn_playback import tool_turn_cancelled
 
 BASE_URL = "http://127.0.0.1:8123"
 CLIENT_ID = "http://127.0.0.1:48123/hey-note"
@@ -159,6 +160,8 @@ class HomeLight:
         if matches(state):
             tool_event("ha_already_satisfied")
             return state
+        if tool_turn_cancelled():
+            raise LightError("灯光指令已取消。")
         service = "turn_on" if turn_on else "turn_off"
         tool_event("ha_request_start")
         try:

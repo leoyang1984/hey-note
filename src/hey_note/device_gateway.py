@@ -58,7 +58,7 @@ class WalkieRemoteAudioIO(BaseAudioIO):
         self._gateway = gateway
         self._ws = ws
         self._done_event = threading.Event()
-        self._sent_samples_16k = 0
+        self._playback_until = 0.0
         self._stopped = False
         self._active = False
         self._tx_buf = bytearray()
@@ -76,14 +76,14 @@ class WalkieRemoteAudioIO(BaseAudioIO):
     def begin_tts_playback(self) -> None:
         with self._lock:
             self._done_event.clear()
-            self._sent_samples_16k = 0
+            self._playback_until = time.monotonic()
             self._stopped = False
             self._active = True
             self._tx_buf.clear()
-        self._gateway.send_json_to(
-            self._ws,
-            {"type": "audio.out.start", "sample_rate": 16000},
-        )
+            self._gateway.send_json_to(
+                self._ws,
+                {"type": "audio.out.start", "sample_rate": 16000},
+            )
 
     def write_tts_pcm(self, pcm_24k_int16: bytes) -> None:
         with self._lock:
@@ -100,14 +100,17 @@ class WalkieRemoteAudioIO(BaseAudioIO):
             while len(self._tx_buf) >= self._TX_CHUNK_BYTES:
                 frames_to_send.append(bytes(self._tx_buf[: self._TX_CHUNK_BYTES]))
                 del self._tx_buf[: self._TX_CHUNK_BYTES]
-            self._sent_samples_16k += len(pcm_16k) // 2
         for frame in frames_to_send:
             with self._lock:
                 if self._stopped:
                     return
-            self._gateway.send_binary_to(self._ws, frame, pace_sec=self._TX_PACE_SEC)
+                self._playback_until = max(time.monotonic(), self._playback_until) + len(frame) / 32000
+                self._gateway.send_binary_to(self._ws, frame, pace_sec=self._TX_PACE_SEC)
 
     def finish_tts_playback(self, cancel_event: threading.Event) -> bool:
+        if cancel_event.is_set():
+            self.stop_tts_playback()
+            return True
         tail = b""
         with self._lock:
             if self._stopped:
@@ -119,13 +122,10 @@ class WalkieRemoteAudioIO(BaseAudioIO):
                 if even_len > 0:
                     tail = bytes(self._tx_buf[:even_len])
                 self._tx_buf.clear()
-            sent_samples = self._sent_samples_16k
-        if tail:
-            self._gateway.send_binary_to(self._ws, tail, pace_sec=0.0)
-        self._gateway.send_json_to(self._ws, {"type": "audio.out.end"})
-
-        timeout_sec = max(3.0, (sent_samples / 16000.0) + 3.0)
-        deadline = time.monotonic() + timeout_sec
+            if tail:
+                self._gateway.send_binary_to(self._ws, tail, pace_sec=0.0)
+            self._gateway.send_json_to(self._ws, {"type": "audio.out.end"})
+            deadline = max(time.monotonic(), self._playback_until) + len(tail) / 32000 + 2.0
         while time.monotonic() < deadline:
             if cancel_event.is_set():
                 self.stop_tts_playback()
@@ -135,9 +135,8 @@ class WalkieRemoteAudioIO(BaseAudioIO):
                     was_stopped = self._stopped
                     self._active = False
                 return was_stopped
-        with self._lock:
-            self._active = False
-        return cancel_event.is_set()
+        self.stop_tts_playback()
+        return True
 
     def stop_tts_playback(self) -> None:
         with self._lock:
@@ -146,10 +145,10 @@ class WalkieRemoteAudioIO(BaseAudioIO):
             self._active = False
             self._tx_buf.clear()
             self._done_event.set()
-        if was_active:
-            self._gateway.clear_pending_binary_and_send_json(
-                self._ws, {"type": "audio.out.stop"}
-            )
+            if was_active:
+                self._gateway.clear_pending_binary_and_send_json(
+                    self._ws, {"type": "audio.out.stop"}
+                )
 
     def mark_playback_done(self) -> None:
         self._done_event.set()

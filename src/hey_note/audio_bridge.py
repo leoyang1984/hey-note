@@ -252,21 +252,30 @@ class AECAudioBridge(BaseAudioIO):
 
     def begin_tts_playback(self) -> None:
         self._playback_done_event.clear()
+        self._playback_until = time.monotonic()
 
     def write_tts_pcm(self, pcm_24k_int16: bytes) -> None:
         if pcm_24k_int16:
             self._send_cmd(_CMD_PLAY, pcm_24k_int16)
+            self._playback_until = max(time.monotonic(), self._playback_until) + (
+                len(pcm_24k_int16) / (2 * self._tts_sample_rate)
+            )
 
     def finish_tts_playback(self, cancel_event: threading.Event) -> bool:
+        if cancel_event.is_set():
+            self.stop_tts_playback()
+            return True
         self._send_cmd(_CMD_END)
+        deadline = max(time.monotonic(), self._playback_until) + 2.0
         while not self._playback_done_event.is_set():
-            if cancel_event.is_set():
+            if cancel_event.is_set() or time.monotonic() >= deadline:
                 self.stop_tts_playback()
                 return True
             self._playback_done_event.wait(timeout=0.02)
         return cancel_event.is_set()
 
     def stop_tts_playback(self) -> None:
+        self._playback_done_event.clear()
         self._send_cmd(_CMD_STOP)
         self._playback_done_event.wait(timeout=0.2)
 

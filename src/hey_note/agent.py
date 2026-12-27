@@ -15,6 +15,7 @@ from .llm import DeepSeekBrain, StreamTurnState, ToolCall, join_speech_chunks
 from .system_tools import format_time_speech, format_volume_speech
 from .tools import ToolRegistry
 from .performance import mark
+from .turn_playback import run_turn_tool
 
 SpeakStreamFn = Callable[[Iterator[str], Callable[[], None] | None], tuple[str, bool]]
 _SLOW_TOOLS = frozenset({"read_selection", "read_today_notes", "search_recent_notes"})
@@ -148,25 +149,32 @@ class ConversationEngine:
         self._tools = tool_executor
         self._max_tool_rounds = max_tool_rounds
         self._pending_confirmation: PendingConfirmation | None = None
+        self._confirm_lock = threading.Lock()
 
     def set_registry(self, registry: ToolRegistry) -> None:
         self._tools = registry
-        self._pending_confirmation = None
+        self.discard_pending_confirmation()
+
+    def discard_pending_confirmation(self) -> None:
+        with self._confirm_lock:
+            self._pending_confirmation = None
+
+    def _get_pending_locked(self) -> PendingConfirmation | None:
+        pending = self._pending_confirmation
+        if pending is not None and time.monotonic() - pending.created_at > _PENDING_CONFIRM_TTL_SEC:
+            self._pending_confirmation = None
+            return None
+        return pending
 
     def has_pending_confirmation(self) -> bool:
-        pending = self._pending_confirmation
-        if pending is None:
-            return False
-        if (time.monotonic() - pending.created_at) > _PENDING_CONFIRM_TTL_SEC:
-            self._pending_confirmation = None
-            return False
-        return True
+        with self._confirm_lock:
+            return self._get_pending_locked() is not None
 
     def get_pending_confirmation_info(self) -> dict[str, object] | None:
-        if not self.has_pending_confirmation():
+        with self._confirm_lock:
+            pending = self._get_pending_locked()
+        if pending is None:
             return None
-        pending = self._pending_confirmation
-        assert pending is not None
         remaining = _PENDING_CONFIRM_TTL_SEC - (time.monotonic() - pending.created_at)
         return {
             "tool_name": pending.tool_name,
@@ -187,6 +195,9 @@ class ConversationEngine:
     ) -> TurnOutcome:
         turn_t0 = time.perf_counter()
         outcome = TurnOutcome()
+        if cancel_event.is_set():
+            outcome.interrupted = True
+            return outcome
         self._brain.append_user_message(user_text)
         multistep_hint = _looks_multistep(user_text)
         deep_think = _wants_deep_thinking(user_text)
@@ -197,6 +208,8 @@ class ConversationEngine:
         def _deliver_stream(stream: Iterator[str]) -> tuple[str, bool]:
             if working_done_event is not None:
                 working_done_event.wait(timeout=1.5)
+            if cancel_event.is_set():
+                return "", True
             if on_before_speak is not None and not on_before_speak():
                 return "", True
             if speak_stream_fn is not None:
@@ -208,23 +221,35 @@ class ConversationEngine:
                 parts.append(piece)
             return join_speech_chunks(parts), False
 
+        def _remember_reply(text: str, interrupted: bool = False) -> None:
+            if not cancel_event.is_set():
+                self._brain.append_assistant_text(text, interrupted=interrupted)
+
         # Handle active voice confirmation gate before starting a fresh planning loop
-        if self.has_pending_confirmation():
-            pending = self._pending_confirmation
-            assert pending is not None
+        with self._confirm_lock:
+            pending = None if cancel_event.is_set() else self._get_pending_locked()
+            if pending is not None:
+                self._pending_confirmation = None
+        if pending is not None:
             decision = _match_confirm_decision(user_text)
             if decision == "cancel":
-                self._pending_confirmation = None
                 msg = "好的，已经取消，没有执行。"
                 spoken, interrupted = _deliver_stream(iter([msg]))
                 outcome.spoken_text = spoken or msg
                 outcome.interrupted = interrupted
-                self._brain.append_assistant_text(outcome.spoken_text, interrupted=interrupted)
+                _remember_reply(outcome.spoken_text, interrupted=interrupted)
                 outcome.total_ms = int((time.perf_counter() - turn_t0) * 1000)
                 return outcome
             if decision == "confirm":
-                self._pending_confirmation = None
-                res = self._tools.execute(pending.tool_name, pending.arguments, confirmed=True)
+                if cancel_event.is_set():
+                    outcome.interrupted = True
+                    return outcome
+                res = run_turn_tool(
+                    cancel_event, self._tools.execute, pending.tool_name, pending.arguments, confirmed=True
+                )
+                if cancel_event.is_set():
+                    outcome.interrupted = True
+                    return outcome
                 outcome.tool_events.append(
                     {"name": pending.tool_name, "arguments": pending.arguments, "result": res, "confirmed": True}
                 )
@@ -236,9 +261,6 @@ class ConversationEngine:
                 tc_obj = ToolCall(id="confirm_exec", name=pending.tool_name, arguments=pending.arguments)
                 self._brain.append_tool_exchange([tc_obj], [(tc_obj, res)])
                 # Let LLM summarize the real confirmed result concisely
-            else:
-                # User moved on to a different request; clear stale confirmation safely
-                self._pending_confirmation = None
 
         did_nudge_tool = False
         for round_idx in range(self._max_tool_rounds):
@@ -272,6 +294,12 @@ class ConversationEngine:
             )
 
             first_piece = next(gen, None)
+            if cancel_event.is_set():
+                close = getattr(gen, "close", None)
+                if close is not None:
+                    close()
+                outcome.interrupted = True
+                break
             mark("model_return", round_idx + 1)
             if outcome.llm_first_ms == 0:
                 outcome.llm_first_ms = int((time.perf_counter() - turn_t0) * 1000)
@@ -307,7 +335,7 @@ class ConversationEngine:
                 spoken, interrupted = _deliver_stream(stream)
                 outcome.spoken_text = spoken
                 outcome.interrupted = interrupted
-                self._brain.append_assistant_text(spoken, interrupted=interrupted)
+                _remember_reply(spoken, interrupted=interrupted)
                 break
 
             if not state.tool_calls:
@@ -338,6 +366,8 @@ class ConversationEngine:
 
             results: list[tuple[ToolCall, dict[str, Any]]] = []
             for tc in state.tool_calls:
+                if cancel_event.is_set():
+                    break
                 # Deterministic safety guard: never auto-send type_text unless user explicitly asked to send
                 if tc.name == "type_text" and not _has_explicit_send_intent(user_text):
                     try:
@@ -350,7 +380,11 @@ class ConversationEngine:
                 if tc.name == "control_light" and not _allows_light_tool(user_text, tc.arguments):
                     res = {"ok": False, "error": "请直接说出客厅吸顶灯的控制指令。"}
                 else:
-                    res = self._tools.execute(tc.name, tc.arguments)
+                    if cancel_event.is_set():
+                        break
+                    res = run_turn_tool(cancel_event, self._tools.execute, tc.name, tc.arguments)
+                if cancel_event.is_set():
+                    break
                 results.append((tc, res))
                 outcome.tool_events.append(
                     {"name": tc.name, "arguments": tc.arguments, "result": res}
@@ -358,17 +392,22 @@ class ConversationEngine:
                 if tc.name == "open_app" and res.get("ok") is True:
                     outcome.did_open_app = True
                 if res.get("needs_confirmation") is True:
-                    self._pending_confirmation = PendingConfirmation(
-                        tool_name=tc.name,
-                        arguments=tc.arguments,
-                        created_at=time.monotonic(),
-                    )
+                    with self._confirm_lock:
+                        if not cancel_event.is_set():
+                            self._pending_confirmation = PendingConfirmation(
+                                tool_name=tc.name,
+                                arguments=tc.arguments,
+                                created_at=time.monotonic(),
+                            )
                 if on_tool_event is not None:
                     try:
                         on_tool_event(tc.name, res)
                     except Exception:
                         pass
 
+            if cancel_event.is_set():
+                outcome.interrupted = True
+                break
             self._brain.append_tool_exchange(state.tool_calls, results)
 
             # Task-mode hand-offs always return immediately into dedicated calm capture mode
@@ -387,12 +426,12 @@ class ConversationEngine:
                         if played:
                             outcome.spoken_text = prompt_text
                             outcome.interrupted = interrupted
-                            self._brain.append_assistant_text(prompt_text, interrupted=interrupted)
+                            _remember_reply(prompt_text, interrupted=interrupted)
                             break
                     spoken, interrupted = _deliver_stream(iter([prompt_text]))
                     outcome.spoken_text = spoken or prompt_text
                     outcome.interrupted = interrupted
-                    self._brain.append_assistant_text(outcome.spoken_text, interrupted=interrupted)
+                    _remember_reply(outcome.spoken_text, interrupted=interrupted)
                     break
 
             # Verified single-step short-circuit ONLY on non-multistep round 0 requests
@@ -409,7 +448,7 @@ class ConversationEngine:
                             from .voice_cues import VOICE_CUES
                             outcome.spoken_text = VOICE_CUES["light_done"]
                             outcome.interrupted = interrupted
-                            self._brain.append_assistant_text(outcome.spoken_text, interrupted=interrupted)
+                            _remember_reply(outcome.spoken_text, interrupted=interrupted)
                             break
                     if tc.name == "save_note":
                         confirm = "已经整理好，记进今天的笔记了。"
@@ -418,36 +457,36 @@ class ConversationEngine:
                             if played:
                                 outcome.spoken_text = confirm
                                 outcome.interrupted = interrupted
-                                self._brain.append_assistant_text(confirm, interrupted=interrupted)
+                                _remember_reply(confirm, interrupted=interrupted)
                                 break
                         spoken, interrupted = _deliver_stream(iter([confirm]))
                         outcome.spoken_text = spoken
                         outcome.interrupted = interrupted
-                        self._brain.append_assistant_text(spoken, interrupted=interrupted)
+                        _remember_reply(spoken, interrupted=interrupted)
                         break
                     if tc.name == "open_app":
                         app_name = str(res.get("app", ""))
                         if play_cue_fn is not None:
                             play_cue_fn("app_opened")
-                        self._brain.append_assistant_text(f"已为你打开 {app_name}。")
+                        _remember_reply(f"已为你打开 {app_name}。")
                         break
                     if tc.name == "open_url":
                         if play_cue_fn is not None:
                             play_cue_fn("app_opened")
-                        self._brain.append_assistant_text("已为你打开网页。")
+                        _remember_reply("已为你打开网页。")
                         break
                     if tc.name == "type_text":
                         sent = bool(res.get("sent"))
                         if play_cue_fn is not None:
                             play_cue_fn("dictate_sent" if sent else "dictate_done")
-                        self._brain.append_assistant_text(
+                        _remember_reply(
                             "已经输入并发送了。" if sent else "已经输好了。"
                         )
                         break
                     if tc.name == "press_send":
                         if play_cue_fn is not None:
                             play_cue_fn("dictate_sent")
-                        self._brain.append_assistant_text("已经输入并发送了。")
+                        _remember_reply("已经输入并发送了。")
                         break
                     if tc.name == "get_current_time":
                         include_date = any(w in user_text for w in ("几号", "几日", "几月", "日期"))
@@ -455,16 +494,17 @@ class ConversationEngine:
                         spoken, interrupted = _deliver_stream(iter([reply]))
                         outcome.spoken_text = spoken or reply
                         outcome.interrupted = interrupted
-                        self._brain.append_assistant_text(outcome.spoken_text, interrupted=interrupted)
+                        _remember_reply(outcome.spoken_text, interrupted=interrupted)
                         break
                     if tc.name == "set_system_volume":
                         reply = format_volume_speech(res)
                         spoken, interrupted = _deliver_stream(iter([reply]))
                         outcome.spoken_text = spoken or reply
                         outcome.interrupted = interrupted
-                        self._brain.append_assistant_text(outcome.spoken_text, interrupted=interrupted)
+                        _remember_reply(outcome.spoken_text, interrupted=interrupted)
                         break
 
-        self._brain.compact_tool_history()
+        if not cancel_event.is_set():
+            self._brain.compact_tool_history()
         outcome.total_ms = int((time.perf_counter() - turn_t0) * 1000)
         return outcome

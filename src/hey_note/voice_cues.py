@@ -120,14 +120,16 @@ class VoiceCuePlayer:
         fallback_fn: Callable[[], None] | None = None,
     ) -> tuple[bool, bool]:
         """Play a cached voice cue through audio_io. Returns (played_voice, interrupted)."""
+        ev = cancel_event if cancel_event is not None else threading.Event()
+        if ev.is_set():
+            return False, True
         with self._lock:
             pcm = self._pcm_cache.get(key)
         if not pcm or audio_io is None:
-            if fallback_fn is not None:
+            if fallback_fn is not None and not ev.is_set():
                 fallback_fn()
-            return False, False
+            return False, ev.is_set()
 
-        ev = cancel_event if cancel_event is not None else threading.Event()
         slice_bytes = int(self.sample_rate * 0.04) * 2  # 40ms @ 24kHz int16
         interrupted = False
 
@@ -151,7 +153,7 @@ class VoiceCuePlayer:
                 audio_io.stop_tts_playback()
             except Exception:
                 pass
-            if fallback_fn is not None:
+            if fallback_fn is not None and not ev.is_set():
                 fallback_fn()
-            return False, False
+            return False, ev.is_set()
         return True, interrupted

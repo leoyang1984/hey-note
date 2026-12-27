@@ -26,6 +26,7 @@ from hey_note.llm import DeepSeekBrain
 from hey_note.stt import SenseVoiceSTT
 from hey_note.tools import build_core_registry
 from hey_note.tts import DoubaoBidiWebSocketSession, DoubaoStreamingTTS
+from hey_note.turn_playback import PlaybackGate
 from hey_note.voice_cues import VoiceCuePlayer
 
 SENTINEL = "private-fixture-must-not-appear"
@@ -54,7 +55,8 @@ def fixture(clock, enabled, extra):
     d._barge_preroll = deque(maxlen=8)
     d._pending_listen_mode = "listen"
     d._force_finish_capture = threading.Event()
-    d.cancel_event = threading.Event()
+    d._turn_cancel = threading.Event()
+    d._playback_gate = PlaybackGate()
     d.stop_event = threading.Event()
     d.wake, d.vad, d.barge_vad = Mock(), Mock(), Mock()
     d._enter_followup_after_guard = Mock()
@@ -386,7 +388,7 @@ def main():
         )
     assert rows[1]["ms"]["model_1_content"] == 120
     assert rows[1]["ms"]["play_1_synthesis"] == 80
-    assert rows[2]["ms"]["stop_request"] == 15
+    assert rows[2]["ms"]["stop_request"] == 0  # scheduling stop does not wait for the output device
     delayed, out = replay(extra=300, repeats=1)
     assert out == baseline[:3]
     for normal, slow in zip(rows, delayed["turns"]):

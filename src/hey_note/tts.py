@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 import json
 import queue
 import subprocess
@@ -14,27 +14,12 @@ import urllib.parse
 import uuid
 
 import httpx
-import numpy as np
 import sounddevice as sd
 from websockets.sync.client import connect as ws_connect
 from websockets.protocol import State
 
 from .audio_bridge import BaseAudioIO
 from .performance import bound, playback, play_event
-
-
-def _apply_fade_out(pcm_bytes: bytes, fade_ms: int = 30, sample_rate: int = 24000) -> bytes:
-    if len(pcm_bytes) % 2:
-        pcm_bytes = pcm_bytes[:-1]
-    if not pcm_bytes:
-        return b""
-    samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32)
-    if samples.size == 0:
-        return pcm_bytes
-    fade_len = min(samples.size, int(sample_rate * fade_ms / 1000))
-    ramp = np.linspace(1.0, 0.0, fade_len, dtype=np.float32)
-    samples[-fade_len:] *= ramp
-    return np.clip(samples, -32768, 32767).astype(np.int16).tobytes()
 
 
 class DoubaoBidiWebSocketSession:
@@ -211,6 +196,8 @@ class DoubaoStreamingTTS:
         )
 
     def _fallback_say(self, text: str, cancel_event: threading.Event) -> bool:
+        if cancel_event.is_set():
+            return True
         if sys.platform != "darwin":
             return False
         proc = subprocess.Popen(
@@ -249,6 +236,10 @@ class DoubaoStreamingTTS:
         sent_parts: list[str] = []
         got_audio = False
         interrupted = False
+        if cancel_event.is_set():
+            if bidi_session is not None:
+                bidi_session.close(wait=False)
+            return "", True
 
         if bidi_session is not None and not bidi_session.is_usable():
             bidi_session.close(wait=False)
@@ -315,11 +306,14 @@ class DoubaoStreamingTTS:
 
         carry = b""
         slice_bytes = int(self._sample_rate * 0.04) * 2
+        progress_deadline = time.monotonic() + 8.0
         try:
             while True:
                 if cancel_event.is_set():
                     interrupted = True
                     break
+                if time.monotonic() >= progress_deadline:
+                    raise TimeoutError("Doubao WS audio stalled")
                 try:
                     raw = ws.recv(timeout=0.08)
                 except TimeoutError:
@@ -348,6 +342,7 @@ class DoubaoStreamingTTS:
                         carry = b""
                     if not data:
                         continue
+                    progress_deadline = time.monotonic() + 8.0
                     if not got_audio:
                         play_event("first_pcm")
                         got_audio = True
@@ -373,9 +368,6 @@ class DoubaoStreamingTTS:
                         for offset in range(0, len(data), slice_bytes):
                             chunk = data[offset : offset + slice_bytes]
                             if cancel_event.is_set():
-                                faded = _apply_fade_out(chunk, fade_ms=30, sample_rate=self._sample_rate)
-                                if faded:
-                                    out_stream.write(faded)
                                 interrupted = True
                                 break
                             out_stream.write(chunk)
@@ -395,7 +387,10 @@ class DoubaoStreamingTTS:
                     interrupted = audio_io.finish_tts_playback(cancel_event)
             elif out_stream is not None:
                 try:
-                    out_stream.stop()
+                    if interrupted or cancel_event.is_set():
+                        out_stream.abort()
+                    else:
+                        out_stream.stop()
                     out_stream.close()
                 except Exception:
                     pass
@@ -423,6 +418,9 @@ class DoubaoStreamingTTS:
                 return "", False
             if not cancel_event.is_set():
                 print(f"[TTS] 双向 WebSocket 接收中断: {exc}")
+            interrupted = True
+            if audio_io is not None and got_audio:
+                audio_io.stop_tts_playback()
         finally:
             if cancel_event.is_set():
                 try:
@@ -522,12 +520,11 @@ class DoubaoStreamingTTS:
             raise RuntimeError("Doubao TTS returned empty PCM audio")
         return bytes(out)
 
-    def _stream_doubao_pcm(
+    def _iter_doubao_pcm(
         self,
         text: str,
-        pcm_queue: queue.Queue[tuple[str, object]],
         cancel_event: threading.Event,
-    ) -> None:
+    ) -> Iterator[bytes]:
         headers = {
             "Content-Type": "application/json",
             "X-Api-Key": self._api_key,
@@ -585,8 +582,7 @@ class DoubaoStreamingTTS:
                     if data:
                         play_event("first_pcm")
                         got_audio = True
-                        if not self._put_item(pcm_queue, ("pcm", data), cancel_event):
-                            return
+                        yield data
                 elif event == "error" or obj.get("error"):
                     raise RuntimeError(f"Doubao TTS stream error: {obj}")
 
@@ -603,6 +599,8 @@ class DoubaoStreamingTTS:
         on_first_audio: Callable[[], None] | None = None,
     ) -> tuple[str, bool]:
         """HTTP PCM streaming + producer-consumer prefetch queue (fallback path)."""
+        if cancel_event.is_set():
+            return "", True
         pcm_queue: queue.Queue[tuple[str, object]] = queue.Queue(maxsize=64)
 
         def producer() -> None:
@@ -615,10 +613,17 @@ class DoubaoStreamingTTS:
                         return
                     if not self._put_item(pcm_queue, ("sentence_start", text), cancel_event):
                         return
+                    queued_audio = False
                     try:
-                        self._stream_doubao_pcm(text, pcm_queue, cancel_event)
+                        for data in self._iter_doubao_pcm(text, cancel_event):
+                            if not self._put_item(pcm_queue, ("pcm", data), cancel_event):
+                                return
+                            queued_audio = True
                     except Exception as exc:
                         if cancel_event.is_set():
+                            return
+                        if queued_audio:
+                            self._put_item(pcm_queue, ("partial_failure", None), cancel_event)
                             return
                         if not self._put_item(pcm_queue, ("fallback", (text, str(exc))), cancel_event):
                             return
@@ -661,8 +666,14 @@ class DoubaoStreamingTTS:
                     if not prod_thread.is_alive():
                         break
                     continue
+                if cancel_event.is_set():
+                    interrupted = True
+                    break
 
                 if kind == "done":
+                    break
+                if kind == "partial_failure":
+                    interrupted = True
                     break
                 if kind == "sentence_start":
                     text = str(payload)
@@ -695,9 +706,6 @@ class DoubaoStreamingTTS:
                             if not chunk:
                                 continue
                             if cancel_event.is_set():
-                                faded = _apply_fade_out(chunk, fade_ms=30, sample_rate=self._sample_rate)
-                                if faded:
-                                    out_stream.write(faded)
                                 interrupted = True
                                 break
                             if not first_audio_fired:
@@ -720,7 +728,10 @@ class DoubaoStreamingTTS:
             prod_thread.join(timeout=1.0)
             if out_stream is not None:
                 try:
-                    out_stream.stop()
+                    if interrupted or cancel_event.is_set():
+                        out_stream.abort()
+                    else:
+                        out_stream.stop()
                     out_stream.close()
                 except Exception:
                     pass

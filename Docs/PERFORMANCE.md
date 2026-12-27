@@ -8,7 +8,7 @@
 - `turns` 按完成顺序记录每轮。随机 capture_id 在开麦与思考之间保持不变，turn_ids 映射原有的轮次编号。parent_id 可关联唤醒、追问和打断。远端从整段音频就绪计时，待机兜底余句从已有文本可用计时，不包含之前的待机识别。
 - `events` 每行依次为相对开轮的毫秒、固定事件、序号。模型、工具、播放各自从 1 编号。最后一项是终态。complete 表示处理流程结束，判断操作结果应看 tool_ok、tool_failed 或 tool_confirm。pending_on_cancel 表示停止时尚未返回的操作，missing 表示其他缺失事件。
 - `mic` 只汇总输入块的相对时间、流序号、样本位置、最长排队时间和溢出丢块数。它不含音频数据。stream 对应本次进程内的音频适配器实例；不代表物理设备。
-- `ms` 中 capture_to_endpoint 是开麦到程序收句，dispatch 是收句到工作线程进入，stt_lock 和 stt_decode 分开。model_N_content 是首个非空文字增量，model_N_first_return 是生成器第一次返回。play_N_synthesis 从合成请求到首 PCM，endpoint_to_first_write 到首次音频写调用返回，可能含进度语。应根据播放序号区分进度和正式回答。stop_request 只记录停止调用耗时。没有真实声尾和扬声器声学回录，无法据此推算真人端到端延迟，acoustic_onset_ms 保留为空。
+- `ms` 中 capture_to_endpoint 是开麦到程序收句，dispatch 是收句到工作线程进入，stt_lock 和 stt_decode 分开。model_N_content 是首个非空文字增量，model_N_first_return 是生成器第一次返回。play_N_synthesis 从合成请求到首 PCM，endpoint_to_first_write 到首次音频写调用返回，可能含进度语。应根据播放序号区分进度和正式回答。stop_request 记录取消信号发出并安排停止输出的耗时。设备随后停止，指标不包含音频缓冲排空。没有真实声尾和扬声器声学回录，无法据此推算真人端到端延迟，acoustic_onset_ms 保留为空。
 - 每轮最多 192 个事件，超出见 overflow。完成队列最多 128 轮，拥塞或归并失败见 dropped，旧记录滚动淘汰见 evicted。导出不含输入文字、模型输出、工具参数、文件路径、密钥或音频。原有控制台日志独立于监测，可能包含原文，勿用它替代脱敏报告。
 
 ## 验证

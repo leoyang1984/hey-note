@@ -338,6 +338,7 @@ def test_light_control() -> None:
     assert build_core_registry(Mock(), Mock(), Mock(), Mock()).get("control_light") is None
     daemon = Mock(spec=HeyNoteDaemon)
     daemon._is_turn_active.return_value = True
+    daemon._cancel_for_turn.return_value.is_set.return_value = False
     daemon.registry = registry
     daemon.agent = None
     daemon._play_cue.return_value = False

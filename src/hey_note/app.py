@@ -71,6 +71,7 @@ from .stt import SenseVoiceSTT
 from .tools import build_core_registry
 from .home_assistant import HomeLight, light_status
 from .tts import DoubaoStreamingTTS
+from .turn_playback import PlaybackGate, TurnPlayback, run_turn_tool, tool_turn_cancelled
 from .voice_cues import VOICE_CUES, VoiceCuePlayer
 from .wake_vad import UtteranceCollector, WakeWordDetector
 
@@ -81,6 +82,8 @@ STATE_NOTE_CAPTURING = "NOTE_CAPTURING"
 STATE_THINKING = "THINKING"
 STATE_SPEAKING = "SPEAKING"
 STATE_MUTED = "MUTED"
+_CANCELLED_TURN = threading.Event()
+_CANCELLED_TURN.set()
 
 _STATE_LABELS = {
     STATE_IDLE: '待机 · 等待 "你好露西"',
@@ -107,7 +110,8 @@ class HeyNoteDaemon:
         self._on_activity = on_activity
         self._on_toast = on_toast
         self.stop_event = threading.Event()
-        self.cancel_event = threading.Event()
+        self._turn_cancel = threading.Event()
+        self._playback_gate = PlaybackGate()
         self.state_lock = threading.Lock()
         self.state = STATE_IDLE
         self.muted = False
@@ -274,12 +278,13 @@ class HeyNoteDaemon:
         if gw is not None:
             gw.send_result(kind, label, duration_ms=duration_ms)
 
-    def _output_audio_io(self, turn_id: int | None = None) -> BaseAudioIO | None:
-        if turn_id is not None:
-            remote_io = self._remote_audio_by_turn.get(turn_id)
-            if remote_io is not None:
-                return remote_io
-        return self.audio_io
+    def _output_audio_io(self, turn_id: int, *, local_only: bool = False) -> TurnPlayback | None:
+        target = None if local_only else self._remote_audio_by_turn.get(turn_id)
+        if target is None:
+            target = self.audio_io
+        if target is None:
+            return None
+        return TurnPlayback(target, self._playback_gate, self._cancel_for_turn(turn_id))
 
     def _is_remote_turn(self, turn_id: int) -> bool:
         return turn_id in self._remote_audio_by_turn
@@ -295,15 +300,6 @@ class HeyNoteDaemon:
         state = self._get_state()
         if state in (STATE_SPEAKING, STATE_THINKING):
             self.performance.finish("cancelled", self._turn_id)
-            self.cancel_event.set()
-            if self.audio_io is not None:
-                self.audio_io.stop_tts_playback()
-            if self.device_gateway is not None:
-                self.device_gateway.stop_all_remote_playback()
-            if self.worker_thread is not None and self.worker_thread.is_alive():
-                self.worker_thread.join(timeout=0.6)
-
-        self.cancel_event.clear()
         turn_id = self._begin_thinking_turn("remote_ready")
         self._remote_audio_by_turn[turn_id] = remote_io
 
@@ -339,15 +335,9 @@ class HeyNoteDaemon:
 
         if state in (STATE_SPEAKING, STATE_THINKING):
             self.performance.finish("cancelled", self._turn_id)
-            self.cancel_event.set()
-            if self.audio_io is not None:
-                self.audio_io.stop_tts_playback()
-            if self.worker_thread is not None and self.worker_thread.is_alive():
-                self.worker_thread.join(timeout=0.6)
 
         turn_id = self._next_turn_id()
         self._force_finish_capture.clear()
-        self.cancel_event.clear()
 
         def _launch() -> None:
             if self.stop_event.is_set() or not self._is_turn_active(turn_id):
@@ -356,7 +346,8 @@ class HeyNoteDaemon:
                 time.sleep(0.05)
                 if self.stop_event.is_set() or not self._is_turn_active(turn_id):
                     return
-                play_ready_tone(self.audio_io)
+                play_ready_tone(self._output_audio_io(turn_id, local_only=True),
+                                cancel_event=self._cancel_for_turn(turn_id))
                 time.sleep(0.06)
             else:
                 play_wake()
@@ -365,9 +356,9 @@ class HeyNoteDaemon:
                 return
             self._drain_audio_queue()
             if mode == "note":
-                self._start_note_capturing()
+                self._start_note_capturing(expected_turn=turn_id)
             else:
-                self._start_dictating()
+                self._start_dictating(expected_turn=turn_id)
 
         self.worker_thread = threading.Thread(target=_launch, daemon=True)
         self.worker_thread.start()
@@ -548,18 +539,35 @@ class HeyNoteDaemon:
         with self.state_lock:
             return self.state
 
-    def _next_turn_id(self) -> int:
+    def _advance_turn_locked(self) -> int:
+        self._playback_gate.cancel(self._turn_cancel)
+        self._turn_id += 1
+        self._turn_cancel = threading.Event()
+        self._deep_thinking_active = False
+        return self._turn_id
+
+    def _next_turn_id(self, expected_turn: int | None = None) -> int | None:
         with self.state_lock:
-            self._turn_id += 1
-            return self._turn_id
+            if expected_turn is not None and (
+                self._turn_id != expected_turn or self._turn_cancel.is_set()
+            ):
+                return None
+            return self._advance_turn_locked()
+
+    def _cancel_for_turn(self, turn_id: int) -> threading.Event:
+        with self.state_lock:
+            return self._turn_cancel if self._turn_id == turn_id else _CANCELLED_TURN
+
+    def _cancel_current_turn(self) -> None:
+        with self.state_lock:
+            self._playback_gate.cancel(self._turn_cancel)
 
     def _is_turn_active(self, turn_id: int) -> bool:
-        with self.state_lock:
-            return self._turn_id == turn_id
+        return not self._cancel_for_turn(turn_id).is_set()
 
-    def _set_state_for_turn(self, turn_id: int, new_state: str) -> bool:
+    def _set_state_for_turn(self, turn_id: int, new_state: str, label: str | None = None) -> bool:
         with self.state_lock:
-            if self._turn_id != turn_id:
+            if self._turn_id != turn_id or self._turn_cancel.is_set():
                 return False
             if new_state == STATE_IDLE and self.muted:
                 self.state = STATE_MUTED
@@ -570,14 +578,13 @@ class HeyNoteDaemon:
                 self._speaking_started_at = time.monotonic()
                 self._barge_speech_streak = 0
                 self._barge_preroll.clear()
-        self._emit_state(effective)
+        self._emit_state(effective, label)
         return True
 
     def _begin_thinking_turn(self, boundary: str = "") -> int:
         with self.state_lock:
-            self._turn_id += 1
+            turn_id = self._advance_turn_locked()
             self.state = STATE_THINKING
-            turn_id = self._turn_id
         self.performance.dispatch(turn_id, boundary)
         self._emit_state(STATE_THINKING)
         return turn_id
@@ -631,10 +638,9 @@ class HeyNoteDaemon:
             time.sleep(pre_gap)
             if self.stop_event.is_set() or not self._is_turn_active(turn_id):
                 return False
-            self.cancel_event.clear()
             interrupted = play_ready_tone(
-                self.audio_io,
-                cancel_event=self.cancel_event,
+                self._output_audio_io(turn_id, local_only=True),
+                cancel_event=self._cancel_for_turn(turn_id),
                 sample_rate=self.settings.tts_sample_rate,
             )
             if interrupted or self.stop_event.is_set() or not self._is_turn_active(turn_id):
@@ -660,14 +666,18 @@ class HeyNoteDaemon:
                 self._set_state_for_turn(turn_id, STATE_MUTED)
             else:
                 self._drain_audio_queue()
-                self._start_listening(followup=True)
+                self._start_listening(followup=True, expected_turn=turn_id)
 
     def _start_listening(
         self,
         followup: bool = False,
         preroll: list[np.ndarray] | None = None,
+        *,
+        expected_turn: int | None = None,
     ) -> None:
-        turn_id = self._next_turn_id()
+        turn_id = self._next_turn_id(expected_turn)
+        if turn_id is None:
+            return
         self.performance.begin("followup" if followup else "listen", turn_id)
         self._force_finish_capture.clear()
         self.followup_mode = followup
@@ -679,10 +689,12 @@ class HeyNoteDaemon:
             for chunk in preroll:
                 self.vad.accept_chunk(chunk, initial_timeout=self.settings.initial_listen_timeout)
         self.performance.event("mic_ready")
-        self._set_state(
+        if not self._set_state_for_turn(
+            turn_id,
             STATE_LISTENING,
             f"追问中…（{self.settings.followup_seconds:.0f}秒内可直接说）" if followup else None,
-        )
+        ):
+            return
         if followup:
             self._prewarm_bidi_ws()
             print(f"[State] 追问窗口已开启（{self.settings.followup_seconds:.0f}秒内可直接继续说）...")
@@ -701,9 +713,9 @@ class HeyNoteDaemon:
         """Play a pre-recorded Xiaohe 3.0 voice cue with zero token cost.
         Optionally enters 'listen' / 'dictate' / 'note' mode once playback finishes.
         """
-        if not self._is_turn_active(turn_id):
+        cancel = self._cancel_for_turn(turn_id)
+        if cancel.is_set():
             return True
-        self.cancel_event.clear()
         self._pending_listen_mode = next_mode or "listen"
         label = self.cues.cue_text(cue_key) or None
         if not self._set_state_for_turn(turn_id, STATE_SPEAKING):
@@ -717,7 +729,7 @@ class HeyNoteDaemon:
         played, interrupted = self.cues.play(
             cue_key,
             out_io,
-            cancel_event=self.cancel_event,
+            cancel_event=cancel,
             fallback_fn=fallback,
         )
         if played and label:
@@ -728,17 +740,19 @@ class HeyNoteDaemon:
                 self._pending_listen_mode = "listen"
                 self._drain_audio_queue()
                 if next_mode == "note":
-                    self._start_note_capturing()
+                    self._start_note_capturing(expected_turn=turn_id)
                 elif next_mode == "dictate":
-                    self._start_dictating()
+                    self._start_dictating(expected_turn=turn_id)
                 else:
-                    self._start_listening(followup=False)
+                    self._start_listening(followup=False, expected_turn=turn_id)
         elif self._is_turn_active(turn_id):
             self._pending_listen_mode = "listen"
         return interrupted
 
-    def _start_dictating(self, preroll: list[np.ndarray] | None = None) -> None:
-        turn_id = self._next_turn_id()
+    def _start_dictating(self, preroll: list[np.ndarray] | None = None, *, expected_turn: int | None = None) -> None:
+        turn_id = self._next_turn_id(expected_turn)
+        if turn_id is None:
+            return
         self.performance.begin("dictate", turn_id)
         self._force_finish_capture.clear()
         self.followup_mode = False
@@ -750,12 +764,15 @@ class HeyNoteDaemon:
             for chunk in preroll:
                 self.dictate_vad.accept_chunk(chunk, initial_timeout=10.0)
         self.performance.event("mic_ready")
-        self._set_state(STATE_DICTATING)
+        if not self._set_state_for_turn(turn_id, STATE_DICTATING):
+            return
         print("[State] 语音输入模式已开启，请说话（说完自动粘贴；结尾说“并发送”可直接发送）...")
         self._emit_activity("等待语音输入…")
 
-    def _start_note_capturing(self, preroll: list[np.ndarray] | None = None) -> None:
-        turn_id = self._next_turn_id()
+    def _start_note_capturing(self, preroll: list[np.ndarray] | None = None, *, expected_turn: int | None = None) -> None:
+        turn_id = self._next_turn_id(expected_turn)
+        if turn_id is None:
+            return
         self.performance.begin("note", turn_id)
         self._force_finish_capture.clear()
         self.followup_mode = False
@@ -767,7 +784,8 @@ class HeyNoteDaemon:
             for chunk in preroll:
                 self.dictate_vad.accept_chunk(chunk, initial_timeout=10.0)
         self.performance.event("mic_ready")
-        self._set_state(STATE_NOTE_CAPTURING)
+        if not self._set_state_for_turn(turn_id, STATE_NOTE_CAPTURING):
+            return
         print("[State] 语音速记模式已开启，请说话（说完自动写入 Obsidian 速记文件）...")
         self._emit_activity("等待语音速记…")
 
@@ -782,40 +800,36 @@ class HeyNoteDaemon:
         self._pending_listen_mode = "listen"
         print(f"[Interrupt] {reason} -> 立即打断播报")
         interrupted_capture = self.performance.interrupt()
-        self._next_turn_id()
-        self.cancel_event.set()
-        if self.audio_io is not None:
-            self.audio_io.stop_tts_playback()
-        if self.device_gateway is not None:
-            self.device_gateway.stop_all_remote_playback()
+        interrupt_turn = self._next_turn_id()
+        if self.agent is not None:
+            self.agent.discard_pending_confirmation()
         if interrupted_capture is not None:
             interrupted_capture.mark("stop_return")
             interrupted_capture.finish("cancelled")
         if start_listen and play_chime:
             play_wake()
-        if self.worker_thread is not None and self.worker_thread.is_alive():
-            self.worker_thread.join(timeout=0.8)
         self.wake.reset()
-        self._drain_audio_queue()
+        if not start_listen or play_chime:
+            self._drain_audio_queue()
         if start_listen:
             if target_mode == "note":
-                self._start_note_capturing(preroll=preroll)
+                self._start_note_capturing(preroll=preroll, expected_turn=interrupt_turn)
             elif target_mode == "dictate":
-                self._start_dictating(preroll=preroll)
+                self._start_dictating(preroll=preroll, expected_turn=interrupt_turn)
             else:
-                self._start_listening(followup=False, preroll=preroll)
+                self._start_listening(followup=False, preroll=preroll, expected_turn=interrupt_turn)
         else:
-            self._set_state(STATE_IDLE)
+            self._set_state_for_turn(interrupt_turn, STATE_IDLE)
 
     def _speak_notice(self, turn_id: int, text: str) -> None:
         if self.tts is None:
             print(f"[Reply] {text}")
             return
-        self.cancel_event.clear()
+        cancel = self._cancel_for_turn(turn_id)
         if not self._set_state_for_turn(turn_id, STATE_SPEAKING):
             return
         out_io = self._output_audio_io(turn_id)
-        self.tts.speak_stream([text], self.cancel_event, audio_io=out_io)
+        self.tts.speak_stream([text], cancel, audio_io=out_io)
 
     @perf.worker(0)
     def _perform_injection(
@@ -825,6 +839,8 @@ class HeyNoteDaemon:
         auto_send: bool,
         from_dictate: bool = False,
     ) -> None:
+        if not self._is_turn_active(turn_id):
+            return
         if not body and auto_send:
             ok, reason = press_send_key(use_cmd_enter=self.use_cmd_enter)
             if ok:
@@ -866,6 +882,8 @@ class HeyNoteDaemon:
             app_name=app_name,
             enabled=self.dictation_polish_enabled,
         )
+        if not self._is_turn_active(turn_id):
+            return
         if meta.get("used_llm") or final_body != body.strip():
             print(
                 f"[Polish | app={app_name or 'unknown'} | scene={meta.get('scene')} | "
@@ -876,7 +894,10 @@ class HeyNoteDaemon:
             final_body,
             send=auto_send,
             use_cmd_enter=self.use_cmd_enter,
+            cancelled=self._cancel_for_turn(turn_id).is_set,
         )
+        if not self._is_turn_active(turn_id):
+            return
         if ok:
             self.last_injection.record(
                 app_name=app_name,
@@ -930,6 +951,8 @@ class HeyNoteDaemon:
 
     @perf.worker(0)
     def _perform_undo(self, turn_id: int, redictate: bool = False) -> None:
+        if not self._is_turn_active(turn_id):
+            return
         current_app = get_frontmost_app_name()
         allowed, guard_reason, _rec = self.last_injection.check_undo(current_app)
         if not allowed:
@@ -956,7 +979,11 @@ class HeyNoteDaemon:
             self._set_state_for_turn(turn_id, STATE_IDLE)
             return
 
+        if not self._is_turn_active(turn_id):
+            return
         ok, reason = press_undo_key()
+        if not self._is_turn_active(turn_id):
+            return
         if ok:
             undone_rec = self.last_injection.consume_undo()
             if self.brain is not None:
@@ -1047,6 +1074,8 @@ class HeyNoteDaemon:
         if not final_text:
             return {"ok": False, "error": "empty_note_content"}
 
+        if tool_turn_cancelled():
+            return {"ok": False, "error": "turn_cancelled"}
         path, entry, is_custom = perf.action(
             append_quick_note,
             final_text,
@@ -1185,12 +1214,17 @@ class HeyNoteDaemon:
             app_name=app_name,
             enabled=self.dictation_polish_enabled,
         )
+        if tool_turn_cancelled():
+            return {"ok": False, "error": "turn_cancelled"}
         ok, reason = perf.action(
             paste_text_and_maybe_send,
             final_body,
             send=send,
             use_cmd_enter=self.use_cmd_enter,
+            cancelled=tool_turn_cancelled,
         )
+        if tool_turn_cancelled():
+            return {"ok": False, "error": "turn_cancelled"}
         if ok:
             self.last_injection.record(
                 app_name=app_name,
@@ -1382,13 +1416,12 @@ class HeyNoteDaemon:
                 with self._reminder_lock:
                     self._pending_due_reminders.appendleft(rem)
                 return
-            self._turn_id += 1
-            turn_id = self._turn_id
+            turn_id = self._advance_turn_locked()
+            cancel = self._turn_cancel
             self.state = STATE_SPEAKING
             self._speaking_started_at = time.monotonic()
             self._barge_speech_streak = 0
             self._barge_preroll.clear()
-        self.cancel_event.clear()
         with self._reminder_lock:
             self._active_due_reminder = rem
             self._active_due_expires_at = time.monotonic() + 90.0
@@ -1403,20 +1436,21 @@ class HeyNoteDaemon:
                 if self.settings.doubao_use_websocket:
                     self.tts.speak_chunks_ws(
                         [speech],
-                        self.cancel_event,
-                        audio_io=self.audio_io,
+                        cancel,
+                        audio_io=self._output_audio_io(turn_id),
                     )
                 else:
                     self.tts.speak_stream(
                         [speech],
-                        self.cancel_event,
-                        audio_io=self.audio_io,
+                        cancel,
+                        audio_io=self._output_audio_io(turn_id),
                     )
             else:
                 play_wake()
         except Exception as exc:
             print(f"[Reminder] 播报异常: {exc}", flush=True)
-            play_wake()
+            if not cancel.is_set():
+                play_wake()
         finally:
             if not self.stop_event.is_set() and self._is_turn_active(turn_id):
                 self._set_state_for_turn(turn_id, STATE_IDLE)
@@ -1456,6 +1490,8 @@ class HeyNoteDaemon:
                 force_scene="notes",
             )
             final_text = strip_note_command_tail(final_text)
+            if not self._is_turn_active(turn_id):
+                return
             if meta.get("used_llm") or final_text != raw_text.strip():
                 print(
                     f"[NotePolish | llm={meta.get('used_llm')} | {meta.get('ms')}ms] "
@@ -1467,6 +1503,8 @@ class HeyNoteDaemon:
                 configured_path=self.settings.obsidian_inbox_path,
                 note_format=self.settings.obsidian_note_format,
             )
+            if not self._is_turn_active(turn_id):
+                return
             self.last_note.record(
                 path=path,
                 entry=bullet,
@@ -1497,7 +1535,8 @@ class HeyNoteDaemon:
 
     @perf.worker(1)
     def _handle_quick_note_capture(self, audio: np.ndarray, turn_id: int) -> None:
-        if not self._is_turn_active(turn_id):
+        cancel = self._cancel_for_turn(turn_id)
+        if cancel.is_set():
             return
         try:
             text, stt_ms = self.stt.transcribe(audio, self.settings.sample_rate)
@@ -1680,7 +1719,8 @@ class HeyNoteDaemon:
         reply_text: str,
     ) -> None:
         """Speak a deterministic local fast-path reply using pre-warmed Doubao WS (zero LLM)."""
-        if not self._is_turn_active(turn_id):
+        cancel = self._cancel_for_turn(turn_id)
+        if cancel.is_set():
             return
         if self.brain is not None:
             self.brain.append_user_message(user_text)
@@ -1693,7 +1733,6 @@ class HeyNoteDaemon:
                 self._enter_followup_after_guard(turn_id, guard_sec=0.25)
             return
 
-        self.cancel_event.clear()
         self.wake.reset()
         self.barge_vad.reset()
         if not self._set_state_for_turn(turn_id, STATE_SPEAKING):
@@ -1719,7 +1758,7 @@ class HeyNoteDaemon:
             try:
                 _spoken, interrupted = self.tts.speak_chunks_ws(
                     [reply_text],
-                    self.cancel_event,
+                    cancel,
                     audio_io=out_io,
                     bidi_session=bidi_session,
                     on_first_audio=_on_first_audio,
@@ -1731,7 +1770,7 @@ class HeyNoteDaemon:
         else:
             _spoken, interrupted = self.tts.speak_stream(
                 [reply_text],
-                self.cancel_event,
+                cancel,
                 audio_io=out_io,
                 on_first_audio=_on_first_audio,
             )
@@ -1742,13 +1781,15 @@ class HeyNoteDaemon:
             self._set_state_for_turn(turn_id, STATE_IDLE)
 
     def _handle_light(self, turn_id: int, text: str, target: str) -> None:
+        if not self._is_turn_active(turn_id):
+            return
         action, _, value = target.partition(":")
         args: dict[str, object] = {"action": action}
         if action == "effect":
             args["effect"] = value
         elif value:
             args["level"] = int(value)
-        result = self.registry.execute("control_light", args)
+        result = run_turn_tool(self._cancel_for_turn(turn_id), self.registry.execute, "control_light", args)
         if not self._is_turn_active(turn_id):
             return
         message = light_status(result)
@@ -1766,7 +1807,8 @@ class HeyNoteDaemon:
 
     @perf.worker(1)
     def _handle_text_utterance(self, cleaned: str, turn_id: int, stt_ms: int = 0) -> None:
-        if not self._is_turn_active(turn_id):
+        cancel = self._cancel_for_turn(turn_id)
+        if cancel.is_set():
             return
         try:
             print(f"[User | {stt_ms}ms] {cleaned}")
@@ -1778,6 +1820,8 @@ class HeyNoteDaemon:
             if not pending_confirm:
                 intent = match_intent(cleaned, command_table=self.command_table,
                                       light_enabled=self.light is not None)
+                if cancel.is_set():
+                    return
                 if intent.kind != "none":
                     perf.mark("route_local")
                 if intent.kind == "light":
@@ -1981,7 +2025,8 @@ class HeyNoteDaemon:
                 self._set_state_for_turn(turn_id, STATE_IDLE)
                 return
 
-            self.cancel_event.clear()
+            if cancel.is_set():
+                return
             self.wake.reset()
             self.barge_vad.reset()
 
@@ -2007,23 +2052,32 @@ class HeyNoteDaemon:
 
             def _on_text_chunk(piece: str) -> None:
                 nonlocal subtitle_buf
+                if cancel.is_set():
+                    return
                 subtitle_buf += piece
                 if len(subtitle_buf) > 42:
                     subtitle_buf = subtitle_buf[-36:]
                 self._emit_state(STATE_SPEAKING, subtitle_buf)
+
+            def _on_sentence_spoken(sentence: str) -> None:
+                if not cancel.is_set():
+                    print(f"[Hey Note] {sentence}", flush=True)
+                    self._emit_state(STATE_SPEAKING, sentence)
 
             def _on_before_speak() -> bool:
                 return self._set_state_for_turn(turn_id, STATE_SPEAKING)
 
             def _speak_stream(stream, _unused) -> tuple[str, bool]:
                 nonlocal bidi_session
+                if cancel.is_set():
+                    return "", True
                 if self.tts is not None:
                     if use_ws:
                         ws_sess = bidi_session
                         bidi_session = None
                         return self.tts.speak_chunks_ws(
                             stream,
-                            self.cancel_event,
+                            cancel,
                             audio_io=self._output_audio_io(turn_id),
                             bidi_session=ws_sess,
                             on_text_sent=_on_text_chunk,
@@ -2031,18 +2085,15 @@ class HeyNoteDaemon:
                         )
                     return self.tts.speak_stream(
                         stream,
-                        self.cancel_event,
+                        cancel,
                         audio_io=self._output_audio_io(turn_id),
-                        on_sentence_spoken=lambda s: (
-                            print(f"[Hey Note] {s}", flush=True),
-                            self._emit_state(STATE_SPEAKING, s),
-                        ),
+                        on_sentence_spoken=_on_sentence_spoken,
                         on_first_audio=_on_first_audio,
                     )
                 parts: list[str] = []
                 interrupted_local = False
                 for s in stream:
-                    if self.cancel_event.is_set() or not self._is_turn_active(turn_id):
+                    if cancel.is_set():
                         interrupted_local = True
                         break
                     print(f"[Hey Note | 无TTS] {s}", flush=True)
@@ -2051,6 +2102,8 @@ class HeyNoteDaemon:
 
             def _on_tool_event(name: str, result: dict[str, object]) -> None:
                 nonlocal bidi_session
+                if cancel.is_set():
+                    return
                 if (
                     use_ws
                     and self.tts is not None
@@ -2084,21 +2137,21 @@ class HeyNoteDaemon:
                     play_sleep()
 
             def _play_cue_cb(cue_key: str) -> tuple[bool, bool]:
-                self.cancel_event.clear()
+                if not self._set_state_for_turn(turn_id, STATE_SPEAKING):
+                    return False, True
                 if cue_key == "note_ready":
                     self._pending_listen_mode = "note"
                 elif cue_key == "dictate_ready":
                     self._pending_listen_mode = "dictate"
                 else:
                     self._pending_listen_mode = "listen"
-                self._set_state_for_turn(turn_id, STATE_SPEAKING)
                 lbl = self.cues.cue_text(cue_key)
                 if lbl:
                     self._emit_state(STATE_SPEAKING, lbl)
                 played, intr = self.cues.play(
                     cue_key,
                     self._output_audio_io(turn_id),
-                    cancel_event=self.cancel_event,
+                    cancel_event=cancel,
                 )
                 return played, intr
 
@@ -2107,7 +2160,7 @@ class HeyNoteDaemon:
                 if (
                     out_io is None
                     or not self.cues.has_cue("working")
-                    or self.cancel_event.is_set()
+                    or cancel.is_set()
                     or not self._is_turn_active(turn_id)
                 ):
                     return None
@@ -2116,12 +2169,14 @@ class HeyNoteDaemon:
 
                 def _play_bg() -> None:
                     try:
+                        if cancel.is_set():
+                            return
                         if lbl:
                             self._emit_state(STATE_THINKING, lbl)
                         self.cues.play(
                             "working",
                             out_io,
-                            cancel_event=self.cancel_event,
+                            cancel_event=cancel,
                         )
                     finally:
                         done.set()
@@ -2131,11 +2186,14 @@ class HeyNoteDaemon:
 
             try:
                 if _wants_deep_thinking(cleaned):
-                    self._deep_thinking_active = True
+                    with self.state_lock:
+                        if self._turn_id != turn_id or cancel.is_set():
+                            return
+                        self._deep_thinking_active = True
                     self._emit_state(STATE_THINKING, "深度思考中…")
                 outcome = self.agent.handle_turn(
                     user_text=cleaned,
-                    cancel_event=self.cancel_event,
+                    cancel_event=cancel,
                     chunk_mode="ws" if use_ws else "sentence",
                     speak_stream_fn=_speak_stream,
                     on_tool_event=_on_tool_event,
@@ -2145,10 +2203,16 @@ class HeyNoteDaemon:
                     on_working_cue=_on_working_cue,
                 )
             finally:
-                self._deep_thinking_active = False
+                with self.state_lock:
+                    if self._turn_id == turn_id:
+                        self._deep_thinking_active = False
                 if bidi_session is not None:
                     bidi_session.close(wait=False)
-                self._notify_walkie_state()
+                if not cancel.is_set():
+                    self._notify_walkie_state()
+
+            if cancel.is_set():
+                return
 
             if outcome.used_deep_thinking:
                 print(
@@ -2167,9 +2231,9 @@ class HeyNoteDaemon:
                         self._pending_listen_mode = "listen"
                         self._drain_audio_queue()
                         if outcome.next_mode == "note":
-                            self._start_note_capturing()
+                            self._start_note_capturing(expected_turn=turn_id)
                         else:
-                            self._start_dictating()
+                            self._start_dictating(expected_turn=turn_id)
                 else:
                     self._enter_followup_after_guard(turn_id, guard_sec=0.25)
             elif not self.stop_event.is_set() and self._is_turn_active(turn_id):
@@ -2189,11 +2253,8 @@ class HeyNoteDaemon:
         if muted:
             self.performance.finish("cancelled", self._turn_id)
             self._next_turn_id()
-            self.cancel_event.set()
-            if self.audio_io is not None:
-                self.audio_io.stop_tts_playback()
-            if self.device_gateway is not None:
-                self.device_gateway.stop_all_remote_playback()
+            if self.agent is not None:
+                self.agent.discard_pending_confirmation()
             self.wake.reset()
             self._set_state(STATE_MUTED)
             self._emit_activity("已暂停语音唤醒")
@@ -2229,6 +2290,8 @@ class HeyNoteDaemon:
         cleaned = voice.strip()
         if not cleaned or cleaned == self.current_voice:
             return
+        if self._get_state() in (STATE_SPEAKING, STATE_THINKING):
+            self._trigger_barge_in("切换音色", start_listen=False)
         self.current_voice = cleaned
         if self.tts is not None:
             self.tts.set_voice(cleaned)
@@ -2302,22 +2365,12 @@ class HeyNoteDaemon:
         state = self._get_state()
         if state in (STATE_SPEAKING, STATE_THINKING):
             self.performance.finish("cancelled", self._turn_id)
-            self.cancel_event.set()
-            if self.audio_io is not None:
-                self.audio_io.stop_tts_playback()
-            if self.worker_thread is not None and self.worker_thread.is_alive():
-                self.worker_thread.join(timeout=0.8)
         self._begin_cue_turn("dictate_ready", "dictate")
 
     def trigger_quick_note_manual(self) -> None:
         state = self._get_state()
         if state in (STATE_SPEAKING, STATE_THINKING):
             self.performance.finish("cancelled", self._turn_id)
-            self.cancel_event.set()
-            if self.audio_io is not None:
-                self.audio_io.stop_tts_playback()
-            if self.worker_thread is not None and self.worker_thread.is_alive():
-                self.worker_thread.join(timeout=0.8)
         self._begin_cue_turn("note_ready", "note")
 
     def trigger_interrupt_manual(self) -> None:
@@ -2381,7 +2434,7 @@ class HeyNoteDaemon:
     def stop(self) -> None:
         self.performance.finish("cancelled")
         self.stop_event.set()
-        self.cancel_event.set()
+        self._cancel_current_turn()
         if self.device_gateway is not None:
             self.device_gateway.stop_all_remote_playback()
             self.device_gateway.stop()
@@ -2507,6 +2560,7 @@ class HeyNoteDaemon:
                     if chunk is None:
                         if self.audio_io.is_stalled(3.5):
                             self.performance.finish("failed")
+                            self._next_turn_id()
                             print("[Audio] 检测到音频流中断，正在自动重启音频通道...", flush=True)
                             try:
                                 self.audio_io.close()
@@ -2518,7 +2572,7 @@ class HeyNoteDaemon:
                             self.vad.reset()
                             self.dictate_vad.reset()
                             self.barge_vad.reset()
-                            if self._get_state() in (STATE_LISTENING, STATE_DICTATING, STATE_NOTE_CAPTURING):
+                            if self._get_state() != STATE_MUTED:
                                 self._set_state(STATE_IDLE)
                         consecutive_loop_errors = 0
                         continue
@@ -2709,6 +2763,7 @@ class HeyNoteDaemon:
                     consecutive_loop_errors = 0
                 except Exception as exc:
                     self.performance.finish("failed")
+                    self._next_turn_id()
                     consecutive_loop_errors += 1
                     print(
                         f"[AudioLoop Error] ({consecutive_loop_errors}) {exc}\n{traceback.format_exc()}",
@@ -2729,7 +2784,7 @@ class HeyNoteDaemon:
             print("\n[Exit] 正在退出 Hey Note...")
         finally:
             self.stop_event.set()
-            self.cancel_event.set()
+            self._cancel_current_turn()
             if self.audio_io is not None:
                 self.audio_io.close()
             if self.brain is not None:
