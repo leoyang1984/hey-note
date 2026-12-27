@@ -19,6 +19,7 @@ import sounddevice as sd
 from websockets.sync.client import connect as ws_connect
 
 from .audio_bridge import BaseAudioIO
+from .performance import bound, playback, play_event
 
 
 def _apply_fade_out(pcm_bytes: bytes, fade_ms: int = 30, sample_rate: int = 24000) -> bytes:
@@ -204,6 +205,7 @@ class DoubaoStreamingTTS:
             if proc.poll() is None:
                 proc.kill()
 
+    @playback("ws")
     def speak_chunks_ws(
         self,
         chunks: Iterable[str],
@@ -234,6 +236,7 @@ class DoubaoStreamingTTS:
             if cancel_event.is_set():
                 return "", True
             print(f"[TTS] 双向 WebSocket 连接失败 ({exc})，回退至 HTTP 流式。")
+            play_event("fallback_http")
             return self.speak_stream(
                 chunks,
                 cancel_event,
@@ -277,6 +280,7 @@ class DoubaoStreamingTTS:
                     sent_parts.append(text)
                     if on_text_sent is not None:
                         on_text_sent(text)
+                    play_event("tts_send")
                     ws.send(json.dumps({"event": "text", "content": text}))
                 if not cancel_event.is_set():
                     ws.send(json.dumps({"event": "close"}))
@@ -286,7 +290,7 @@ class DoubaoStreamingTTS:
             finally:
                 sender_done.set()
 
-        send_thread = threading.Thread(target=sender, daemon=True)
+        send_thread = threading.Thread(target=bound(sender), daemon=True)
         send_thread.start()
 
         carry = b""
@@ -320,11 +324,13 @@ class DoubaoStreamingTTS:
                     if not data:
                         continue
                     if not got_audio:
+                        play_event("first_pcm")
                         got_audio = True
                         if on_first_audio is not None:
                             on_first_audio()
                     if audio_io is not None:
                         audio_io.write_tts_pcm(data)
+                        play_event("first_write")
                     elif out_stream is not None:
                         for offset in range(0, len(data), slice_bytes):
                             chunk = data[offset : offset + slice_bytes]
@@ -335,6 +341,7 @@ class DoubaoStreamingTTS:
                                 interrupted = True
                                 break
                             out_stream.write(chunk)
+                            play_event("first_write")
                         if interrupted:
                             break
                 elif event == "final":
@@ -369,6 +376,7 @@ class DoubaoStreamingTTS:
                 send_thread.join(timeout=0.5)
                 fallback_text = "".join(buffered_chunks).strip()
                 if fallback_text:
+                    play_event("fallback_http")
                     return self.speak_stream(
                         [fallback_text],
                         cancel_event,
@@ -500,6 +508,7 @@ class DoubaoStreamingTTS:
         }
         got_audio = False
         carry = b""
+        play_event("tts_send")
 
         with self._client.stream(
             "POST",
@@ -538,6 +547,7 @@ class DoubaoStreamingTTS:
                     else:
                         carry = b""
                     if data:
+                        play_event("first_pcm")
                         got_audio = True
                         if not self._put_item(pcm_queue, ("pcm", data), cancel_event):
                             return
@@ -547,6 +557,7 @@ class DoubaoStreamingTTS:
         if not got_audio and not cancel_event.is_set():
             raise RuntimeError("Doubao TTS returned no audio chunks")
 
+    @playback("http")
     def speak_stream(
         self,
         sentences: Iterable[str],
@@ -583,7 +594,7 @@ class DoubaoStreamingTTS:
                     except queue.Full:
                         continue
 
-        prod_thread = threading.Thread(target=producer, daemon=True)
+        prod_thread = threading.Thread(target=bound(producer), daemon=True)
         prod_thread.start()
 
         slice_bytes = int(self._sample_rate * 0.04) * 2
@@ -626,6 +637,7 @@ class DoubaoStreamingTTS:
                 if kind == "fallback":
                     text, err = payload  # type: ignore[misc]
                     print(f"[TTS] Doubao unavailable ({err}); falling back to macOS say.")
+                    play_event("fallback_say")
                     was_cut = self._fallback_say(str(text), cancel_event)
                     if was_cut or cancel_event.is_set():
                         interrupted = True
@@ -640,6 +652,7 @@ class DoubaoStreamingTTS:
                             if on_first_audio is not None:
                                 on_first_audio()
                         audio_io.write_tts_pcm(bytes(data))
+                        play_event("first_write")
                     elif out_stream is not None:
                         for offset in range(0, len(data), slice_bytes):
                             chunk = bytes(data[offset : offset + slice_bytes])
@@ -656,6 +669,7 @@ class DoubaoStreamingTTS:
                                 if on_first_audio is not None:
                                     on_first_audio()
                             out_stream.write(chunk)
+                            play_event("first_write")
                         if interrupted:
                             break
 

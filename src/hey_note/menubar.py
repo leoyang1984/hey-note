@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 import signal
 import subprocess
 import threading
@@ -15,6 +17,8 @@ from AppKit import (
     NSImageSymbolConfiguration,
     NSMenu,
     NSMenuItem,
+    NSSavePanel,
+    NSModalResponseOK,
     NSOffState,
     NSObject,
     NSOnState,
@@ -146,6 +150,12 @@ class HeyNoteMenuBarController(NSObject):
 
         self.menu = NSMenu.alloc().init()
         self.menu.setDelegate_(self)
+        if self.settings.light_entity_id:
+            label = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                "露西 · 灯光开发版 fix4", None, ""
+            )
+            label.setEnabled_(False)
+            self.menu.addItem_(label)
 
         self.state_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
             "状态：正在启动…", None, ""
@@ -224,6 +234,26 @@ class HeyNoteMenuBarController(NSObject):
             NSOnState if self.settings.ready_tone_enabled else NSOffState
         )
         self.menu.addItem_(self.ready_tone_item)
+
+        perf_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("逐轮性能监测", None, "")
+        perf_menu = NSMenu.alloc().init()
+        perf_menu.setAutoenablesItems_(False)
+        self.perf_toggle = perf_menu.addItemWithTitle_action_keyEquivalent_(
+            "启用监测（本次运行）", "onTogglePerformance:", ""
+        )
+        self.perf_toggle.setTarget_(self)
+        self.perf_count = perf_menu.addItemWithTitle_action_keyEquivalent_("已记录 0 轮", None, "")
+        self.perf_count.setEnabled_(False)
+        self.perf_export = perf_menu.addItemWithTitle_action_keyEquivalent_(
+            "导出脱敏报告…", "onExportPerformance:", ""
+        )
+        self.perf_export.setTarget_(self)
+        self.perf_hint = perf_menu.addItemWithTitle_action_keyEquivalent_(
+            "关闭后清空记录，请先导出", None, ""
+        )
+        self.perf_hint.setEnabled_(False)
+        perf_root.setSubmenu_(perf_menu)
+        self.menu.addItem_(perf_root)
 
         voice_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("切换音色", None, "")
         self.voice_menu = NSMenu.alloc().init()
@@ -456,6 +486,7 @@ class HeyNoteMenuBarController(NSObject):
         if self.status_item is None:
             return
         self._rebuild_reminders_menu()
+        self._refresh_performance()
         if self.daemon is not None:
             self._rebuild_apps_menu(tuple(self.daemon.command_table.apps.keys()))
             self._rebuild_voice_menu(self.daemon.current_voice)
@@ -560,6 +591,36 @@ class HeyNoteMenuBarController(NSObject):
         new_enabled = not self.daemon.ready_tone_enabled
         self.daemon.set_ready_tone(new_enabled)
         self.ready_tone_item.setState_(NSOnState if new_enabled else NSOffState)
+
+    @objc.python_method
+    def _refresh_performance(self):
+        monitor = self.daemon.performance if self.daemon else None
+        enabled = bool(monitor and monitor.enabled)
+        self.perf_toggle.setEnabled_(monitor is not None)
+        self.perf_toggle.setState_(NSOnState if enabled else NSOffState)
+        count = monitor.count if enabled else 0
+        self.perf_count.setTitle_(f"已记录 {count} 轮（最近 200 轮）")
+        self.perf_export.setEnabled_(enabled and count > 0)
+
+    def onTogglePerformance_(self, sender) -> None:
+        if self.daemon is not None:
+            monitor = self.daemon.performance
+            monitor.enable(not monitor.enabled)
+            self._refresh_performance()
+
+    def onExportPerformance_(self, sender) -> None:
+        if self.daemon is None or not self.daemon.performance.enabled:
+            return
+        panel = NSSavePanel.savePanel()
+        panel.setNameFieldStringValue_("HeyNote-performance.json")
+        if panel.runModal() != NSModalResponseOK:
+            return
+        try:
+            report = self.daemon.performance.snapshot()
+            Path(panel.URL().path()).write_text(json.dumps(report, indent=2), encoding="utf-8")
+            self._show_toast_ui("已导出脱敏性能报告")
+        except OSError:
+            self._show_toast_ui("无法保存性能报告，请更换目录")
 
     def onSelectVoice_(self, sender) -> None:
         payload = sender.representedObject()

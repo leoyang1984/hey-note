@@ -9,6 +9,7 @@ import threading
 from typing import TYPE_CHECKING
 
 from .config import PROJECT_ROOT
+from .performance import playback, play_event
 
 if TYPE_CHECKING:
     from .audio_bridge import BaseAudioIO
@@ -24,6 +25,7 @@ VOICE_CUES: dict[str, str] = {
     "dictate_sent": "已经输入并发送了。",
     "dictate_undone": "已经撤回了。",
     "app_opened": "好，正在打开。",
+    "light_done": "好了。",
     "working": "好，我看一下。",
 }
 
@@ -109,6 +111,7 @@ class VoiceCuePlayer:
                 print(f"[VoiceCues] 预生成 {key!r} 失败: {exc}")
         return self.cached_count()
 
+    @playback("cache")
     def play(
         self,
         key: str,
@@ -128,6 +131,7 @@ class VoiceCuePlayer:
         slice_bytes = int(self.sample_rate * 0.04) * 2  # 40ms @ 24kHz int16
         interrupted = False
 
+        play_event("first_pcm")
         audio_io.begin_tts_playback()
         try:
             for offset in range(0, len(pcm), slice_bytes):
@@ -135,6 +139,8 @@ class VoiceCuePlayer:
                     interrupted = True
                     break
                 audio_io.write_tts_pcm(pcm[offset : offset + slice_bytes])
+                if offset == 0:
+                    play_event("first_write")
             if interrupted or ev.is_set():
                 audio_io.stop_tts_playback()
                 interrupted = True

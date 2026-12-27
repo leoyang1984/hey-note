@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 
 from .tools import HEY_NOTE_TOOLS
+from .performance import mark
 
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 
@@ -88,6 +89,7 @@ class ToolCall:
 class StreamTurnState:
     tool_calls: list[ToolCall] = field(default_factory=list)
     full_text: str = ""
+    round_number: int = 0
 
 
 class DeepSeekBrain:
@@ -327,6 +329,8 @@ class DeepSeekBrain:
 
                 raw_tcs = delta.get("tool_calls")
                 if raw_tcs:
+                    if not has_tool_calls:
+                        mark("model_tool", turn_state.round_number)
                     has_tool_calls = True
                     buf = ""
                     for item in raw_tcs:
@@ -351,6 +355,8 @@ class DeepSeekBrain:
                 if not content_delta:
                     continue
 
+                if not full_parts:
+                    mark("model_content", turn_state.round_number)
                 buf += content_delta
                 full_parts.append(content_delta)
 

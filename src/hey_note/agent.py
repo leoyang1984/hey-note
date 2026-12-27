@@ -14,6 +14,7 @@ from typing import Any
 from .llm import DeepSeekBrain, StreamTurnState, ToolCall, join_speech_chunks
 from .system_tools import format_time_speech, format_volume_speech
 from .tools import ToolRegistry
+from .performance import mark
 
 SpeakStreamFn = Callable[[Iterator[str], Callable[[], None] | None], tuple[str, bool]]
 _SLOW_TOOLS = frozenset({"read_selection", "read_today_notes", "search_recent_notes"})
@@ -50,6 +51,31 @@ _DEEP_THINK_RE = re.compile(
 
 def _wants_deep_thinking(user_text: str) -> bool:
     return bool(_DEEP_THINK_RE.search(user_text))
+
+
+def _allows_light_tool(text: str, arguments: str) -> bool:
+    """A planner proposal must not turn an ambiguous mention into a light write."""
+    compact = re.sub(r"[\s，,、]+", "", text)
+    if not re.search(r"灯|亮度|色温", compact):
+        return False
+    # Only the strict local grammar may act on numbered or clipped ASR forms.
+    if re.search(r"(?:\d|[一二三四五六七八九十])(?:号|盏|个)?(?:[吸西]?顶)?灯|(?<!关)闭", compact):
+        return False
+    if re.search(
+        r"不要|不用|别|不想|不能|不许|不必|不[开关调]|禁止|取消|提醒|定时|听写|速记|输入|引用|记录|笔记|"
+        r"怎么|如何|卧室|书房|厨房|阳台|卫生间|浴室|餐厅|走廊|玄关|所有灯|全部灯|屏幕|显示器",
+        compact,
+    ):
+        return False
+    if re.search(r"[?？吗呢]|是不是|有没有|为什么|能否|是否|[“”‘’「」]", compact):
+        try:
+            args = json.loads(arguments)
+        except (TypeError, ValueError):
+            return False
+        return isinstance(args, dict) and args.get("action") == "get"
+    return True
+
+
 _CONFIRM_RE = re.compile(
     r"^(?:确认|确定|好的|好|行|是的|对|可以|没问题|执行|执行吧|继续|同意|yes|confirm|ok|goahead)$",
     re.IGNORECASE,
@@ -233,7 +259,8 @@ class ConversationEngine:
                 extra_note = ""
 
             round_t0 = time.perf_counter()
-            state = StreamTurnState()
+            state = StreamTurnState(round_number=round_idx + 1)
+            mark("model_start", round_idx + 1)
             gen = self._brain.stream_with_tools(
                 cancel_event=cancel_event,
                 chunk_mode=chunk_mode,
@@ -245,6 +272,7 @@ class ConversationEngine:
             )
 
             first_piece = next(gen, None)
+            mark("model_return", round_idx + 1)
             if outcome.llm_first_ms == 0:
                 outcome.llm_first_ms = int((time.perf_counter() - turn_t0) * 1000)
                 if on_first_llm_chunk is not None:
@@ -319,7 +347,10 @@ class ConversationEngine:
                             tc.arguments = json.dumps(parsed_args, ensure_ascii=False)
                     except json.JSONDecodeError:
                         pass
-                res = self._tools.execute(tc.name, tc.arguments)
+                if tc.name == "control_light" and not _allows_light_tool(user_text, tc.arguments):
+                    res = {"ok": False, "error": "请直接说出客厅吸顶灯的控制指令。"}
+                else:
+                    res = self._tools.execute(tc.name, tc.arguments)
                 results.append((tc, res))
                 outcome.tool_events.append(
                     {"name": tc.name, "arguments": tc.arguments, "result": res}
@@ -369,6 +400,17 @@ class ConversationEngine:
             if round_idx == 0 and len(results) == 1 and not multistep_hint:
                 tc, res = results[0]
                 if res.get("ok") is True:
+                    if tc.name == "control_light" and res.get("action") != "get" and play_cue_fn:
+                        if cancel_event.is_set():
+                            outcome.interrupted = True
+                            break
+                        played, interrupted = play_cue_fn("light_done")
+                        if played:
+                            from .voice_cues import VOICE_CUES
+                            outcome.spoken_text = VOICE_CUES["light_done"]
+                            outcome.interrupted = interrupted
+                            self._brain.append_assistant_text(outcome.spoken_text, interrupted=interrupted)
+                            break
                     if tc.name == "save_note":
                         confirm = "已经整理好，记进今天的笔记了。"
                         if play_cue_fn is not None:

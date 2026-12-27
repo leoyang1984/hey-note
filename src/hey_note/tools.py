@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import json
 from typing import Any
 
+from .performance import measured_action
+
 
 @dataclass(frozen=True)
 class ToolSpec:
@@ -63,6 +65,7 @@ class ToolRegistry:
             lines.append(f"{idx}. {spec.name}（{tag}）：{spec.capability_summary}")
         return "\n".join(lines)
 
+    @measured_action
     def execute(
         self,
         name: str,
@@ -122,6 +125,7 @@ def build_core_registry(
     save_note_rich_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     modify_last_note_fn: Callable[[str, str, list[str]], dict[str, Any]] | None = None,
     allowed_apps: Iterable[str] | None = None,
+    light_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> ToolRegistry:
     """Register the 16 core atomic tools for hey-note."""
     reg = ToolRegistry()
@@ -594,6 +598,28 @@ def build_core_registry(
         )
     )
 
+    if light_fn is not None:
+        from .home_assistant import ACTIONS, LIGHT_EFFECTS
+
+        reg.register(ToolSpec(
+            name="control_light",
+            description="仅按用户明确要求控制客厅吸顶灯。brightness 为 0–100，0 关灯；kelvin 为色温。"
+                        "指定模式时用 action=effect 和对应的 effect，关灯时也可直接设置，不用亮度色温模拟。"
+                        "up/down 调整 10 个百分点，warmer/cooler 调整 300K。否定、引用、提醒和听写禁止执行。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": list(ACTIONS)},
+                    "level": {"type": "integer", "description": "仅 brightness 和 kelvin 需要"},
+                    "effect": {"type": "string", "enum": list(LIGHT_EFFECTS)},
+                },
+                "required": ["action"],
+                "additionalProperties": False,
+            },
+            handler=light_fn,
+            capability_summary="查询、开关客厅吸顶灯，调节亮度和色温，切换明亮、夜灯、电视、温馨模式",
+            risk_level="write",
+        ))
     return reg
 
 

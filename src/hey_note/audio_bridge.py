@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from pathlib import Path
 import queue
+import itertools
 import struct
 import subprocess
 import sys
@@ -51,6 +52,29 @@ def find_audio_bridge_binary(project_root: Path = PROJECT_ROOT) -> Path | None:
 
 class BaseAudioIO(ABC):
     aec_enabled: bool = False
+    performance = None
+    _streams = itertools.count(1)
+
+    def _put_mic(self, samples: np.ndarray) -> None:
+        monitor = self.performance
+        item = samples
+        if monitor is not None and monitor.enabled:
+            item = monitor.stamp(samples, self._stream_version, self._sample_position)
+        self._sample_position += len(samples)
+        try:
+            self._mic_queue.put_nowait(item)
+        except queue.Full:
+            try:
+                old = self._mic_queue.get_nowait()
+                if isinstance(old, tuple):
+                    monitor.received(old, dropped=True)
+                self._mic_queue.put_nowait(item)
+            except queue.Empty:
+                pass
+
+    def _get_mic(self, timeout):
+        item = self._mic_queue.get(timeout=timeout)
+        return self.performance.received(item) if isinstance(item, tuple) else item
 
     @abstractmethod
     def start(self) -> None: ...
@@ -89,7 +113,9 @@ class AECAudioBridge(BaseAudioIO):
         self.aec_enabled = True
         self._proc: subprocess.Popen[bytes] | None = None
         self._write_lock = threading.Lock()
-        self._mic_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=200)
+        self._stream_version = next(self._streams)
+        self._sample_position = 0
+        self._mic_queue: queue.Queue = queue.Queue(maxsize=200)
         self._ready_event = threading.Event()
         self._first_mic_event = threading.Event()
         self._last_mic_ts = 0.0
@@ -143,14 +169,7 @@ class AECAudioBridge(BaseAudioIO):
                     samples = np.frombuffer(payload, dtype=np.float32).copy()
                     self._last_mic_ts = time.monotonic()
                     self._first_mic_event.set()
-                    try:
-                        self._mic_queue.put_nowait(samples)
-                    except queue.Full:
-                        try:
-                            self._mic_queue.get_nowait()
-                            self._mic_queue.put_nowait(samples)
-                        except queue.Empty:
-                            pass
+                    self._put_mic(samples)
                 elif pkt_type == _PKT_DONE:
                     self._playback_done_event.set()
                 elif pkt_type == _PKT_LOG:
@@ -220,7 +239,7 @@ class AECAudioBridge(BaseAudioIO):
 
     def read_mic_chunk(self, timeout: float = 0.1) -> np.ndarray | None:
         try:
-            return self._mic_queue.get(timeout=timeout)
+            return self._get_mic(timeout)
         except queue.Empty:
             return None
 
@@ -288,7 +307,9 @@ class SoundDeviceAudioIO(BaseAudioIO):
         self._chunk_samples = chunk_samples
         self._tts_sample_rate = tts_sample_rate
         self.aec_enabled = False
-        self._mic_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=200)
+        self._stream_version = next(self._streams)
+        self._sample_position = 0
+        self._mic_queue: queue.Queue = queue.Queue(maxsize=200)
         self._last_mic_ts = 0.0
         self._in_stream: sd.InputStream | None = None
         self._out_stream: sd.RawOutputStream | None = None
@@ -297,14 +318,7 @@ class SoundDeviceAudioIO(BaseAudioIO):
     def _mic_cb(self, indata, frames, time_info, status) -> None:
         self._last_mic_ts = time.monotonic()
         chunk = np.copy(indata[:, 0])
-        try:
-            self._mic_queue.put_nowait(chunk)
-        except queue.Full:
-            try:
-                self._mic_queue.get_nowait()
-                self._mic_queue.put_nowait(chunk)
-            except queue.Empty:
-                pass
+        self._put_mic(chunk)
 
     def start(self) -> None:
         self._last_mic_ts = time.monotonic()
@@ -326,7 +340,7 @@ class SoundDeviceAudioIO(BaseAudioIO):
 
     def read_mic_chunk(self, timeout: float = 0.1) -> np.ndarray | None:
         try:
-            return self._mic_queue.get(timeout=timeout)
+            return self._get_mic(timeout)
         except queue.Empty:
             return None
 

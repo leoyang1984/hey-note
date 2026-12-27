@@ -12,6 +12,7 @@ import sys
 from typing import TYPE_CHECKING
 
 from .config import DEFAULT_APP_ALIASES
+from .home_assistant import LIGHT_EFFECTS
 
 if TYPE_CHECKING:
     from .commands import CommandTable
@@ -495,6 +496,64 @@ def _parse_cn_volume_num(raw: str) -> int | None:
     return None
 
 
+_LIGHT_QUALIFIER = r"(?:客厅(?:的)?)?(?:飞利浦)?"
+_LIGHT_NAME = rf"{_LIGHT_QUALIFIER}(?:[吸西]顶灯|灯光|灯)"
+_LIGHT_EFFECT = "|".join(map(re.escape, LIGHT_EFFECTS))
+_MODE_VERB = r"(?:调到|调成|调至|调为|设为|设成|设置为|设置成|改为|改成|换成|换到|切到|切换到|切换至|切换成|切换为|开启|打开)"
+# SenseVoice can render 吸 as a list number. Require a verb even where the
+# ordinary grammar accepts shorthand. Never rewrite the transcript itself.
+_NUMBERED_CEILING = rf"{_LIGHT_QUALIFIER}[7７]、?顶灯"
+_SWITCH_NAME = rf"(?:{_LIGHT_NAME}|{_NUMBERED_CEILING})"
+_NUMBERED_SETTING = re.compile(
+    rf"^{_NUMBERED_CEILING}(?=的?(?:(?:灯光)?(?:效果|模式)|亮度|色温)?的?{_MODE_VERB})"
+)
+_LIGHT_MODE = re.compile(
+    rf"{_LIGHT_NAME}(?:的?(?:灯光)?(?:效果|模式))?的?{_MODE_VERB}?({_LIGHT_EFFECT})(?:模式|效果)?"
+)
+# Without a lamp name require an explicit mode, so “打开电视” stays unrelated.
+_MODE_ONLY = re.compile(rf"{_MODE_VERB}?({_LIGHT_EFFECT})模式")
+_LIGHT_TARGET = rf"{_LIGHT_NAME}(?:的)?(?:亮度)?"
+_LIGHT_NUMBER = r"[0-9]{1,3}|[零〇一二两三四五六七八九十百]+|一半|最大|满|最亮"
+
+
+def match_light(text: str) -> LocalIntent | None:
+    """Accept complete commands only. Preserve decimal points and question marks."""
+    body = re.sub(r"[\s,，]", "", text).rstrip("。！!.")
+    # A clipped 关闭 is only unambiguous for this exact observed utterance.
+    if body == "闭吸顶灯":
+        return LocalIntent("light", "off")
+    body = re.sub(r"^(?:请帮我|帮我|请|给我)?(?:把|将)?", "", body)
+    body = _NUMBERED_SETTING.sub("吸顶灯", body)
+    if body in ("打开夜灯", "开启夜灯", "开夜灯"):
+        return LocalIntent("light", "effect:夜灯")
+    mode = _LIGHT_MODE.fullmatch(body) or _MODE_ONLY.fullmatch(body)
+    if mode:
+        return LocalIntent("light", f"effect:{mode[1]}")
+    if re.fullmatch(rf"(?:现在)?{_LIGHT_NAME}(?:的)?(?:状态|色温|亮度|模式|灯光效果)(?:是)?(?:多少|什么|怎么样)?[?？]?", body):
+        return LocalIntent("light", "get")
+    if re.fullmatch(rf"(?:现在|当前|查一下|看看)?{_LIGHT_TARGET}(?:现在|当前)?(?:是?多少|状态|开着吗|开了没|开了吗|是开是关|亮着吗|怎么样|色温是多少)[?？]?", body):
+        return LocalIntent("light", "get")
+    for action, verb in (("on", "打开|开启|开"), ("off", "关闭|关掉|关上|关")):
+        if re.fullmatch(rf"(?:(?:{verb})(?:一下)?{_SWITCH_NAME}|{_SWITCH_NAME}(?:{verb}))", body):
+            return LocalIntent("light", action)
+    match = re.fullmatch(
+        rf"(?:{_LIGHT_TARGET}|亮度)(?:调到|调成|调至|设为|设成|设置为|改为|调为)?"
+        rf"(?:百分之)?({_LIGHT_NUMBER})[%％]?", body)
+    if match:
+        raw = match[1]
+        level = 100 if raw == "最亮" else _parse_cn_volume_num(raw)
+        if level is not None:
+            return LocalIntent("light", f"brightness:{level}")
+        return LocalIntent("light", "invalid")
+    match = re.fullmatch(rf"(?:{_LIGHT_NAME}的?)?色温(?:调到|设为|调成|调至)?([0-9]{{4}})(?:[kK]|开尔文)?", body)
+    if match:
+        return LocalIntent("light", f"kelvin:{match[1]}")
+    for action, word in (("up", "亮"), ("down", "暗"), ("warmer", "暖"), ("cooler", "冷")):
+        if re.fullmatch(rf"(?:(?:{_LIGHT_TARGET}|色温|亮度)(?:再)?调?{word}(?:一点点?|一些|些)?|再调?{word}(?:一点点?|一些|些)|调{word}(?:一点)?{_LIGHT_NAME})", body):
+            return LocalIntent("light", action)
+    return None
+
+
 def _match_local_time(stripped: str, compact: str) -> LocalIntent | None:
     if len(compact) > 18:
         return None
@@ -507,7 +566,7 @@ def _match_local_time(stripped: str, compact: str) -> LocalIntent | None:
 
 
 def _match_local_volume(stripped: str, compact: str) -> LocalIntent | None:
-    if len(compact) > 18:
+    if len(compact) > 18 or any(word in compact for word in ("灯", "亮度", "色温")):
         return None
     if any(w in compact for w in ("怎么", "如何", "为什么", "为啥")):
         return None
@@ -532,7 +591,7 @@ def _match_local_volume(stripped: str, compact: str) -> LocalIntent | None:
 
 @dataclass(frozen=True)
 class LocalIntent:
-    kind: str  # "open_app" | "open_url" | "open_folder" | "system_action" | "sleep" | "clear_memory" | "dictate_mode" | "type_text" | "send_now" | "undo_input" | "quick_note" | "quick_note_mode" | "ask_selection" | "get_time" | "set_volume" | "add_reminder" | "list_reminders" | "none"
+    kind: str  # "open_app" | "open_url" | "open_folder" | "system_action" | "sleep" | "clear_memory" | "dictate_mode" | "type_text" | "send_now" | "undo_input" | "quick_note" | "quick_note_mode" | "ask_selection" | "get_time" | "light" | "set_volume" | "add_reminder" | "list_reminders" | "none"
     target: str = ""
     reply_text: str = ""
     auto_send: bool = False
@@ -551,7 +610,13 @@ def match_wake_phrase(text: str) -> tuple[bool, str]:
         return False, ""
     m = _WAKE_PREFIX_RE.match(cleaned)
     if m:
-        rem = cleaned[m.end() :].strip(" \t\r\n,，。.!！?？:：、")
+        # A trailing question mark vetoes a light write, including when the
+        # wake phrase and command arrive together via the idle STT fallback.
+        rem = cleaned[m.end() :]
+        trim = " \t\r\n,，。.!！:：、"
+        if not re.search(r"灯|亮度|色温", rem):
+            trim += "?？"
+        rem = rem.strip(trim)
         return True, rem
     return False, ""
 
@@ -604,6 +669,7 @@ def match_intent(
     text: str,
     app_aliases: dict[str, tuple[str, ...]] | None = None,
     command_table: CommandTable | None = None,
+    *, light_enabled: bool = False,
 ) -> LocalIntent:
     """Classify text into a local fast-path intent (<1ms, 0 API cost)."""
     if app_aliases is not None:
@@ -666,6 +732,13 @@ def match_intent(
     time_intent = _match_local_time(stripped, compact)
     if time_intent is not None:
         return time_intent
+
+    if light_enabled:
+        light = match_light(stripped)
+        if light is not None:
+            return light
+        if "灯" in stripped and _COMPOUND_CONNECTOR_RE.search(stripped):
+            return LocalIntent("none")
 
     vol_intent = _match_local_volume(stripped, compact)
     if vol_intent is not None:

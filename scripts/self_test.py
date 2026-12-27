@@ -259,6 +259,223 @@ def test_router() -> None:
     )
 
 
+def test_light_control() -> None:
+    import json
+    from unittest.mock import patch
+    import httpx
+    from hey_note.home_assistant import HomeLight, LIGHT_EFFECTS
+    from hey_note.router import match_wake_phrase
+
+    replay = {
+        "7顶灯设置为电视。": "effect:电视",
+        "7、顶灯设置为明亮。": "effect:明亮",
+        "闭吸顶灯。": "off",
+    }
+    cases = {
+        **replay,
+        "你好露西，请把客厅的飞利浦７、顶灯调到百分之三十。": "brightness:30",
+        "打开7顶灯": "on", "关掉7、顶灯": "off",
+        "把 7 顶灯切换到温馨模式": "effect:温馨", "7顶灯设为夜灯": "effect:夜灯",
+        "你好，露西，打开客厅吸顶灯。": "on", "关灯": "off",
+        "把吸顶灯亮度调到百分之三十": "brightness:30", "灯调到50%": "brightness:50",
+        "把灯调到最亮": "brightness:100", "再亮一点": "up", "灯调暗一点": "down",
+        "把灯光调暖一点": "warmer", "灯光冷一点": "cooler", "色温调到3500K": "kelvin:3500",
+        "现在灯的亮度是多少？": "get", "吸顶灯的模式是什么？": "get",
+        "打开吸顶灯": "on", "关闭吸顶灯": "off",
+        "把西顶灯调成温馨模式。": "effect:温馨", "灯光切到电视模式": "effect:电视",
+        "打开夜灯": "effect:夜灯", "吸顶灯切换至温馨": "effect:温馨",
+        "灯光效果设为明亮": "effect:明亮", "打开夜灯模式": "effect:夜灯",
+        "你好露西，请把客厅的飞利浦吸顶灯切换到电视模式。": "effect:电视",
+        **{f"吸顶灯设置为{mode}": f"effect:{mode}" for mode in LIGHT_EFFECTS},
+    }
+    for text, target in cases.items():
+        intent = match_intent(text, light_enabled=True)
+        assert (intent.kind, intent.target) == ("light", target), (text, intent)
+    assert match_intent("开灯").kind == "none"
+    assert match_intent("吸顶灯设置为明亮").kind == "none"
+    for text in replay:
+        assert match_intent(text).kind == "none"
+        matched, question = match_wake_phrase("你好露西，" + text.rstrip("。") + "？")
+        assert matched and question.endswith("？")
+        assert match_intent(question, light_enabled=True).kind != "light"
+    # Uncertain transcripts must never cause a local action or a planner write.
+    unsafe = [
+        "7顶灯", "7顶灯明亮", "7、顶灯50", "打开17顶灯", "打开7号灯", "开七盏灯",
+        "闭灯", "闭顶灯", "闭客厅吸顶灯", "打开电视", "切到电视", "灯调成电视模式吗？",
+        "别，关灯", "先不关灯", "请关闭厨房灯", "打开阳台灯", "调节屏幕亮度",
+        "你能解释一下“关闭吸顶灯”吗", "先打开7顶灯然后打开微信",
+    ]
+    for text in replay:
+        command = text.rstrip("。")
+        unsafe.extend(template.format(command) for template in (
+            "不要{}", "别{}", "请问怎么{}", "{}吗", "{}？", "如果{}会怎样", "卧室{}",
+            "提醒我{}", "十分钟后{}", "帮我输入{}", "听写{}", "速记{}", "记录一下{}",
+            "“{}”", "{}然后打开微信", "{}，不对，取消",
+        ))
+    for text in unsafe:
+        assert match_intent(text, light_enabled=True).kind not in ("light", "set_volume"), text
+    for text, kind, literal in (
+        ("帮我输入7、顶灯设置为明亮。", "type_text", "7、顶灯设置为明亮。"),
+        ("速记闭吸顶灯。", "quick_note", "闭吸顶灯。"),
+        ("十分钟后提醒我关闭7顶灯", "add_reminder", "关闭7顶灯"),
+    ):
+        intent = match_intent(text, light_enabled=True)
+        assert intent.kind == kind, intent
+        assert (json.loads(intent.target)["title"] if kind == "add_reminder" else intent.target) == literal
+    for text in ("不要把灯调到百分之三十", "关灯吗？", "请问怎么开灯", "关闭卧室灯",
+                 "帮我输入开灯", "速记关灯", "十分钟后提醒我关灯", "屏幕亮度调到百分之五十",
+                 "不要把灯调成夜灯模式", "打开电视", "切到电视", "温馨", "怎样打开夜灯模式",
+                 "提醒我开夜灯模式", "灯调成阅读模式", "卧室灯调到电视模式", "输入吸顶灯设置为明亮"):
+        assert match_intent(text, light_enabled=True).kind not in ("light", "set_volume"), text
+    assert match_intent("把音量调到百分之三十", light_enabled=True).kind == "set_volume"
+
+    from hey_note.tools import build_core_registry
+    from hey_note.app import HeyNoteDaemon
+    from unittest.mock import Mock
+
+    light = HomeLight("light.test")
+    registry = build_core_registry(Mock(), Mock(), Mock(), Mock(), light_fn=light.execute)
+    assert build_core_registry(Mock(), Mock(), Mock(), Mock()).get("control_light") is None
+    daemon = Mock(spec=HeyNoteDaemon)
+    daemon._is_turn_active.return_value = True
+    daemon.registry = registry
+    daemon.agent = None
+    daemon._play_cue.return_value = False
+    daemon.light = light
+    daemon.command_table = None
+    daemon._handle_light.side_effect = lambda *args: HeyNoteDaemon._handle_light(daemon, *args)
+    state = {"state": "on", "attributes": {"brightness": 255, "color_temp_kelvin": 4000,
+                                           "min_color_temp_kelvin": 2700, "max_color_temp_kelvin": 5700}}
+    state["attributes"].update(effect_list=[*LIGHT_EFFECTS, "无"], effect="明亮")
+    writes = []
+
+    def respond(request):
+        if request.url.path == "/auth/token":
+            return httpx.Response(200, json={"access_token": "test", "expires_in": 300})
+        if request.method == "GET":
+            assert request.url.path == "/api/states/light.test"
+            return httpx.Response(200, json=state)
+        payload = json.loads(request.content)
+        assert payload["entity_id"] == "light.test"
+        writes.append(payload)
+        state["state"] = "off" if request.url.path.endswith("/turn_off") else "on"
+        if "effect" in payload:
+            assert request.url.path.endswith("/turn_on")
+            state["attributes"]["effect"] = payload["effect"]
+        if "brightness_pct" in payload:
+            state["attributes"]["brightness"] = round(payload["brightness_pct"] * 255 / 100)
+        if "color_temp_kelvin" in payload:
+            state["attributes"]["color_temp_kelvin"] = payload["color_temp_kelvin"]
+        if len(writes) == 1:
+            raise httpx.ReadTimeout("Delayed service reply", request=request)
+        return httpx.Response(200, json=[])
+
+    client = httpx.Client
+    def mock_client(**kwargs):
+        return client(transport=httpx.MockTransport(respond), **kwargs)
+
+    with patch("hey_note.home_assistant.refresh_token", return_value="test"), patch(
+            "hey_note.home_assistant.httpx.Client", side_effect=mock_client):
+        assert light.execute({"action": "get"})["brightness"] == 100
+        HeyNoteDaemon._handle_text_utterance(daemon, "把灯调暗一点", 1)
+        daemon._play_cue.assert_called_once_with(1, "light_done")
+        daemon._enter_followup_after_guard.assert_called_once_with(1, chime=False)
+        daemon._speak_local_reply.assert_not_called()
+        assert light.execute({"action": "get"})["brightness"] == 90
+        assert light.execute({"action": "warmer"})["kelvin"] == 3700
+        assert not light.execute({"action": "brightness", "level": 0})["on"]
+        assert not light.execute({"action": "off"})["on"]
+        assert not light.execute({"action": "brightness", "level": 101})["ok"]
+        assert not light.execute({"action": "on", "entity_id": "light.other"})["ok"]
+        assert len(writes) == 3
+        for mode in LIGHT_EFFECTS:
+            state["state"] = "off"
+            before = len(writes)
+            daemon._play_cue.reset_mock()
+            HeyNoteDaemon._handle_text_utterance(daemon, f"吸顶灯设置为{mode}", 2)
+            assert writes[before:] == [{"entity_id": "light.test", "effect": mode}]
+            assert state["state"] == "on" and state["attributes"]["effect"] == mode
+            daemon._play_cue.assert_called_once_with(2, "light_done")
+            daemon._emit_toast.assert_called_with(f"吸顶灯已设为{mode}模式。")
+            assert light.execute({"action": "effect", "effect": mode})["ok"]
+            assert len(writes) == before + 1
+        daemon._play_cue.reset_mock()
+        HeyNoteDaemon._handle_text_utterance(daemon, "灯的状态", 3)
+        daemon._speak_local_reply.assert_called_once()
+        assert "温馨模式" in daemon._speak_local_reply.call_args.args[-1]
+        # Replay actual STT outputs through the daemon, registry and HA transport.
+        # Start off so the first effect also verifies implicit power-on.
+        state["state"] = "off"
+        daemon.agent = Mock()
+        daemon.agent.has_pending_confirmation.return_value = False
+        for turn, (text, target) in enumerate(replay.items(), start=10):
+            before = len(writes)
+            daemon._play_cue.reset_mock()
+            HeyNoteDaemon._handle_text_utterance(daemon, text, turn)
+            expected = {"entity_id": "light.test"}
+            if target != "off":
+                expected["effect"] = target.split(":")[1]
+            assert writes[before:] == [expected], (text, writes[before:])
+            assert state["state"] == ("off" if target == "off" else "on")
+            daemon.agent.handle_turn.assert_not_called()
+            daemon._play_cue.assert_called_once_with(turn, "light_done")
+        daemon._play_cue.reset_mock()
+        daemon.agent = None
+        before = len(writes)
+        for bad in ({"action": "effect"}, {"action": "effect", "effect": "无"},
+                    {"action": "effect", "effect": "夜灯", "level": 30},
+                    {"action": "on", "effect": "夜灯"}):
+            assert not light.execute(bad)["ok"]
+        state["attributes"]["effect_list"] = ["明亮"]
+        HeyNoteDaemon._handle_text_utterance(daemon, "吸顶灯设置为夜灯", 4)
+        state["state"] = "unavailable"
+        HeyNoteDaemon._handle_text_utterance(daemon, "打开吸顶灯", 5)
+        assert daemon._speak_local_reply.call_count == 3
+        daemon._play_cue.assert_not_called()
+        assert len(writes) == before
+
+    # Service accepted but device remained in the old mode. Never acknowledge success.
+    state["state"] = "on"
+    state["attributes"].update(effect_list=list(LIGHT_EFFECTS), effect="电视")
+    with patch.object(light, "_authorize"), patch.object(light, "_state", return_value={
+            "on": True, "effect": "电视", "effects": LIGHT_EFFECTS}), patch(
+            "hey_note.home_assistant.httpx.Client") as client_mock, patch(
+            "hey_note.home_assistant.time") as clock:
+        clock.monotonic.side_effect = [0, 9]
+        HeyNoteDaemon._handle_text_utterance(daemon, "切换到夜灯模式", 6)
+        assert daemon._speak_local_reply.call_count == 4
+        daemon._play_cue.assert_not_called()
+        client_mock.return_value.__enter__.return_value.post.assert_called_once()
+
+    import threading
+    from hey_note.agent import ConversationEngine, _allows_light_tool
+    from hey_note.llm import ToolCall
+    assert _allows_light_tool("帮我查查客厅灯现在亮着吗？", '{"action":"get"}')
+    assert not _allows_light_tool("帮我查查客厅灯现在亮着吗？", '{"action":"on"}')
+    brain = Mock()
+    def propose(**kwargs):
+        kwargs["state"].tool_calls.append(ToolCall(
+            "1", "control_light", '{"action":"effect","effect":"温馨"}'))
+        return iter(())
+
+    brain.stream_with_tools.side_effect = propose
+    cue = Mock(return_value=(True, False))
+    engine = ConversationEngine(brain, registry, max_tool_rounds=1)
+    with patch.object(registry, "execute") as run:
+        run.return_value = {"ok": True, "action": "effect", "on": True, "effect": "温馨"}
+        result = engine.handle_turn("把吸顶灯换成温馨的效果", threading.Event(), play_cue_fn=cue)
+        assert result.spoken_text == "好了。"
+        cue.assert_called_once_with("light_done")
+        cue.reset_mock()
+        run.reset_mock()
+        for text in [*unsafe, "不要把吸顶灯换成温馨模式", "吸顶灯亮着吗？"]:
+            engine.handle_turn(text, threading.Event(), play_cue_fn=cue)
+            run.assert_not_called()
+            cue.assert_not_called()
+    print(f"[PASS] Light STT replay: {len(replay)} local actions, {len(unsafe)} unsafe cases blocked locally and by planner")
+    print("[PASS] Light routing, isolated requests, state checks and invalid commands OK")
+
+
 def test_macos_menubar_symbols() -> None:
     import Quartz
     from pathlib import Path
@@ -323,7 +540,8 @@ def test_aec_bridge() -> None:
     import threading
     from hey_note.audio_bridge import AECAudioBridge, find_audio_bridge_binary
 
-    bridge_bin = find_audio_bridge_binary(PROJECT_ROOT)
+    from hey_note.config import PROJECT_ROOT as runtime_root
+    bridge_bin = find_audio_bridge_binary(runtime_root)
     assert bridge_bin is not None, "HeyNoteAudioBridge binary missing; run scripts/build_app.py first"
     bridge = AECAudioBridge(bridge_bin)
     try:
@@ -1149,7 +1367,7 @@ def test_voice_cues(settings: Settings) -> None:
         project_root=settings.project_root,
         sample_rate=settings.tts_sample_rate,
     )
-    assert len(VOICE_CUES) == 10
+    assert len(VOICE_CUES) == 11
     for key in VOICE_CUES:
         assert player.has_cue(key), f"Missing cached voice cue: {key} (run scripts/generate_voice_cues.py)"
         assert player.duration_sec(key) > 0.3, f"Cached voice cue too short: {key}"
@@ -1368,6 +1586,7 @@ def main() -> int:
     tmp_dir.mkdir(exist_ok=True)
     try:
         test_router()
+        test_light_control()
         test_input_undo_guards()
         test_commands_yaml(tmp_dir)
         test_ready_tone()

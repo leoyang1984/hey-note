@@ -10,6 +10,8 @@ import time
 import numpy as np
 import sherpa_onnx
 
+from .performance import mark
+
 _TAG_RE = re.compile(r"<\|[^|]+\|>")
 
 
@@ -38,11 +40,14 @@ class SenseVoiceSTT:
             return "", 0
         audio = np.asarray(samples, dtype=np.float32).reshape(-1)
         t0 = time.perf_counter()
+        mark("stt_wait")
         with self._lock:
+            mark("stt_decode")
             stream = self._recognizer.create_stream()
             stream.accept_waveform(sample_rate, audio)
             self._recognizer.decode_stream(stream)
             raw = stream.result.text or ""
+        mark("stt_done")
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         cleaned = _TAG_RE.sub("", raw).strip()
         return cleaned, elapsed_ms

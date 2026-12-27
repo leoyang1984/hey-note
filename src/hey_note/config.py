@@ -7,7 +7,9 @@ import os
 from pathlib import Path
 
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+SOURCE_ROOT = Path(__file__).resolve().parent.parent.parent
+# A local worktree may share the installed models, settings and signed audio bridge.
+PROJECT_ROOT = Path(os.environ.get("HEY_NOTE_RUNTIME_ROOT") or SOURCE_ROOT).resolve()
 ENV_FILE = PROJECT_ROOT / ".env"
 
 DEFAULT_KWS_DIR_NAME = "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01"
@@ -153,6 +155,8 @@ class Settings:
     initial_listen_timeout: float = 6.0
     max_utterance_seconds: float = 20.0
 
+    light_entity_id: str = ""
+
     # Cloud credentials & models (never printed or logged)
     doubao_api_key: str = ""
     doubao_base_url: str = DEFAULT_DOUBAO_BASE_URL
@@ -200,6 +204,7 @@ class Settings:
     @classmethod
     def from_env(cls) -> "Settings":
         load_dotenv()
+        load_dotenv(SOURCE_ROOT / ".env.light")
         def _env_float(name: str, default: float) -> float:
             raw = os.environ.get(name, "").strip()
             if not raw:
@@ -239,6 +244,7 @@ class Settings:
         note_fmt = raw_note_fmt if raw_note_fmt in ("bullet", "heading") else "bullet"
 
         return cls(
+            light_entity_id=os.environ.get("HA_LIGHT_ENTITY_ID", "").strip(),
             vad_threshold=_env_float("VAD_THRESHOLD", 0.55),
             vad_min_silence_sec=_env_float("VAD_MIN_SILENCE_SEC", 0.60),
             enable_hardware_aec=_env_bool("ENABLE_HARDWARE_AEC", True),
