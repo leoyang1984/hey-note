@@ -18,12 +18,16 @@ _EVENTS = frozenset(
 capture_open mic_ready vad_return manual_end remote_ready fallback_ready worker_start stt_wait stt_decode
 stt_done route_start route_local route_agent model_start model_content model_tool model_return
 tool_start tool_ok tool_failed tool_confirm cache_start ws_start http_start tts_send
+ha_lock_start ha_lock_acquired ha_auth_start ha_auth_refresh ha_auth_end ha_state_start ha_state_end
+ha_already_satisfied ha_request_start ha_request_end ha_request_read_timeout
+ha_poll ha_first_match ha_steady_start ha_reverted ha_confirmed ha_confirm_timeout
 first_pcm first_write playback_end playback_stop fallback_http fallback_say fallback_tone
 cancel_request stop_return error ready_next
 """.split()
 )
 _current = ContextVar("hey_note_capture", default=None)
 _play = ContextVar("hey_note_play", default=None)
+_tool = ContextVar("hey_note_tool", default=None)
 
 
 def bound(fn):
@@ -44,6 +48,12 @@ def mark(event: str, index: int = 0) -> None:
     trace = _current.get()
     if trace is not None:
         trace.mark(event, index)
+
+
+def tool_event(name: str) -> None:
+    index = _tool.get()
+    if index is not None:
+        mark(name, index)
 
 
 class Capture:
@@ -173,6 +183,22 @@ class Capture:
                         pending_on_cancel.append(["tool_result", i])
                     else:
                         missing.append("tool_result")
+                if ("ha_lock_start", i) in times:
+                    prefix = f"tool_{i}_ha_"
+                    for key, start, end in (
+                        ("lock", "ha_lock_start", "ha_lock_acquired"),
+                        ("auth", "ha_auth_start", "ha_auth_end"),
+                        ("initial_state", "ha_state_start", "ha_state_end"),
+                        ("request", "ha_request_start", "ha_request_end"),
+                        ("first_match_after_request", "ha_request_end", "ha_first_match"),
+                        ("match_to_last_window", "ha_first_match", "ha_steady_start"),
+                        ("observed_stability", "ha_steady_start", "ha_confirmed"),
+                        ("send_to_confirm", "ha_request_start", "ha_confirmed"),
+                    ):
+                        span(prefix + key, start, end, i)
+                    end = "ha_confirmed" if ("ha_confirmed", i) in times else result
+                    if end is not None and ("ha_poll", i) in times:
+                        span(prefix + "polling", "ha_request_end", end, i)
             elif event in ("cache_start", "ws_start", "http_start"):
                 path = event.split("_")[0]
                 span(f"play_{i}_pcm", event, "first_pcm", i)
@@ -447,11 +473,14 @@ def action(fn, *args, **kwargs):
         return fn(*args, **kwargs)
     i = c.number("tool")
     c.mark("tool_start", i)
+    token = _tool.set(i)
     try:
         result = fn(*args, **kwargs)
     except Exception:
         c.mark("tool_failed", i)
         raise
+    finally:
+        _tool.reset(token)
     if isinstance(result, dict) and result.get("needs_confirmation"):
         c.mark("tool_confirm", i)
     else:

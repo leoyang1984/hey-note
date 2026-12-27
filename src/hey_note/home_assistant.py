@@ -8,6 +8,8 @@ import time
 
 import httpx
 
+from .performance import tool_event
+
 BASE_URL = "http://127.0.0.1:8123"
 CLIENT_ID = "http://127.0.0.1:48123/hey-note"
 KEYCHAIN_SERVICE = "hey-note.home-assistant"
@@ -40,6 +42,7 @@ class HomeLight:
 
     def _authorize(self, client: httpx.Client) -> None:
         if time.monotonic() >= self._expires:
+            tool_event("ha_auth_refresh")
             response = client.post("/auth/token", data={
                 "grant_type": "refresh_token", "refresh_token": refresh_token(),
                 "client_id": CLIENT_ID,
@@ -87,14 +90,25 @@ class HomeLight:
         elif level is not None:
             return {"ok": False, "error": "该操作无需数值。"}
         try:
-            with self._lock, httpx.Client(base_url=BASE_URL, trust_env=False, timeout=4) as client:
-                self._authorize(client)
-                state = self._state(client)
-                if action != "get":
-                    state = self._apply(client, state, action, level, effect)
-                return {"ok": True, "action": action, "on": state["on"],
-                        "brightness": state.get("brightness"), "kelvin": state.get("kelvin"),
-                        "effect": state["effect"] if state["on"] else None}
+            tool_event("ha_lock_start")
+            with self._lock:
+                tool_event("ha_lock_acquired")
+                with httpx.Client(base_url=BASE_URL, trust_env=False, timeout=4) as client:
+                    tool_event("ha_auth_start")
+                    try:
+                        self._authorize(client)
+                    finally:
+                        tool_event("ha_auth_end")
+                    tool_event("ha_state_start")
+                    try:
+                        state = self._state(client)
+                    finally:
+                        tool_event("ha_state_end")
+                    if action != "get":
+                        state = self._apply(client, state, action, level, effect)
+                    return {"ok": True, "action": action, "on": state["on"],
+                            "brightness": state.get("brightness"), "kelvin": state.get("kelvin"),
+                            "effect": state["effect"] if state["on"] else None}
         except LightError as exc:
             return {"ok": False, "error": str(exc)}
         except httpx.HTTPStatusError as exc:
@@ -143,28 +157,42 @@ class HomeLight:
             return field is None or (field in current and abs(current[field] - level) <= tolerance)
 
         if matches(state):
+            tool_event("ha_already_satisfied")
             return state
         service = "turn_on" if turn_on else "turn_off"
+        tool_event("ha_request_start")
         try:
             client.post(f"/api/services/light/{service}", json=payload).raise_for_status()
         except httpx.ReadTimeout:
             # HA may have applied the change before the service response arrived.
             # Poll state below instead of issuing a second write.
-            pass
+            tool_event("ha_request_read_timeout")
+        finally:
+            tool_event("ha_request_end")
         # A device report for a previous command can replace HA's optimistic state.
         # Wait for a stable value before a follow-up uses it as its starting point.
         deadline = time.monotonic() + 8
         matched_since = None
+        ever_matched = False
         while True:
+            tool_event("ha_poll")
             current = self._state(client)
             now = time.monotonic()
             if not matches(current):
+                if matched_since is not None:
+                    tool_event("ha_reverted")
                 matched_since = None
             elif matched_since is None:
+                if not ever_matched:
+                    tool_event("ha_first_match")
+                    ever_matched = True
+                tool_event("ha_steady_start")
                 matched_since = now
             elif now - matched_since >= 1.5:
+                tool_event("ha_confirmed")
                 return current
             if now >= deadline:
+                tool_event("ha_confirm_timeout")
                 raise LightError("已发送指令，但还没确认灯光变化。")
             time.sleep(0.3)
 

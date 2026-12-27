@@ -1,4 +1,4 @@
-# Hey Note 逐轮性能监测（A1）
+# Hey Note 逐轮性能监测
 
 菜单栏 → 逐轮性能监测 → 启用监测（本次运行）。默认关闭，下次启动恢复关闭。建议在唤醒前开启，已经开始的录音不会补记。完成一轮后重新打开菜单，选择「导出脱敏报告…」保存 JSON。关闭会清空内存中的报告，已经另存的文件由使用者保管。
 
@@ -14,3 +14,18 @@
 ## 验证
 
 使用项目 Python 环境运行 `scripts/replay_performance.py`。脚本使用虚拟时钟、固定音频块、替身识别器、模拟 SSE/WS/HTTP、模拟灯具与内存播放器，不请求真实服务。检查五类输入各 20 轮、关闭/开启行为一致、额外 300 ms 工具耗时、缺失事件、取消、回退、容量及清空。模拟数值仅用于验证计时正确性。
+
+## Home Assistant 灯控耗时（A3）
+
+启用逐轮监测后，本地灯控和模型调用的灯控工具都会记录分段耗时。`tool_N_ha_*` 中的 `N` 与同一轮 `tool_start` 的序号一致。所有耗时单位均为毫秒。
+
+| `tool_N_ha_` 后缀 | 计时范围 |
+| --- | --- |
+| `lock`、`auth`、`initial_state` | 等待已有灯控完成、准备授权、初次读取状态。有 `ha_auth_refresh` 时本轮刷新了令牌。 |
+| `request` | Home Assistant 服务 POST 从调用到返回或抛出异常。 |
+| `first_match_after_request` | POST 调用结束后，到首次读到目标状态。 |
+| `match_to_last_window` | 首次匹配到最后一段连续匹配的起点。若状态未回跳，该值为零。 |
+| `observed_stability` | 最后一段连续匹配到确认完成。需保持至少 1.5 秒，约每 300 毫秒复查一次。 |
+| `polling`、`send_to_confirm` | POST 结束到停止轮询，以及 POST 发起到成功确认的总耗时。 |
+
+`ha_already_satisfied` 表示初查已满足要求，略过发送和轮询。数 `ha_poll` 可得轮询次数，数 `ha_reverted` 可得状态回跳次数。`ha_request_read_timeout` 表示 POST 等待响应超时，随后仍会轮询确认，不重复发送。`ha_confirm_timeout` 表示轮询窗口耗尽。某个阶段未经过或未完成时，不生成对应耗时。报告记录 Home Assistant API 可见的状态，无法判定灯具物理变化时刻，也无法把 POST 耗时进一步归因到米家网络或设备。

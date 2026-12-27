@@ -476,6 +476,112 @@ def test_light_control() -> None:
     print("[PASS] Light routing, isolated requests, state checks and invalid commands OK")
 
 
+def test_light_timing() -> None:
+    from unittest.mock import patch
+
+    import httpx
+
+    from hey_note import performance as perf
+    from hey_note.home_assistant import HomeLight
+
+    class Clock:
+        ms = 0
+
+        def monotonic(self):
+            return self.ms / 1000
+
+        def sleep(self, seconds):
+            self.ms += round(seconds * 1000)
+
+    clock = Clock()
+    attempts = []
+    scenario = "normal"
+    polled = 0
+    client = httpx.Client
+    light = HomeLight("light.telemetry_test")
+
+    def respond(request):
+        nonlocal polled
+        if request.url.path == "/auth/token":
+            clock.ms += 40
+            return httpx.Response(200, json={"access_token": "private_test_value", "expires_in": 300})
+        if request.method == "POST":
+            attempts.append(scenario)
+            clock.ms += 180
+            if scenario == "rollback":
+                raise httpx.ReadTimeout("test timeout", request=request)
+            if scenario == "http_error":
+                return httpx.Response(503)
+            return httpx.Response(200, json=[])
+        clock.ms += 75
+        on = scenario == "already"
+        if len(attempts) > writes_at_start:
+            polled += 1
+            on = scenario == "normal" or (scenario == "rollback" and polled != 2)
+        return httpx.Response(200, json={"state": "on" if on else "off", "attributes": {}})
+
+    class Harness:
+        performance = perf.TurnMonitor(lambda: clock.ms * 1_000_000)
+
+        @perf.worker(0)
+        def run(self, turn_id, action):
+            perf.action(lambda: {"ok": True})  # the HA events must link to tool 2
+            return perf.action(light.execute, {"action": action})
+
+    harness = Harness()
+    harness.performance.enable(True)
+    with patch("hey_note.home_assistant.time", clock), patch(
+        "hey_note.home_assistant.refresh_token", return_value="private_test_refresh"
+    ), patch("hey_note.home_assistant.httpx.Client",
+             side_effect=lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs)):
+        for turn, (scenario, action, status) in enumerate((
+            ("normal", "on", "ha_confirmed"),
+            ("already", "on", "ha_already_satisfied"),
+            ("query", "get", "tool_ok"),
+            ("rollback", "on", "ha_confirmed"),
+            ("never_matches", "on", "ha_confirm_timeout"),
+            ("http_error", "on", "tool_failed"),
+        ), 1):
+            polled = 0
+            writes_at_start = len(attempts)
+            harness.performance.dispatch(turn, "remote_ready")
+            result = harness.run(turn, action)
+            assert result["ok"] == (scenario not in ("never_matches", "http_error"))
+            row = harness.performance.snapshot()["turns"][-1]
+            events = [name for _, name, index in row["events"] if index == 2]
+            assert status in events and not row["missing"], (scenario, row)
+            timings = row["ms"]
+            prefix = "tool_2_ha_"
+            assert timings[prefix + "lock"] == 0
+            assert timings[prefix + "auth"] == (40 if turn == 1 else 0)
+            assert timings[prefix + "initial_state"] == 75
+            expected_writes = 0 if scenario in ("already", "query") else 1
+            assert len(attempts) - writes_at_start == expected_writes
+            assert (prefix + "request" in timings) == bool(expected_writes)
+            assert events.count("ha_poll") == polled
+            if scenario in ("normal", "rollback"):
+                assert timings[prefix + "request"] == 180
+                assert timings[prefix + "first_match_after_request"] == 75
+                assert timings[prefix + "observed_stability"] >= 1500
+            if scenario == "rollback":
+                assert events.count("ha_reverted") == 1
+                assert events.count("ha_steady_start") == 2
+                assert events.count("ha_first_match") == 1
+                assert "ha_request_read_timeout" in events
+                assert timings[prefix + "match_to_last_window"] == 750
+            if scenario == "never_matches":
+                assert timings[prefix + "polling"] >= 8000
+                assert prefix + "first_match_after_request" not in timings
+            if scenario == "http_error":
+                assert prefix + "polling" not in timings
+            assert "private_test" not in str(row) and "telemetry_test" not in str(row)
+        harness.performance.enable(False)
+        writes_at_start = len(attempts)
+        assert harness.run(99, "get")["ok"]
+        assert not harness.performance.snapshot()["turns"]
+    print("[PASS] HA timing for auth, no-op, state query, request, rollback, timeouts and disabled capture")
+
+
 def test_macos_menubar_symbols() -> None:
     import Quartz
     from pathlib import Path
@@ -1587,6 +1693,7 @@ def main() -> int:
     try:
         test_router()
         test_light_control()
+        test_light_timing()
         test_input_undo_guards()
         test_commands_yaml(tmp_dir)
         test_ready_tone()
