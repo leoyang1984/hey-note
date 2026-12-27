@@ -29,3 +29,10 @@
 | `polling`、`send_to_confirm` | POST 结束到停止轮询，以及 POST 发起到成功确认的总耗时。 |
 
 `ha_already_satisfied` 表示初查已满足要求，略过发送和轮询。数 `ha_poll` 可得轮询次数，数 `ha_reverted` 可得状态回跳次数。`ha_request_read_timeout` 表示 POST 等待响应超时，随后仍会轮询确认，不重复发送。`ha_confirm_timeout` 表示轮询窗口耗尽。某个阶段未经过或未完成时，不生成对应耗时。报告记录 Home Assistant API 可见的状态，无法判定灯具物理变化时刻，也无法把 POST 耗时进一步归因到米家网络或设备。
+
+## 普通问答首响（A4）
+
+- `route_to_model` 记录选择模型路径到首轮模型启动的间隔。`model_N_prepare` 记录模型启动到发起 HTTP 调用前的准备时间。`model_N_request_to_content` 记录发起调用到收到首个文字增量的时间。`model_N_first_return` 还包含把文字合成可朗读短句的等待。
+- `ws_reuse_prepared` 表示使用提前发起的 WebSocket 会话。`ws_connect_on_demand` 表示播报时才发起连接。`play_N_ws_wait` 记录等待 TTS 就绪的时间，`play_N_ws_ready_to_send` 记录就绪到发送首段文字的时间。
+- 唤醒和追问期间可提前初始化 WebSocket。每次播报消耗一个会话，下一轮可以使用提前建立的新会话。过期会话在后台关闭，播放设备在收到首段音频时才打开。
+- 比较首响时使用 `endpoint_to_first_write`，并查看是否走了 HTTP 回退或播放了进度提示音。该指标与扬声器实际发声时间有差别。

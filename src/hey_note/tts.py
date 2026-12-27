@@ -17,6 +17,7 @@ import httpx
 import numpy as np
 import sounddevice as sd
 from websockets.sync.client import connect as ws_connect
+from websockets.protocol import State
 
 from .audio_bridge import BaseAudioIO
 from .performance import bound, playback, play_event
@@ -53,6 +54,7 @@ class DoubaoBidiWebSocketSession:
         self._sample_rate = sample_rate
         self._open_timeout = open_timeout
         self._ws = None
+        self._lock = threading.Lock()
         self._ready = threading.Event()
         self._error: BaseException | None = None
         self._closed = False
@@ -61,6 +63,7 @@ class DoubaoBidiWebSocketSession:
         self._thread.start()
 
     def _connect_and_init(self) -> None:
+        ws = None
         try:
             headers = {
                 "X-Api-Key": self._api_key,
@@ -74,7 +77,6 @@ class DoubaoBidiWebSocketSession:
                 close_timeout=1.0,
             )
             if self._closed:
-                ws.close()
                 return
             ws.send(
                 json.dumps(
@@ -89,37 +91,62 @@ class DoubaoBidiWebSocketSession:
             raw = ws.recv(timeout=self._open_timeout)
             msg = json.loads(raw)
             if msg.get("event") != "ready":
-                raise RuntimeError(f"Doubao WS init unexpected response: {msg}")
-            self._ws = ws
-        except BaseException as exc:
+                raise RuntimeError("Doubao WS did not acknowledge init")
+            with self._lock:
+                if not self._closed:
+                    self._ws, ws = ws, None
+        except Exception as exc:
             self._error = exc
         finally:
             self._ready.set()
+            if ws is not None:
+                self._close_socket(ws)
 
     def is_usable(self, max_age: float = 12.0) -> bool:
-        if self._closed or (time.monotonic() - self.created_at) > max_age:
-            return False
-        if self._ready.is_set() and (self._error is not None or self._ws is None):
-            return False
-        return True
+        with self._lock:
+            if self._closed or time.monotonic() - self.created_at > max_age:
+                return False
+            if self._ready.is_set():
+                return self._ws is not None and self._ws.state is State.OPEN
+            return True
 
-    def wait_ready(self, timeout: float = 3.5):
-        self._ready.wait(timeout=timeout)
+    def wait_ready(self, timeout: float = 3.5, cancel_event: threading.Event | None = None):
+        if cancel_event is None:
+            self._ready.wait(timeout)
+        else:
+            deadline = time.monotonic() + timeout
+            while not cancel_event.is_set() and not self._ready.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._ready.wait(min(remaining, 0.05))
+            if cancel_event.is_set():
+                raise InterruptedError("Doubao WS wait cancelled")
         if self._error is not None:
             raise self._error
-        if self._ws is None:
+        with self._lock:
+            ws = self._ws
+        if ws is None or ws.state is not State.OPEN:
             raise RuntimeError("Doubao WS session closed or timed out")
-        return self._ws
+        return ws
 
-    def close(self) -> None:
-        self._closed = True
-        ws = self._ws
-        self._ws = None
+    def close(self, *, wait: bool = True) -> None:
+        with self._lock:
+            self._closed = True
+            ws, self._ws = self._ws, None
+        self._ready.set()
         if ws is not None:
-            try:
-                ws.close()
-            except Exception:
-                pass
+            if wait:
+                self._close_socket(ws)
+            else:
+                threading.Thread(target=self._close_socket, args=(ws,), daemon=True).start()
+
+    @staticmethod
+    def _close_socket(ws) -> None:
+        try:
+            ws.close()
+        except Exception:
+            pass
 
 
 class DoubaoStreamingTTS:
@@ -224,15 +251,19 @@ class DoubaoStreamingTTS:
         interrupted = False
 
         if bidi_session is not None and not bidi_session.is_usable():
-            bidi_session.close()
+            bidi_session.close(wait=False)
             bidi_session = None
 
+        play_event("ws_reuse_prepared" if bidi_session is not None else "ws_connect_on_demand")
         session = bidi_session or self.open_bidi_session()
-        ws = None
         try:
-            ws = session.wait_ready(timeout=1.2)
+            play_event("ws_wait_start")
+            try:
+                ws = session.wait_ready(timeout=1.2, cancel_event=cancel_event)
+            finally:
+                play_event("ws_wait_end")
         except Exception as exc:
-            session.close()
+            session.close(wait=False)
             if cancel_event.is_set():
                 return "", True
             print(f"[TTS] 双向 WebSocket 连接失败 ({exc})，回退至 HTTP 流式。")
@@ -246,21 +277,10 @@ class DoubaoStreamingTTS:
             )
 
         if cancel_event.is_set():
-            session.close()
+            session.close(wait=False)
             return "", True
 
-        if audio_io is not None:
-            audio_io.begin_tts_playback()
-            out_stream = None
-        else:
-            out_stream = sd.RawOutputStream(
-                samplerate=self._sample_rate,
-                channels=1,
-                dtype="int16",
-                blocksize=int(self._sample_rate * 0.04),
-            )
-            out_stream.start()
-
+        out_stream = None
         sender_done = threading.Event()
         sender_err: list[BaseException] = []
 
@@ -277,11 +297,11 @@ class DoubaoStreamingTTS:
                     if not text:
                         continue
                     buffered_chunks.append(text)
+                    play_event("tts_send")
+                    ws.send(json.dumps({"event": "text", "content": text}))
                     sent_parts.append(text)
                     if on_text_sent is not None:
                         on_text_sent(text)
-                    play_event("tts_send")
-                    ws.send(json.dumps({"event": "text", "content": text}))
                 if not cancel_event.is_set():
                     ws.send(json.dumps({"event": "close"}))
             except Exception as exc:
@@ -303,6 +323,8 @@ class DoubaoStreamingTTS:
                 try:
                     raw = ws.recv(timeout=0.08)
                 except TimeoutError:
+                    if sender_done.is_set() and sender_err:
+                        raise sender_err[0]
                     continue
                 if isinstance(raw, bytes):
                     continue
@@ -312,6 +334,9 @@ class DoubaoStreamingTTS:
                     continue
                 event = obj.get("event")
                 if event == "audio" and isinstance(obj.get("audio"), str):
+                    if cancel_event.is_set():
+                        interrupted = True
+                        break
                     decoded = base64.b64decode(obj["audio"])
                     if not decoded:
                         continue
@@ -328,6 +353,19 @@ class DoubaoStreamingTTS:
                         got_audio = True
                         if on_first_audio is not None:
                             on_first_audio()
+                        if audio_io is not None:
+                            audio_io.begin_tts_playback()
+                        else:
+                            out_stream = sd.RawOutputStream(
+                                samplerate=self._sample_rate,
+                                channels=1,
+                                dtype="int16",
+                                blocksize=int(self._sample_rate * 0.04),
+                            )
+                            out_stream.start()
+                        if cancel_event.is_set():
+                            interrupted = True
+                            break
                     if audio_io is not None:
                         audio_io.write_tts_pcm(data)
                         play_event("first_write")
@@ -349,7 +387,7 @@ class DoubaoStreamingTTS:
                 elif event == "error" or obj.get("error"):
                     raise RuntimeError(f"Doubao WS error: {obj}")
 
-            if audio_io is not None:
+            if audio_io is not None and got_audio:
                 if interrupted or cancel_event.is_set():
                     audio_io.stop_tts_playback()
                     interrupted = True
@@ -365,14 +403,12 @@ class DoubaoStreamingTTS:
         except Exception as exc:
             if not cancel_event.is_set() and not got_audio:
                 print(f"[TTS] 双向 WebSocket 合成异常 ({exc})，回退至 HTTP 流式。")
-                if audio_io is not None:
-                    audio_io.stop_tts_playback()
-                elif out_stream is not None:
+                if out_stream is not None:
                     try:
                         out_stream.close()
                     except Exception:
                         pass
-                session.close()
+                session.close(wait=False)
                 send_thread.join(timeout=0.5)
                 fallback_text = "".join(buffered_chunks).strip()
                 if fallback_text:
@@ -393,7 +429,7 @@ class DoubaoStreamingTTS:
                     ws.send(json.dumps({"event": "interrupt"}))
                 except Exception:
                     pass
-            session.close()
+            session.close(wait=False)
             send_thread.join(timeout=1.0)
             if out_stream is not None:
                 try:

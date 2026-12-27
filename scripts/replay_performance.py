@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 
 import httpx
 import numpy as np
+from websockets.protocol import State
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from hey_note import performance as perf
@@ -24,7 +25,7 @@ from hey_note.config import Settings
 from hey_note.llm import DeepSeekBrain
 from hey_note.stt import SenseVoiceSTT
 from hey_note.tools import build_core_registry
-from hey_note.tts import DoubaoStreamingTTS
+from hey_note.tts import DoubaoBidiWebSocketSession, DoubaoStreamingTTS
 from hey_note.voice_cues import VoiceCuePlayer
 
 SENTINEL = "private-fixture-must-not-appear"
@@ -199,7 +200,13 @@ def playback_cases():
                 else:
                     ws = session.wait_ready.return_value
                     sent = threading.Event()
-                    ws.send.side_effect = lambda *_: sent.set()
+
+                    def send(raw):
+                        if json.loads(raw)["event"] == "text":
+                            d.audio_io.begin_tts_playback.assert_not_called()
+                            sent.set()
+
+                    ws.send.side_effect = send
                     frames = iter(
                         ['{"event":"audio","audio":"AAE="}', '{"event":"final"}']
                     )
@@ -237,6 +244,10 @@ def playback_cases():
         rows = d.performance.snapshot()["turns"]
         assert [r["path"] for r in rows] == ["ws", "http", "cache"]
         assert not any(r["missing"] for r in rows)
+        assert "route_to_model" in rows[0]["ms"]
+        assert "model_1_prepare" in rows[0]["ms"]
+        assert "play_1_ws_wait" in rows[0]["ms"]
+        assert "play_1_ws_ready_to_send" in rows[0]["ms"]
         assert any(e[1] == "fallback_http" for e in rows[1]["events"])
         assert rows[-1]["status"] == "cancelled" and rows[-1]["pending_on_cancel"] == [
             ["playback_end", 1]
@@ -246,6 +257,106 @@ def playback_cases():
         d.performance.enable(False)
         d.tts.close()
         d.brain.close()
+
+
+def websocket_lifecycle():
+    def new_session():
+        return DoubaoBidiWebSocketSession("dummy", "wss://example.invalid", "fixture")
+
+    def socket():
+        ws = Mock(state=State.OPEN)
+        ws.recv.return_value = '{"event":"ready"}'
+        return ws
+
+    # A slow closing handshake must not block acquisition or a new model request.
+    old = socket()
+    replacement = socket()
+    closing, release = threading.Event(), threading.Event()
+
+    def slow_close():
+        closing.set()
+        assert release.wait(4)
+
+    old.close.side_effect = slow_close
+    with patch("hey_note.tts.ws_connect", side_effect=[old, replacement]):
+        clock = Clock()
+        d = fixture(clock, False, 0)
+        d.settings = replace(d.settings, doubao_use_websocket=True)
+        d._ws_lock = threading.Lock()
+        d._prewarmed_ws = stale = new_session()
+        assert stale.wait_ready(timeout=2) is old
+        stale.created_at -= 13
+        taken = []
+        worker = threading.Thread(target=lambda: taken.append(d._take_bidi_ws()))
+        worker.start()
+        try:
+            assert closing.wait(2)
+            worker.join(1)
+            assert not worker.is_alive(), "closing the old socket blocked the worker"
+            assert taken[0].wait_ready(timeout=2) is replacement
+            replacement.state = State.CLOSED
+            assert not taken[0].is_usable()
+        finally:
+            release.set()
+            worker.join(2)
+            for session in taken:
+                session.close()
+            d.tts.close()
+            d.brain.close()
+
+    # Cancellation before init finishes must wake the waiter and close the eventual socket.
+    pending = socket()
+    connecting, unblock, disposed = threading.Event(), threading.Event(), threading.Event()
+    pending.close.side_effect = disposed.set
+
+    def handshake():
+        connecting.set()
+        assert unblock.wait(4)
+        return '{"event":"ready"}'
+
+    pending.recv.side_effect = lambda **kwargs: handshake()
+    with patch("hey_note.tts.ws_connect", return_value=pending):
+        session = new_session()
+        try:
+            assert connecting.wait(2)
+            cancel = threading.Event()
+            cancel.set()
+            try:
+                session.wait_ready(timeout=0.5, cancel_event=cancel)
+                raise AssertionError("cancelled handshake should abort")
+            except InterruptedError:
+                pass
+            session.close(wait=False)
+        finally:
+            unblock.set()
+        assert disposed.wait(2) and not session.is_usable()
+
+    bad = socket()
+    bad.recv.return_value = '{"event":"error"}'
+    disposed.clear()
+    bad.close.side_effect = disposed.set
+    with patch("hey_note.tts.ws_connect", return_value=bad):
+        session = new_session()
+        assert disposed.wait(2) and not session.is_usable()
+
+    # A frame arriving as the turn is interrupted must not reopen audio output.
+    tts = DoubaoStreamingTTS("dummy", "https://example.invalid", "offline", "fixture")
+    audio = Mock()
+    session = Mock()
+    cancel = threading.Event()
+
+    def cancelled_audio(**kwargs):
+        cancel.set()
+        return '{"event":"audio","audio":"AAE="}'
+
+    session.wait_ready.return_value.recv.side_effect = cancelled_audio
+    try:
+        _, interrupted = tts.speak_chunks_ws(["测试"], cancel, audio, bidi_session=session)
+        assert interrupted
+        audio.begin_tts_playback.assert_not_called()
+        audio.write_tts_pcm.assert_not_called()
+    finally:
+        tts.close()
 
 
 def main():
@@ -295,6 +406,7 @@ def main():
             assert abs(slow["ms"][key] - value - delta) <= 1, (key, normal, slow)
     edge_cases()
     playback_cases()
+    websocket_lifecycle()
     print("path/status | n | P50/P95 ms (simulated)")
     for g in report["groups"]:
         print(f'{g["path"]}/{g["status"]} | {g["n"]} | {g["p50_ms"]}/{g["p95_ms"]}')

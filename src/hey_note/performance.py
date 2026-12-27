@@ -16,8 +16,9 @@ _ENDS = frozenset("complete failed timeout cancelled empty".split())
 _EVENTS = frozenset(
     """
 capture_open mic_ready vad_return manual_end remote_ready fallback_ready worker_start stt_wait stt_decode
-stt_done route_start route_local route_agent model_start model_content model_tool model_return
+stt_done route_start route_local route_agent model_start model_request model_content model_tool model_return
 tool_start tool_ok tool_failed tool_confirm cache_start ws_start http_start tts_send
+ws_reuse_prepared ws_connect_on_demand ws_wait_start ws_wait_end
 ha_lock_start ha_lock_acquired ha_auth_start ha_auth_refresh ha_auth_end ha_state_start ha_state_end
 ha_already_satisfied ha_request_start ha_request_end ha_request_read_timeout
 ha_poll ha_first_match ha_steady_start ha_reverted ha_confirmed ha_confirm_timeout
@@ -164,6 +165,12 @@ class Capture:
             missing.append("route_start")
         for event, t, i in events:
             if event == "model_start":
+                if i == 1:
+                    a = times.get(("route_agent", 0))
+                    if a is not None:
+                        metrics["route_to_model"] = t - a
+                span(f"model_{i}_prepare", event, "model_request", i)
+                span(f"model_{i}_request_to_content", "model_request", "model_content", i)
                 span(f"model_{i}_content", event, "model_content", i)
                 span(f"model_{i}_tool", event, "model_tool", i)
                 span(f"model_{i}_first_return", event, "model_return", i, True)
@@ -204,6 +211,9 @@ class Capture:
                 span(f"play_{i}_pcm", event, "first_pcm", i)
                 span(f"play_{i}_write", event, "first_write", i)
                 span(f"play_{i}_synthesis", "tts_send", "first_pcm", i)
+                if event == "ws_start":
+                    span(f"play_{i}_ws_wait", "ws_wait_start", "ws_wait_end", i)
+                    span(f"play_{i}_ws_ready_to_send", "ws_wait_end", "tts_send", i)
                 if not any((e, i) in times for e in ("playback_end", "playback_stop")):
                     if self.status == "cancelled":
                         pending_on_cancel.append(["playback_end", i])

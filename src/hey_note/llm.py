@@ -299,6 +299,7 @@ class DeepSeekBrain:
         tc_map: dict[int, ToolCall] = {}
         full_parts: list[str] = []
 
+        mark("model_request", turn_state.round_number)
         with self._client.stream(
             "POST",
             self._endpoint,

@@ -589,19 +589,19 @@ class HeyNoteDaemon:
             if self._prewarmed_ws is not None and self._prewarmed_ws.is_usable():
                 return
             if self._prewarmed_ws is not None:
-                self._prewarmed_ws.close()
+                self._prewarmed_ws.close(wait=False)
             self._prewarmed_ws = self.tts.open_bidi_session()
 
-    def _take_bidi_ws(self):
+    def _take_bidi_ws(self, *, max_age: float = 12.0):
         if self.tts is None or not self.settings.doubao_use_websocket:
             return None
         with self._ws_lock:
             ws = self._prewarmed_ws
             self._prewarmed_ws = None
-        if ws is not None and ws.is_usable():
+        if ws is not None and ws.is_usable(max_age=max_age):
             return ws
         if ws is not None:
-            ws.close()
+            ws.close(wait=False)
         return self.tts.open_bidi_session()
 
     def _discard_bidi_ws(self) -> None:
@@ -1988,8 +1988,8 @@ class HeyNoteDaemon:
             use_ws = self.tts is not None and self.settings.doubao_use_websocket
             turn_t0 = time.perf_counter()
 
-            # Reuse pre-warmed Doubao Bidirectional WebSocket opened at wake time!
-            bidi_session = self._take_bidi_ws() if use_ws else None
+            # Leave time for the model's first text before this unused session expires.
+            bidi_session = self._take_bidi_ws(max_age=9.0) if use_ws else None
             llm_first_ms = 0
             first_audio_ms: list[int] = []
             subtitle_buf = ""
@@ -2021,9 +2021,6 @@ class HeyNoteDaemon:
                     if use_ws:
                         ws_sess = bidi_session
                         bidi_session = None
-                        if ws_sess is not None and not ws_sess.is_usable(max_age=12.0):
-                            ws_sess.close()
-                            ws_sess = None
                         return self.tts.speak_chunks_ws(
                             stream,
                             self.cancel_event,
@@ -2060,7 +2057,7 @@ class HeyNoteDaemon:
                     and bidi_session is not None
                     and not bidi_session.is_usable(max_age=10.0)
                 ):
-                    bidi_session.close()
+                    bidi_session.close(wait=False)
                     bidi_session = self.tts.open_bidi_session()
                 step_labels = {
                     "read_selection": "正在读取选区…",
@@ -2150,7 +2147,7 @@ class HeyNoteDaemon:
             finally:
                 self._deep_thinking_active = False
                 if bidi_session is not None:
-                    bidi_session.close()
+                    bidi_session.close(wait=False)
                 self._notify_walkie_state()
 
             if outcome.used_deep_thinking:
