@@ -82,6 +82,7 @@ STATE_NOTE_CAPTURING = "NOTE_CAPTURING"
 STATE_THINKING = "THINKING"
 STATE_SPEAKING = "SPEAKING"
 STATE_MUTED = "MUTED"
+_BARGE_PREROLL_CHUNKS = 12  # 1.2 s at 100 ms per AEC frame
 _CANCELLED_TURN = threading.Event()
 _CANCELLED_TURN.set()
 
@@ -125,7 +126,7 @@ class HeyNoteDaemon:
         self._turn_id = 0
         self._speaking_started_at = 0.0
         self._pending_listen_mode = "listen"
-        self._barge_preroll: deque[np.ndarray] = deque(maxlen=8)  # 0.8s @ 100ms
+        self._barge_preroll: deque[np.ndarray] = deque(maxlen=_BARGE_PREROLL_CHUNKS)
         self._barge_speech_streak = 0
         self._idle_wake_busy = False
         self._ext_report = ExtensionLoadReport()
@@ -820,6 +821,29 @@ class HeyNoteDaemon:
                 self._start_listening(followup=False, preroll=preroll, expected_turn=interrupt_turn)
         else:
             self._set_state_for_turn(interrupt_turn, STATE_IDLE)
+
+    def _handle_speaking_audio(self, chunk: np.ndarray) -> None:
+        self._barge_preroll.append(chunk)
+        hit = self.wake.accept_chunk(chunk)
+        if hit:
+            self._trigger_barge_in(f"检测到唤醒词 {hit}")
+            return
+        if not (
+            self.aec_active
+            and self.direct_barge_in_enabled
+            and time.monotonic() - self._speaking_started_at >= 0.35
+        ):
+            return
+        rms = float(np.sqrt(np.mean(chunk * chunk)))
+        is_speech = rms >= self.settings.barge_in_min_rms and self.barge_vad.is_speech_chunk(chunk)
+        self._barge_speech_streak = self._barge_speech_streak + 1 if is_speech else 0
+        if self._barge_speech_streak >= 3:
+            self._trigger_barge_in(
+                f"免唤醒直接插话 (rms={rms:.3f})",
+                start_listen=True,
+                play_chime=False,
+                preroll=list(self._barge_preroll),
+            )
 
     def _speak_notice(self, turn_id: int, text: str) -> None:
         if self.tts is None:
@@ -2730,36 +2754,7 @@ class HeyNoteDaemon:
                         if hit:
                             self._trigger_barge_in(f"检测到唤醒词 {hit}")
                     elif state == STATE_SPEAKING:
-                        self._barge_preroll.append(chunk)
-                        # Always keep wake-word interrupt working as a reliable trigger
-                        hit = self.wake.accept_chunk(chunk)
-                        if hit:
-                            self._trigger_barge_in(f"检测到唤醒词 {hit}")
-                            consecutive_loop_errors = 0
-                            continue
-                        # Wake-word-free direct barge-in when hardware AEC is active
-                        if (
-                            self.aec_active
-                            and self.direct_barge_in_enabled
-                            and (time.monotonic() - self._speaking_started_at) >= 0.35
-                        ):
-                            rms = float(np.sqrt(np.mean(chunk * chunk)))
-                            is_speech = (
-                                rms >= self.settings.barge_in_min_rms
-                                and self.barge_vad.is_speech_chunk(chunk)
-                            )
-                            if is_speech:
-                                self._barge_speech_streak += 1
-                                if self._barge_speech_streak >= 3:
-                                    preroll_copy = list(self._barge_preroll)
-                                    self._trigger_barge_in(
-                                        f"免唤醒直接插话 (rms={rms:.3f})",
-                                        start_listen=True,
-                                        play_chime=False,
-                                        preroll=preroll_copy,
-                                    )
-                            else:
-                                self._barge_speech_streak = 0
+                        self._handle_speaking_audio(chunk)
                     consecutive_loop_errors = 0
                 except Exception as exc:
                     self.performance.finish("failed")

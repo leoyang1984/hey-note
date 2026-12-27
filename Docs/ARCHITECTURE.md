@@ -70,7 +70,7 @@ stateDiagram-v2
     SPEAKING --> LISTENING: "播报结束 -> 开麦音 -> 8s 追问窗"
     SPEAKING --> DICTATING: "dictate_ready -> 开麦音"
     SPEAKING --> NOTE_CAPTURING: "note_ready -> 开麦音"
-    SPEAKING --> LISTENING: "免唤醒插话 (AEC, >=0.35s, 0.8s Pre-roll)"
+    SPEAKING --> LISTENING: "免唤醒插话 (AEC, >=0.35s, 1.2s Pre-roll)"
     SPEAKING --> IDLE: "休眠 / 打断取消"
 ```
 

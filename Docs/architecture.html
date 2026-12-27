@@ -821,7 +821,7 @@
             <tbody>
               <tr><td class="mono cell-fg">vad</td><td class="mono cell-fg">0.55</td><td class="mono cell-fg">0.60 s</td><td class="mono">默认 / ≤20 s</td><td>普通对话与 8 秒追问窗口</td></tr>
               <tr><td class="mono cell-fg">dictate_vad</td><td class="mono cell-fg">0.55</td><td class="mono cell-fg">1.40 s</td><td class="mono">默认 / ≤45 s</td><td>语音听写（⌥D）与 Obsidian 长速记</td></tr>
-              <tr><td class="mono cell-fg">barge_vad</td><td class="mono cell-fg">0.65</td><td class="mono cell-fg">0.40 s</td><td class="mono">≥0.20 s（RMS ≥0.012）</td><td>播报满 0.35s 后的免唤醒插话（0.8s Pre-roll）</td></tr>
+              <tr><td class="mono cell-fg">barge_vad</td><td class="mono cell-fg">0.65</td><td class="mono cell-fg">0.40 s</td><td class="mono">≥0.20 s（RMS ≥0.012）</td><td>播报满 0.35s 后的免唤醒插话（1.2s Pre-roll）</td></tr>
               <tr><td class="mono cell-fg">idle_vad</td><td class="mono cell-fg">0.50</td><td class="mono cell-fg">0.45 s</td><td class="mono">≥0.20 s / ≤3.5 s</td><td>待机二段唤醒兜底（切短句交 SenseVoice 复核）</td></tr>
             </tbody>
           </table>
@@ -895,7 +895,7 @@
           title: "Silero VAD 四路场景判停",
           files: "src/hey_note/wake_vad.py · src/hey_note/app.py",
           desc: "复用同一份 silero_vad.onnx 实例化 4 路检测器：vad（0.60s）、dictate_vad（1.40s）、barge_vad（0.40s）、idle_vad（0.45s）。",
-          invariant: "播报满 0.35s 才开放免唤醒插话；命中时将 deque(maxlen=8) 共 0.8s Pre-roll 帧回灌下一态 VAD，不吞首字。"
+          invariant: "播报满 0.35s 才开放免唤醒插话；命中时将 deque(maxlen=12) 共 1.2s Pre-roll 帧回灌下一态 VAD，以减少首字截断。"
         },
         stt: {
           badge: "L1 · 本地模型",
@@ -978,7 +978,7 @@
           name: "Apple VoiceProcessingIO",
           domain: "本地系统 DSP",
           spec: "实时流 · 16k/24k · 0 Token",
-          handles: "硬件级全双工回声消除，从麦克风信号中扣除扬声器播报声，支持免唤醒直插话（0.8s Pre-roll）。",
+          handles: "硬件级全双工回声消除，从麦克风信号中扣除扬声器播报声，支持免唤醒直插话（1.2s Pre-roll）。",
           trigger: "全程常驻；不可用时降级 SoundDeviceAudioIO。",
           file: "scripts/audio_bridge.swift"
         },
@@ -1099,7 +1099,7 @@
         },
         barge_in: {
           title: "播报中免唤醒插话「停一下，换个问题」",
-          path: "VoiceProcessingIO (AEC) → Silero barge_vad (0.40s, RMS ≥0.012) → 25ms 淡出打断 → 0.8s Pre-roll 回灌 SenseVoice",
+          path: "VoiceProcessingIO (AEC) → Silero barge_vad (0.40s, RMS ≥0.012) → 25ms 淡出打断 → 1.2s Pre-roll 回灌 SenseVoice",
           latency: "打断 <100 ms",
           cost: "0 Token · 纯本地检测",
           nodes: ["m_aec", "m_vad", "m_stt", "m_router"],
