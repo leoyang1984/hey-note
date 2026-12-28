@@ -312,6 +312,7 @@ class DeviceGateway:
         self._bound_udp_port: int = udp_port
         self._bound_ws_port: int = ws_port
         self.last_device_telemetry: dict[str, object] = {}
+        self._last_caption: tuple[str, str] | None = None
 
     @property
     def bound_udp_port(self) -> int:
@@ -365,6 +366,7 @@ class DeviceGateway:
 
     def send_result(self, kind: str, label: str, duration_ms: int = 2400) -> None:
         """Broadcast a short visual confirmation overlay (ok/error) to connected handhelds."""
+        self._last_caption = None
         loop = self._loop
         if loop is None or loop.is_closed() or self.connected_count == 0:
             return
@@ -381,6 +383,32 @@ class DeviceGateway:
                 "label": clean_label,
                 "duration_ms": dur,
             },
+            ensure_ascii=False,
+        )
+        try:
+            loop.call_soon_threadsafe(self._schedule_raw_broadcast, payload)
+        except RuntimeError:
+            pass
+
+    def clear_caption_cache(self) -> None:
+        """Reset caption deduplication so the next turn re-emits repeated short phrases."""
+        self._last_caption = None
+
+    def send_caption(self, role: str, text: str) -> None:
+        """Broadcast optional live transcript/reply caption to display-capable handhelds."""
+        loop = self._loop
+        if loop is None or loop.is_closed() or self.connected_count == 0:
+            return
+        norm_role = role if role in ("user", "assistant", "status") else "status"
+        clean = re.sub(r"\s+", " ", str(text or "")).strip()[:120]
+        if not clean:
+            return
+        key = (norm_role, clean)
+        if self._last_caption == key:
+            return
+        self._last_caption = key
+        payload = json.dumps(
+            {"type": "bridge.caption", "role": norm_role, "text": clean},
             ensure_ascii=False,
         )
         try:

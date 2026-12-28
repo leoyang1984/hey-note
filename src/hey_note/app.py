@@ -374,6 +374,17 @@ class HeyNoteDaemon:
             except Exception:
                 pass
         self._notify_walkie_state()
+        gw = self.device_gateway
+        if gw is not None:
+            if state == STATE_IDLE:
+                gw.clear_caption_cache()
+            elif label:
+                if state == STATE_THINKING and label.startswith("问："):
+                    gw.send_caption("user", label[2:])
+                elif state == STATE_SPEAKING:
+                    gw.send_caption("assistant", label)
+                elif state == STATE_THINKING:
+                    gw.send_caption("status", label)
 
     def _notify_walkie_state(self) -> None:
         gw = self.device_gateway
