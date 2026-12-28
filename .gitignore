@@ -14,6 +14,7 @@ bin/
 vocabulary.json
 custom_tools.json
 assets/voice_cache/
+assets/neutts_voices/
 memory.md
 commands.yaml
 reminders.json

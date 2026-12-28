@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from collections.abc import Callable, Iterable, Iterator
 import json
+from pathlib import Path
 import queue
 import re
 import subprocess
@@ -21,6 +22,7 @@ from websockets.sync.client import connect as ws_connect
 from websockets.protocol import State
 
 from .audio_bridge import BaseAudioIO
+from .config import PROJECT_ROOT
 from .performance import bound, playback, play_event
 
 _OFFLINE_TTS_LOCK = threading.Lock()
@@ -839,12 +841,16 @@ class NeuTTSStreamingTTS:
         speaker: str = "",
         neural_engine: str = "background",
         sample_rate: int = 24000,
+        voices_dir: Path | None = None,
     ) -> None:
         self._repo = repo
         self._language = (language or "zh").strip()
         self._speaker = (speaker or "").strip()
         self._neural_engine = neural_engine if neural_engine in ("off", "background", "on") else "background"
         self._sample_rate = sample_rate
+        self._voices_dir = Path(voices_dir) if voices_dir is not None else (PROJECT_ROOT / "assets" / "neutts_voices")
+        self._custom_voices: set[str] = set()
+        self._warned_missing_speakers: set[str] = set()
         self._model = None
         self._model_lock = threading.Lock()
         self._infer_lock = threading.Lock()
@@ -867,6 +873,47 @@ class NeuTTSStreamingTTS:
     def open_bidi_session(self) -> None:
         return None
 
+    def _load_custom_voices(self, model) -> None:
+        if not self._voices_dir.is_dir():
+            return
+        add_voice = getattr(model, "add_voice", None)
+        if not callable(add_voice):
+            return
+        for mtv_path in sorted(self._voices_dir.glob("*.mtv")):
+            meta_path = mtv_path.with_suffix(".json")
+            if not meta_path.is_file():
+                print(f"[TTS] 跳过自定义音色 {mtv_path.name}: 缺少同名元数据 {meta_path.name}", flush=True)
+                continue
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                print(f"[TTS] 跳过自定义音色 {mtv_path.name}: 元数据解析失败 ({exc})", flush=True)
+                continue
+            transcript = str(meta.get("transcript", "")).strip()
+            if not transcript:
+                print(f"[TTS] 跳过自定义音色 {mtv_path.name}: 元数据缺少 transcript", flush=True)
+                continue
+            voice_name = str(meta.get("name", "")).strip() or mtv_path.stem
+            voice_lang = str(meta.get("language", "")).strip() or self._language
+            try:
+                add_voice(voice_name, str(mtv_path), transcript, language=voice_lang)
+                self._custom_voices.add(voice_name)
+                print(f"[TTS] 已加载本地自定义音色: {voice_name}", flush=True)
+            except Exception as exc:
+                print(f"[TTS] 加载自定义音色 {voice_name} 失败: {exc}", flush=True)
+
+    def _resolve_speaker(self, model) -> str | None:
+        raw = self._speaker
+        if not raw:
+            return None
+        builtins = set(getattr(model, "SPEAKERS", ()) or ())
+        if raw in builtins or raw in self._custom_voices:
+            return raw
+        if raw not in self._warned_missing_speakers:
+            self._warned_missing_speakers.add(raw)
+            print(f"[TTS] 未找到音色 '{raw}'（内置或本地 .mtv），回退默认音色", flush=True)
+        return None
+
     def _ensure_model(self):
         with self._model_lock:
             if self._closed:
@@ -882,6 +929,7 @@ class NeuTTSStreamingTTS:
                 watermark=False,
                 telemetry=False,
             )
+            self._load_custom_voices(model)
             model.warmup()
             self._model = model
             return model
@@ -907,7 +955,7 @@ class NeuTTSStreamingTTS:
             return
         model = self._ensure_model()
         src_sr = int(getattr(model, "sample_rate", self._sample_rate) or self._sample_rate)
-        speaker = self._speaker or None
+        speaker = self._resolve_speaker(model)
         got_audio = False
         with self._infer_lock:
             stream = model.infer_stream(text, speaker=speaker, language=self._language)

@@ -175,6 +175,53 @@ class NeuTTSProviderTests(unittest.TestCase):
         self.assertGreater(len(audio_io.written), 0)
         m_popen.assert_not_called()
 
+    def test_load_custom_voices_registers_mtv_with_metadata(self) -> None:
+        import json
+        import tempfile
+
+        class _VoiceModel(_FakeNeuTTSModel):
+            SPEAKERS = ("mei", "hao")
+
+            def __init__(self) -> None:
+                super().__init__([np.full(120, 0.1, dtype=np.float32)])
+                self.added: list[tuple[str, str, str, str | None]] = []
+
+            def add_voice(self, name: str, path: str, transcript: str, language: str | None = None) -> None:
+                self.added.append((name, path, transcript, language))
+
+        with tempfile.TemporaryDirectory() as td:
+            vdir = Path(td)
+            (vdir / "lingling.mtv").write_bytes(b"fake-mtv")
+            (vdir / "lingling.json").write_text(
+                json.dumps({"name": "lingling", "language": "zh", "transcript": "我在，你说。"}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            # Missing metadata should be skipped cleanly
+            (vdir / "orphan.mtv").write_bytes(b"fake-orphan")
+
+            tts = NeuTTSStreamingTTS(language="zh", speaker="lingling", voices_dir=vdir)
+            model = _VoiceModel()
+            tts._load_custom_voices(model)
+
+            self.assertEqual(len(model.added), 1)
+            self.assertEqual(model.added[0][0], "lingling")
+            self.assertEqual(model.added[0][2], "我在，你说。")
+            self.assertEqual(model.added[0][3], "zh")
+            self.assertEqual(tts._resolve_speaker(model), "lingling")
+
+    def test_unknown_speaker_falls_back_to_default(self) -> None:
+        class _SpeakerModel(_FakeNeuTTSModel):
+            SPEAKERS = ("mei", "hao")
+
+        tts = NeuTTSStreamingTTS(language="zh", speaker="nonexistent_voice")
+        model = _SpeakerModel([np.full(120, 0.1, dtype=np.float32)])
+        tts._model = model
+        self.assertIsNone(tts._resolve_speaker(model))
+        audio_io = _FakeAudioIO()
+        _spoken, interrupted = tts.speak_stream(["测试回退。"], threading.Event(), audio_io=audio_io)
+        self.assertFalse(interrupted)
+        self.assertEqual(model.calls[0][1], None)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
