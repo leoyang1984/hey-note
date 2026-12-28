@@ -735,6 +735,52 @@ class Phase5W2kTests(unittest.TestCase):
         self.assertEqual(ctrl._current_reply_buf, "new")
         self.assertTrue(ctrl._is_generating)
 
+    def test_quick_panel_rounded_mask_and_markdown_rendering(self) -> None:
+        from AppKit import NSFontAttributeName, NSLinkAttributeName
+        from hey_note.markdown_render import (
+            parse_markdown_blocks,
+            render_transcript_attributed,
+        )
+        from hey_note.quick_panel import _make_rounded_mask_image
+
+        mask = _make_rounded_mask_image(14.0)
+        self.assertIsNotNone(mask)
+        self.assertEqual(mask.size().width, 30.0)
+
+        sample_md = (
+            "# 文章要点\n\n"
+            "## 核心内容\n"
+            "**重点加粗** 与 `code_val` 以及 [官网](https://example.com)\n"
+            "- 第一条\n"
+            "- 第二条\n\n"
+            "```python\nprint(1)\n```"
+        )
+        blocks = parse_markdown_blocks(sample_md)
+        kinds = [b.kind for b in blocks]
+        self.assertIn("heading", kinds)
+        self.assertIn("bullet", kinds)
+        self.assertIn("code", kinds)
+
+        attr = render_transcript_attributed(
+            [("user", "总结这篇文章"), ("assistant", sample_md)]
+        )
+        plain = str(attr.string())
+        self.assertNotIn("# 文章要点", plain)
+        self.assertNotIn("**重点加粗**", plain)
+        self.assertNotIn("`code_val`", plain)
+        self.assertIn("文章要点", plain)
+        self.assertIn("重点加粗", plain)
+        self.assertIn("• 第一条", plain)
+        self.assertIn("官网", plain)
+
+        # Verify heading font is larger than body and link attribute exists
+        h_idx = plain.index("文章要点")
+        h_attrs, _ = attr.attributesAtIndex_effectiveRange_(h_idx, None)
+        self.assertGreater(h_attrs[NSFontAttributeName].pointSize(), 15.0)
+        l_idx = plain.index("官网")
+        l_attrs, _ = attr.attributesAtIndex_effectiveRange_(l_idx, None)
+        self.assertIn(NSLinkAttributeName, l_attrs)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

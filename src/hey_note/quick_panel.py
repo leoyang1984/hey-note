@@ -12,14 +12,18 @@ import objc
 from AppKit import (
     NSApplication,
     NSBackingStoreBuffered,
+    NSBezierPath,
     NSBezelStyleRounded,
     NSButton,
     NSColor,
+    NSEdgeInsetsMake,
     NSEvent,
     NSEventModifierFlagCommand,
     NSEventModifierFlagShift,
     NSFloatingWindowLevel,
     NSFont,
+    NSImage,
+    NSImageResizingModeStretch,
     NSMakeRect,
     NSObject,
     NSPanel,
@@ -36,7 +40,6 @@ from AppKit import (
     NSWindowCollectionBehaviorCanJoinAllSpaces,
     NSWindowCollectionBehaviorFullScreenAuxiliary,
     NSWindowStyleMaskBorderless,
-    NSWindowStyleMaskFullSizeContentView,
 )
 from PyObjCTools import AppHelper
 
@@ -46,6 +49,30 @@ from .input_injector import (
     read_selection_with_context,
 )
 from .interaction import ContextSnapshot, TurnCallbacks, TurnRequest
+from .markdown_render import render_transcript_attributed
+
+PANEL_CORNER_RADIUS = 14.0
+
+
+def _make_rounded_mask_image(radius: float = PANEL_CORNER_RADIUS) -> NSImage:
+    """Create a stretchable rounded mask image so NSVisualEffectView clips cleanly with no white corners."""
+    edge = radius * 2.0 + 2.0
+    img = NSImage.alloc().initWithSize_((edge, edge))
+    img.lockFocus()
+    try:
+        NSColor.clearColor().set()
+        NSBezierPath.fillRect_(NSMakeRect(0.0, 0.0, edge, edge))
+        NSColor.blackColor().set()
+        NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+            NSMakeRect(0.0, 0.0, edge, edge),
+            radius,
+            radius,
+        ).fill()
+    finally:
+        img.unlockFocus()
+    img.setCapInsets_(NSEdgeInsetsMake(radius, radius, radius, radius))
+    img.setResizingMode_(NSImageResizingModeStretch)
+    return img
 
 PANEL_WIDTH = 640.0
 COMPACT_HEIGHT = 118.0
@@ -272,7 +299,7 @@ class QuickTextPanelController:
     def _build_ui(self) -> None:
         if self._panel is not None:
             return
-        style = NSWindowStyleMaskBorderless | NSWindowStyleMaskFullSizeContentView
+        style = NSWindowStyleMaskBorderless
         panel = QuickPanelWindow.alloc().initWithContentRect_styleMask_backing_defer_(
             NSMakeRect(0, 0, PANEL_WIDTH, COMPACT_HEIGHT),
             style,
@@ -294,9 +321,16 @@ class QuickTextPanelController:
         effect.setMaterial_(NSVisualEffectMaterialPopover)
         effect.setBlendingMode_(NSVisualEffectBlendingModeBehindWindow)
         effect.setState_(NSVisualEffectStateActive)
+        effect.setMaskImage_(_make_rounded_mask_image(PANEL_CORNER_RADIUS))
         effect.setWantsLayer_(True)
-        effect.layer().setCornerRadius_(12.0)
-        effect.layer().setMasksToBounds_(True)
+        layer = effect.layer()
+        if layer is not None:
+            layer.setCornerRadius_(PANEL_CORNER_RADIUS)
+            layer.setMasksToBounds_(True)
+            layer.setBorderWidth_(0.75)
+            layer.setBorderColor_(
+                NSColor.separatorColor().colorWithAlphaComponent_(0.35).CGColor()
+            )
         panel.setContentView_(effect)
 
         # Context chip buttons (compact top strip)
@@ -335,6 +369,7 @@ class QuickTextPanelController:
         tv.setDrawsBackground_(False)
         tv.setFont_(NSFont.systemFontOfSize_(13.0))
         tv.setTextColor_(NSColor.labelColor())
+        tv.setTextContainerInset_((4.0, 4.0))
         scroll.setDocumentView_(tv)
         effect.addSubview_(scroll)
         self._scroll_view = scroll
@@ -416,6 +451,7 @@ class QuickTextPanelController:
             # Keep top edge anchored when expanding/collapsing.
             new_y = frame.origin.y + frame.size.height - height
             self._panel.setFrame_display_(NSMakeRect(frame.origin.x, new_y, PANEL_WIDTH, height), True)
+            self._panel.invalidateShadow()
         self._effect_view.setFrame_(NSMakeRect(0, 0, PANEL_WIDTH, height))
 
         top_y = height - 34.0
@@ -510,16 +546,18 @@ class QuickTextPanelController:
     def _render_output(self) -> None:
         if self._output_view is None:
             return
-        chunks: list[str] = []
-        for role, text in self._transcript_entries:
-            prefix = "你：" if role == "user" else "露西：\n"
-            chunks.append(f"{prefix}{text}")
-        if self._current_reply_buf:
-            chunks.append(f"露西：\n{self._current_reply_buf}")
-        body = "\n\n──────────\n\n".join(chunks)
-        self._output_view.setString_(body)
-        if body:
-            self._output_view.scrollRangeToVisible_((len(body), 0))
+        attr = render_transcript_attributed(
+            self._transcript_entries,
+            streaming_reply=self._current_reply_buf,
+        )
+        storage = self._output_view.textStorage()
+        if storage is not None:
+            storage.setAttributedString_(attr)
+        else:
+            self._output_view.setString_(attr.string())
+        length = attr.length()
+        if length > 0:
+            self._output_view.scrollRangeToVisible_((length, 0))
 
     def _position_on_active_screen(self) -> None:
         if self._panel is None:
@@ -565,6 +603,7 @@ class QuickTextPanelController:
         if self._on_visibility_change is not None:
             self._on_visibility_change(True)
         NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+        self._panel.invalidateShadow()
         self._panel.makeKeyAndOrderFront_(None)
         self._panel.makeFirstResponder_(self._input_field)
 
