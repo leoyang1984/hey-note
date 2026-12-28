@@ -70,7 +70,7 @@ from .router import (
     strip_wake_prefix,
 )
 from .sounds import play_done, play_ready_tone, play_sleep, play_wake
-from .stt import SenseVoiceSTT
+from .stt import SenseVoiceSTT, TinyASRSTT, create_stt
 from .tools import build_core_registry
 from .web_tools import run_w2k_collect
 from .home_assistant import HomeLight, light_status
@@ -256,9 +256,13 @@ class HeyNoteDaemon:
             min_silence_duration=0.30,
             min_speech_duration=0.06,
         )
-        print("[Init] 正在加载 SenseVoice-small 本地识别模型...")
-        self.stt = SenseVoiceSTT(stt_dir=settings.stt_dir, num_threads=4)
         self.vocab = VocabularyStore(settings.vocabulary_path)
+        vocab_terms = " ".join(e.term for e in self.vocab.entries if e.term)
+        self.stt: SenseVoiceSTT | TinyASRSTT = create_stt(
+            settings,
+            extra_context_words=vocab_terms,
+            num_threads=4,
+        )
         self.personal_memory, self.memory_path, self.memory_truncated = load_personal_memory(
             configured_path=settings.memory_path,
             project_root=settings.project_root,
@@ -4018,6 +4022,9 @@ class HeyNoteDaemon:
             offline_tts = getattr(self, "_offline_tts", None)
             if offline_tts is not None and offline_tts is not self.tts:
                 offline_tts.close()
+            stt_obj = getattr(self, "stt", None)
+            if stt_obj is not None and hasattr(stt_obj, "close"):
+                stt_obj.close()
             if self.device_gateway is not None:
                 self.device_gateway.stop()
             self._close_mcp_clients()

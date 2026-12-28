@@ -161,6 +161,14 @@ class Settings:
 
     light_entity_id: str = ""
 
+    # STT provider selection: "sensevoice" (default) or "tinyasr" (local libtinyasr.dylib + zh.tzf)
+    stt_provider: str = "sensevoice"
+    tinyasr_dir: Path = PROJECT_ROOT / "models" / "tinyasr"
+    tinyasr_lang: str = "zh"
+    tinyasr_context_words: str = ""
+    tinyasr_context_score: float = 0.0
+    tinyasr_beam: int = 0
+
     # TTS provider selection: "doubao" (default cloud) or "neutts" (local NeuTTS Mini 1)
     tts_provider: str = "doubao"
     neutts_repo: str = "neuphonic/neutts-mini-1"
@@ -261,6 +269,14 @@ class Settings:
         raw_note_fmt = os.environ.get("OBSIDIAN_NOTE_FORMAT", "bullet").strip().lower()
         note_fmt = raw_note_fmt if raw_note_fmt in ("bullet", "heading") else "bullet"
 
+        raw_stt_provider = os.environ.get("STT_PROVIDER", "sensevoice").strip().lower()
+        stt_provider = raw_stt_provider if raw_stt_provider in ("sensevoice", "tinyasr") else "sensevoice"
+        raw_tinyasr_dir = os.environ.get("TINYASR_DIR", "").strip()
+        tinyasr_dir = (
+            Path(raw_tinyasr_dir).expanduser()
+            if raw_tinyasr_dir
+            else PROJECT_ROOT / "models" / "tinyasr"
+        )
         raw_tts_provider = os.environ.get("TTS_PROVIDER", "doubao").strip().lower()
         tts_provider = raw_tts_provider if raw_tts_provider in ("doubao", "neutts") else "doubao"
         raw_ne = os.environ.get("NEUTTS_NEURAL_ENGINE", "background").strip().lower()
@@ -278,6 +294,12 @@ class Settings:
             enable_bilingual_wake_fallback=_env_bool("ENABLE_BILINGUAL_WAKE_FALLBACK", True),
             barge_in_vad_threshold=_env_float("BARGE_IN_VAD_THRESHOLD", 0.65),
             barge_in_min_rms=_env_float("BARGE_IN_MIN_RMS", 0.012),
+            stt_provider=stt_provider,
+            tinyasr_dir=tinyasr_dir,
+            tinyasr_lang=(os.environ.get("TINYASR_LANG", "zh").strip() or "zh"),
+            tinyasr_context_words=os.environ.get("TINYASR_CONTEXT_WORDS", "").strip(),
+            tinyasr_context_score=_env_float("TINYASR_CONTEXT_SCORE", 0.0),
+            tinyasr_beam=max(0, min(8, _env_int("TINYASR_BEAM", 0))),
             tts_provider=tts_provider,
             neutts_repo=(
                 os.environ.get("NEUTTS_REPO", "").strip()
