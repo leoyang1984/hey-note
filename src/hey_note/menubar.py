@@ -35,17 +35,19 @@ from .app import (
     STATE_LISTENING,
     STATE_MUTED,
     STATE_NOTE_CAPTURING,
+    STATE_PANEL_LISTENING,
     STATE_SPEAKING,
     STATE_THINKING,
 )
 from .autostart import disable_autostart, enable_autostart, is_autostart_enabled
 from .commands import resolve_commands_path
 from .config import PROJECT_ROOT, Settings, discover_voice_options
-from .hotkeys import GlobalHotkeyManager
+from .hotkeys import GlobalHotkeyManager, format_hotkey_label
 from .hud import FloatingCapsuleHUD
 from .input_injector import is_accessibility_trusted, open_accessibility_settings
 from .memory import resolve_memory_path
 from .obsidian_note import resolve_note_path
+from .quick_panel import QuickTextPanelController
 from .reminders import format_reminder_time
 
 STATE_SYMBOLS = {
@@ -53,6 +55,7 @@ STATE_SYMBOLS = {
     STATE_LISTENING: "waveform.circle.fill",
     STATE_DICTATING: "keyboard.fill",
     STATE_NOTE_CAPTURING: "square.and.pencil",
+    STATE_PANEL_LISTENING: "mic.fill",
     STATE_THINKING: "ellipsis.circle",
     STATE_SPEAKING: "speaker.wave.2.fill",
     STATE_MUTED: "mic.slash",
@@ -83,6 +86,7 @@ class HeyNoteMenuBarController(NSObject):
         self.daemon_thread: threading.Thread | None = None
         self.app_bundle_path = PROJECT_ROOT / "HeyNote.app"
         self.hud: FloatingCapsuleHUD | None = None
+        self.quick_panel: QuickTextPanelController | None = None
         self.hotkeys: GlobalHotkeyManager | None = None
         self.status_item = None
         self.menu = None
@@ -127,9 +131,15 @@ class HeyNoteMenuBarController(NSObject):
         self._launched = True
 
         self.hud = FloatingCapsuleHUD()
+        self.quick_panel = QuickTextPanelController(
+            get_daemon=lambda: self.daemon,
+            on_visibility_change=self._on_quick_panel_visibility,
+        )
         self.hotkeys = GlobalHotkeyManager(
             on_wake_toggle=lambda: AppHelper.callAfter(self._handle_hotkey_wake),
             on_dictate=lambda: AppHelper.callAfter(self._handle_hotkey_dictate),
+            on_quick_panel=lambda: AppHelper.callAfter(self._handle_hotkey_panel),
+            panel_hotkey=self.settings.panel_hotkey,
         )
         if not self.hotkeys.start():
             self._schedule_hotkey_retry()
@@ -176,6 +186,13 @@ class HeyNoteMenuBarController(NSObject):
         )
         self.wake_item.setTarget_(self)
         self.menu.addItem_(self.wake_item)
+
+        panel_lbl = format_hotkey_label(self.settings.panel_hotkey)
+        self.panel_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            f"快速文字对话（{panel_lbl}）", "onQuickPanel:", ""
+        )
+        self.panel_item.setTarget_(self)
+        self.menu.addItem_(self.panel_item)
 
         self.dictate_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
             "语音输入到当前输入框（⌥ D）", "onDictate:", ""
@@ -383,6 +400,14 @@ class HeyNoteMenuBarController(NSObject):
         if self.daemon is not None:
             threading.Thread(target=self.daemon.trigger_dictate_manual, daemon=True).start()
 
+    def _handle_hotkey_panel(self) -> None:
+        if self.quick_panel is not None:
+            self.quick_panel.toggle_panel()
+
+    def _on_quick_panel_visibility(self, visible: bool) -> None:
+        if visible and self.hud is not None:
+            self.hud.hide(force=True)
+
     def startDaemon(self) -> None:
         def _runner() -> None:
             try:
@@ -420,7 +445,7 @@ class HeyNoteMenuBarController(NSObject):
         self.state_item.setTitle_(f"状态：{label}")
         self.mute_item.setState_(NSOnState if state == STATE_MUTED else NSOffState)
         if self.hud is not None:
-            if state in (STATE_IDLE, STATE_MUTED):
+            if (self.quick_panel is not None and self.quick_panel.is_visible) or state in (STATE_IDLE, STATE_MUTED):
                 self.hud.hide()
             else:
                 self.hud.show_state(state, label)
@@ -501,7 +526,8 @@ class HeyNoteMenuBarController(NSObject):
             self.ax_item.setTitle_("辅助功能权限：未授权（点此开启）")
 
         if self.hotkeys is not None and self.hotkeys.active:
-            self.hotkey_item.setTitle_("快捷键：⌥ Space / ⌥ D 已启用 ✓")
+            panel_lbl = format_hotkey_label(self.settings.panel_hotkey)
+            self.hotkey_item.setTitle_(f"快捷键：⌥ Space / ⌥ D / {panel_lbl} 已启用 ✓")
             self.hotkey_item.setEnabled_(False)
         else:
             self.hotkey_item.setTitle_("快捷键：需开启辅助功能权限")
@@ -544,6 +570,10 @@ class HeyNoteMenuBarController(NSObject):
     def onWake_(self, sender) -> None:
         if self.daemon is not None:
             threading.Thread(target=self.daemon.trigger_wake_manual, daemon=True).start()
+
+    def onQuickPanel_(self, sender) -> None:
+        if self.quick_panel is not None:
+            self.quick_panel.toggle_panel()
 
     def onDictate_(self, sender) -> None:
         if self.daemon is not None:
@@ -757,6 +787,8 @@ class HeyNoteMenuBarController(NSObject):
             self._hotkey_retry_timer = None
         if self.hotkeys is not None:
             self.hotkeys.stop()
+        if self.quick_panel is not None:
+            self.quick_panel.hide_panel(restore_focus=False)
         if self.hud is not None:
             self.hud.hide(force=True)
         if self.daemon is not None:

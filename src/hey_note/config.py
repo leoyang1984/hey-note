@@ -183,6 +183,13 @@ class Settings:
     commands_path: Path | None = None
     reminders_path: Path | None = None
 
+    # Dual-modal QuickPanel & AWR/W2K web tools
+    panel_hotkey: str = "option+k"
+    w2k_output_dir: str = ""
+    awr_cli_path: str = ""
+    w2k_cli_path: str = ""
+    web_proxy_url: str = ""
+
     # CoreS3 handheld walkie gateway
     walkie_enabled: bool = True
     walkie_udp_port: int = 4215
@@ -291,6 +298,11 @@ class Settings:
             memory_path=memory_path,
             commands_path=commands_path,
             reminders_path=reminders_path,
+            panel_hotkey=(os.environ.get("PANEL_HOTKEY", "option+k").strip() or "option+k"),
+            w2k_output_dir=os.environ.get("W2K_OUTPUT_DIR", "").strip(),
+            awr_cli_path=os.environ.get("AWR_CLI_PATH", "").strip(),
+            w2k_cli_path=os.environ.get("W2K_CLI_PATH", "").strip(),
+            web_proxy_url=os.environ.get("WEB_PROXY_URL", "").strip(),
             walkie_enabled=_env_bool("WALKIE_ENABLED", True),
             walkie_udp_port=max(1, _env_int("WALKIE_UDP_PORT", 4215)),
             walkie_ws_port=max(1, _env_int("WALKIE_WS_PORT", 8790)),

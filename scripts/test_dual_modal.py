@@ -378,5 +378,74 @@ class Phase2ContextTests(unittest.TestCase):
             _turn_audio_ctx.panel_context = None
 
 
+class Phase3QuickPanelTests(unittest.TestCase):
+    def test_hotkey_parsing_and_matching(self) -> None:
+        import Quartz
+        from hey_note.hotkeys import format_hotkey_label, match_hotkey, parse_hotkey_spec
+
+        binding = parse_hotkey_spec("option+k")
+        self.assertEqual(binding, (40, Quartz.kCGEventFlagMaskAlternate))
+        self.assertEqual(format_hotkey_label("option+k"), "⌥ K")
+        self.assertEqual(match_hotkey(40, Quartz.kCGEventFlagMaskAlternate, binding), "quick_panel")
+        self.assertEqual(match_hotkey(49, Quartz.kCGEventFlagMaskAlternate, binding), "wake_toggle")
+        self.assertEqual(match_hotkey(2, Quartz.kCGEventFlagMaskAlternate, binding), "dictate")
+        self.assertIsNone(match_hotkey(40, Quartz.kCGEventFlagMaskCommand, binding))
+
+        ctrl_space = parse_hotkey_spec("control+space")
+        self.assertEqual(ctrl_space, (49, Quartz.kCGEventFlagMaskControl))
+        self.assertEqual(match_hotkey(49, Quartz.kCGEventFlagMaskControl, ctrl_space), "quick_panel")
+        # Original Option+Space stays wake_toggle
+        self.assertEqual(match_hotkey(49, Quartz.kCGEventFlagMaskAlternate, ctrl_space), "wake_toggle")
+
+    def test_panel_class_registration_and_controller_init(self) -> None:
+        from hey_note.quick_panel import QuickTextPanelController
+
+        ctrl = QuickTextPanelController(get_daemon=lambda: None)
+        self.assertFalse(ctrl.is_visible)
+        self.assertFalse(ctrl.has_marked_ime_text())
+        ctrl.hide_panel(restore_focus=False)
+
+    def test_panel_voice_input_does_not_fire_tts_or_cues(self) -> None:
+        from hey_note.app import HeyNoteDaemon, STATE_IDLE, STATE_PANEL_LISTENING
+
+        daemon = HeyNoteDaemon.__new__(HeyNoteDaemon)
+        daemon.state_lock = threading.Lock()
+        daemon.state = STATE_IDLE
+        daemon.muted = False
+        daemon._turn_id = 0
+        daemon._turn_cancel = threading.Event()
+        daemon._playback_gate = MagicMock()
+        daemon._on_state_change = None
+        daemon.device_gateway = None
+        daemon.audio_io = None
+        daemon._pause_capture = None
+        daemon._on_demand_panel_speech = False
+        daemon._panel_voice_stop = threading.Event()
+        daemon._panel_voice_callbacks = (None, None, None)
+        daemon.wake = MagicMock()
+        daemon.idle_vad = MagicMock()
+        daemon.vad = MagicMock()
+        daemon.tts = MagicMock()
+        daemon.cues = MagicMock()
+        daemon.stt = MagicMock()
+        daemon.settings = MagicMock(sample_rate=16000)
+
+        got: list[str] = []
+        done = []
+        daemon.start_panel_voice_input(on_transcript=got.append, on_done=lambda: done.append(True))
+        self.assertEqual(daemon.state, STATE_PANEL_LISTENING)
+        daemon.tts.speak_stream.assert_not_called()
+        daemon.cues.play.assert_not_called()
+
+        import numpy as np
+        daemon.stt.transcribe.return_value = ("帮我翻译一下", 45)
+        daemon._finish_panel_voice_utterance(np.zeros(3200, dtype=np.float32))
+        self.assertEqual(got, ["帮我翻译一下"])
+        self.assertEqual(done, [True])
+        self.assertEqual(daemon.state, STATE_IDLE)
+        daemon.tts.speak_stream.assert_not_called()
+        daemon.cues.play.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
