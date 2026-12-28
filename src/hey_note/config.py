@@ -161,6 +161,13 @@ class Settings:
 
     light_entity_id: str = ""
 
+    # TTS provider selection: "doubao" (default cloud) or "neutts" (local NeuTTS Mini 1)
+    tts_provider: str = "doubao"
+    neutts_repo: str = "neuphonic/neutts-mini-1"
+    neutts_language: str = "zh"
+    neutts_speaker: str = ""
+    neutts_neural_engine: str = "background"
+
     # Cloud credentials & models (never printed or logged)
     doubao_api_key: str = ""
     doubao_base_url: str = DEFAULT_DOUBAO_BASE_URL
@@ -254,6 +261,11 @@ class Settings:
         raw_note_fmt = os.environ.get("OBSIDIAN_NOTE_FORMAT", "bullet").strip().lower()
         note_fmt = raw_note_fmt if raw_note_fmt in ("bullet", "heading") else "bullet"
 
+        raw_tts_provider = os.environ.get("TTS_PROVIDER", "doubao").strip().lower()
+        tts_provider = raw_tts_provider if raw_tts_provider in ("doubao", "neutts") else "doubao"
+        raw_ne = os.environ.get("NEUTTS_NEURAL_ENGINE", "background").strip().lower()
+        neutts_ne = raw_ne if raw_ne in ("off", "background", "on") else "background"
+
         return cls(
             light_entity_id=os.environ.get("HA_LIGHT_ENTITY_ID", "").strip(),
             vad_threshold=_env_float("VAD_THRESHOLD", 0.55),
@@ -266,6 +278,14 @@ class Settings:
             enable_bilingual_wake_fallback=_env_bool("ENABLE_BILINGUAL_WAKE_FALLBACK", True),
             barge_in_vad_threshold=_env_float("BARGE_IN_VAD_THRESHOLD", 0.65),
             barge_in_min_rms=_env_float("BARGE_IN_MIN_RMS", 0.012),
+            tts_provider=tts_provider,
+            neutts_repo=(
+                os.environ.get("NEUTTS_REPO", "").strip()
+                or "neuphonic/neutts-mini-1"
+            ),
+            neutts_language=(os.environ.get("NEUTTS_LANGUAGE", "").strip() or "zh"),
+            neutts_speaker=os.environ.get("NEUTTS_SPEAKER", "").strip(),
+            neutts_neural_engine=neutts_ne,
             doubao_api_key=os.environ.get("DOUBAO_SPEECH_API_KEY", "").strip(),
             doubao_base_url=(
                 os.environ.get("DOUBAO_SPEECH_BASE_URL", "").strip()

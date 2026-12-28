@@ -13,7 +13,7 @@ from .performance import playback, play_event
 
 if TYPE_CHECKING:
     from .audio_bridge import BaseAudioIO
-    from .tts import DoubaoStreamingTTS
+    from .tts import DoubaoStreamingTTS, NeuTTSStreamingTTS
 
 VOICE_CUES: dict[str, str] = {
     "wake": "我在，你说。",
@@ -84,7 +84,7 @@ class VoiceCuePlayer:
 
     def ensure_cached(
         self,
-        tts: DoubaoStreamingTTS | None,
+        tts: "DoubaoStreamingTTS | NeuTTSStreamingTTS | None",
         on_progress: Callable[[str, int, float], None] | None = None,
     ) -> int:
         """Synthesize any missing voice cue PCM files atomically."""

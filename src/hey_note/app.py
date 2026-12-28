@@ -80,7 +80,12 @@ from .interaction import (
     TurnRequest,
     resolve_default_output_mode,
 )
-from .tts import DoubaoStreamingTTS, speak_offline_say
+from .tts import (
+    DoubaoStreamingTTS,
+    NeuTTSStreamingTTS,
+    register_offline_tts,
+    speak_offline_say,
+)
 from .semantic_pause import should_hold_pause
 from .turn_pause import PauseCandidate, PauseCapture
 from .turn_playback import PlaybackGate, TurnPlayback, run_turn_tool, tool_turn_cancelled
@@ -306,17 +311,40 @@ class HeyNoteDaemon:
             if settings.has_deepseek_key
             else None
         )
-        self.tts: DoubaoStreamingTTS | None = (
-            DoubaoStreamingTTS(
+        self.tts: DoubaoStreamingTTS | NeuTTSStreamingTTS | None = None
+        self._offline_tts: NeuTTSStreamingTTS | None = None
+        if settings.tts_provider == "neutts":
+            try:
+                neutts_engine = NeuTTSStreamingTTS(
+                    repo=settings.neutts_repo,
+                    language=settings.neutts_language,
+                    speaker=settings.neutts_speaker,
+                    neural_engine=settings.neutts_neural_engine,
+                    sample_rate=settings.tts_sample_rate,
+                )
+                self.tts = neutts_engine
+                self._offline_tts = neutts_engine
+            except Exception as exc:
+                print(f"[TTS] NeuTTS 初始化失败，回退到豆包 TTS: {exc}", flush=True)
+        if self.tts is None and settings.has_doubao_key:
+            self.tts = DoubaoStreamingTTS(
                 api_key=settings.doubao_api_key,
                 base_url=settings.doubao_base_url,
                 model_id=settings.doubao_model_id,
                 voice=settings.doubao_voice,
                 sample_rate=settings.tts_sample_rate,
             )
-            if settings.has_doubao_key
-            else None
-        )
+            # Register lazy local NeuTTS as offline fallback (only loads if network fails).
+            self._offline_tts = NeuTTSStreamingTTS(
+                repo=settings.neutts_repo,
+                language=settings.neutts_language,
+                speaker=settings.neutts_speaker,
+                neural_engine=settings.neutts_neural_engine,
+                sample_rate=settings.tts_sample_rate,
+            )
+        register_offline_tts(self._offline_tts)
+        if self.tts is not None:
+            self.current_voice = self.tts.voice
         self.polisher = DictationPolisher(
             vocab=self.vocab,
             brain=self.brain,
@@ -358,7 +386,7 @@ class HeyNoteDaemon:
         self._last_archived_web: dict[str, str] | None = None
         self._last_archived_web_ts = 0.0
         self.cues = VoiceCuePlayer(
-            voice=settings.doubao_voice,
+            voice=self.current_voice,
             project_root=settings.project_root,
             sample_rate=settings.tts_sample_rate,
         )
@@ -727,8 +755,18 @@ class HeyNoteDaemon:
         self._emit_state(STATE_THINKING)
         return turn_id
 
+    def _use_bidi_ws(self) -> bool:
+        return (
+            self.tts is not None
+            and getattr(self.tts, "supports_bidi_ws", False) is True
+            and self.settings.doubao_use_websocket
+        )
+
+    def _is_neutts(self) -> bool:
+        return self.tts is not None and getattr(self.tts, "provider_name", "") == "neutts"
+
     def _prewarm_bidi_ws(self) -> None:
-        if self.tts is None or not self.settings.doubao_use_websocket:
+        if not self._use_bidi_ws():
             return
         with self._ws_lock:
             if self._prewarmed_ws is not None and self._prewarmed_ws.is_usable():
@@ -738,7 +776,7 @@ class HeyNoteDaemon:
             self._prewarmed_ws = self.tts.open_bidi_session()
 
     def _take_bidi_ws(self, *, max_age: float = 12.0):
-        if self.tts is None or not self.settings.doubao_use_websocket:
+        if not self._use_bidi_ws():
             return None
         with self._ws_lock:
             ws = self._prewarmed_ws
@@ -1926,7 +1964,7 @@ class HeyNoteDaemon:
             self.brain.append_assistant_text(speech)
         try:
             if self.tts is not None:
-                if self.settings.doubao_use_websocket:
+                if self._use_bidi_ws() or self._is_neutts():
                     self.tts.speak_chunks_ws(
                         [speech],
                         cancel,
@@ -2255,7 +2293,8 @@ class HeyNoteDaemon:
             return
         self._emit_state(STATE_SPEAKING, reply_text)
 
-        use_ws = self.settings.doubao_use_websocket
+        use_ws = self._use_bidi_ws()
+        use_neutts = self._is_neutts()
         t0 = time.perf_counter()
         logged = False
 
@@ -2264,7 +2303,10 @@ class HeyNoteDaemon:
             if not logged:
                 logged = True
                 ms = int((time.perf_counter() - t0) * 1000)
-                mode = "Local+WS" if use_ws else "Local+HTTP"
+                if use_neutts:
+                    mode = "Local+NeuTTS"
+                else:
+                    mode = "Local+WS" if use_ws else "Local+HTTP"
                 print(f"[Timing|{mode}] LLM首块=0ms | 首声={ms}ms", flush=True)
 
         interrupted = False
@@ -2549,7 +2591,8 @@ class HeyNoteDaemon:
             self.wake.reset()
             self.barge_vad.reset()
 
-            use_ws = self.tts is not None and self.settings.doubao_use_websocket
+            use_ws = self._use_bidi_ws()
+            use_neutts = self._is_neutts()
             turn_t0 = time.perf_counter()
 
             # Leave time for the model's first text before this unused session expires.
@@ -2567,7 +2610,10 @@ class HeyNoteDaemon:
                 if not first_audio_ms:
                     ms = int((time.perf_counter() - turn_t0) * 1000)
                     first_audio_ms.append(ms)
-                    mode = "WS" if use_ws else "HTTP"
+                    if use_neutts:
+                        mode = "NeuTTS"
+                    else:
+                        mode = "WS" if use_ws else "HTTP"
                     print(f"[Timing|{mode}] LLM首块={llm_first_ms}ms | 首声={ms}ms", flush=True)
 
             def _on_text_chunk(piece: str) -> None:
@@ -2597,7 +2643,7 @@ class HeyNoteDaemon:
                 if cancel.is_set():
                     return "", True
                 if self.tts is not None:
-                    if use_ws:
+                    if use_ws or use_neutts:
                         ws_sess = bidi_session
                         bidi_session = None
                         return self.tts.speak_chunks_ws(
@@ -3448,7 +3494,10 @@ class HeyNoteDaemon:
         print("=" * 56)
         print('Hey Note 已启动（说 "你好露西" 或按 ⌥ Space 唤醒；⌥ D 语音输入）')
         print(f"  音色: {self.current_voice} ({'已就绪' if self.tts else '未配置'})")
-        tts_mode = "双向 WebSocket 增量流式" if self.settings.doubao_use_websocket else "HTTP 原生 PCM 流式"
+        if self._is_neutts():
+            tts_mode = f"本地 NeuTTS Mini 1 流式 ({self.settings.neutts_repo})"
+        else:
+            tts_mode = "双向 WebSocket 增量流式" if self.settings.doubao_use_websocket else "HTTP 原生 PCM 流式"
         print(f"  语音传输: {tts_mode}")
         aec_mode = (
             "硬件级回声消除 (VoiceProcessingIO · 支持免唤醒直插话)"
@@ -3963,8 +4012,12 @@ class HeyNoteDaemon:
                 self.brain.close()
             if self.panel_brain is not None:
                 self.panel_brain.close()
+            register_offline_tts(None)
             if self.tts is not None:
                 self.tts.close()
+            offline_tts = getattr(self, "_offline_tts", None)
+            if offline_tts is not None and offline_tts is not self.tts:
+                offline_tts.close()
             if self.device_gateway is not None:
                 self.device_gateway.stop()
             self._close_mcp_clients()

@@ -1,4 +1,4 @@
-"""Doubao Seed-TTS 3.0 streaming playback: Bidirectional WebSocket + HTTP PCM + say fallback."""
+"""Streaming TTS providers: Doubao Seed-TTS 3.0 + local NeuTTS Mini 1 + macOS say fallback."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import base64
 from collections.abc import Callable, Iterable, Iterator
 import json
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -14,6 +15,7 @@ import urllib.parse
 import uuid
 
 import httpx
+import numpy as np
 import sounddevice as sd
 from websockets.sync.client import connect as ws_connect
 from websockets.protocol import State
@@ -21,9 +23,23 @@ from websockets.protocol import State
 from .audio_bridge import BaseAudioIO
 from .performance import bound, playback, play_event
 
+_OFFLINE_TTS_LOCK = threading.Lock()
+_OFFLINE_TTS_PROVIDER: "NeuTTSStreamingTTS | None" = None
 
-def speak_offline_say(text: str, cancel_event: threading.Event | None = None) -> bool:
-    """Speak a short notice via macOS offline ``say`` without network dependency.
+
+def register_offline_tts(provider: "NeuTTSStreamingTTS | None") -> None:
+    """Register or clear the local neural TTS used before falling back to macOS ``say``."""
+    global _OFFLINE_TTS_PROVIDER
+    with _OFFLINE_TTS_LOCK:
+        _OFFLINE_TTS_PROVIDER = provider
+
+
+def speak_offline_say(
+    text: str,
+    cancel_event: threading.Event | None = None,
+    audio_io: BaseAudioIO | None = None,
+) -> bool:
+    """Speak a short notice offline via registered local NeuTTS or macOS ``say``.
 
     Returns True if interrupted by ``cancel_event``, False otherwise.
     """
@@ -31,7 +47,23 @@ def speak_offline_say(text: str, cancel_event: threading.Event | None = None) ->
     if ev.is_set():
         return True
     cleaned = (text or "").strip()
-    if not cleaned or sys.platform != "darwin":
+    if not cleaned:
+        return False
+
+    with _OFFLINE_TTS_LOCK:
+        offline_provider = _OFFLINE_TTS_PROVIDER
+    if offline_provider is not None:
+        try:
+            _spoken, interrupted = offline_provider.speak_stream(
+                [cleaned], ev, audio_io=audio_io
+            )
+            return interrupted
+        except Exception as exc:
+            if ev.is_set():
+                return True
+            print(f"[TTS] Local NeuTTS offline fallback failed ({exc}); using macOS say.", flush=True)
+
+    if sys.platform != "darwin":
         return False
     try:
         proc = subprocess.Popen(
@@ -169,6 +201,9 @@ class DoubaoBidiWebSocketSession:
 
 
 class DoubaoStreamingTTS:
+    provider_name = "doubao"
+    supports_bidi_ws = True
+
     def __init__(
         self,
         api_key: str,
@@ -750,3 +785,372 @@ class DoubaoStreamingTTS:
                     pass
 
         return "".join(spoken_parts), interrupted
+
+
+_CLAUSE_END_RE = re.compile(r"[。！？!?；;\n]")
+_SOFT_BREAK_RE = re.compile(r"[，,：:]")
+
+
+def _pop_next_clause(buf: str, *, final: bool = False) -> tuple[str | None, str]:
+    """Extract the next natural spoken clause from an incremental text buffer."""
+    if not buf:
+        return None, ""
+    m = _CLAUSE_END_RE.search(buf)
+    if m:
+        end = m.end()
+        return buf[:end].strip(), buf[end:]
+    if len(buf) >= 14:
+        sm = _SOFT_BREAK_RE.search(buf, 8)
+        if sm:
+            end = sm.end()
+            return buf[:end].strip(), buf[end:]
+    if len(buf) >= 36:
+        cut = buf.rfind(" ", 16, 36)
+        end = cut if cut > 0 else 36
+        return buf[:end].strip(), buf[end:]
+    if final:
+        return buf.strip(), ""
+    return None, buf
+
+
+def _float_to_pcm16_bytes(chunk: np.ndarray, src_sr: int, dst_sr: int) -> bytes:
+    arr = np.asarray(chunk, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return b""
+    if src_sr > 0 and dst_sr > 0 and src_sr != dst_sr and arr.size > 1:
+        n_out = max(1, int(round(arr.size * (dst_sr / float(src_sr)))))
+        x_old = np.linspace(0.0, 1.0, num=arr.size, endpoint=False)
+        x_new = np.linspace(0.0, 1.0, num=n_out, endpoint=False)
+        arr = np.interp(x_new, x_old, arr).astype(np.float32)
+    pcm = np.clip(arr, -1.0, 1.0)
+    return (pcm * 32767.0).astype("<i2").tobytes()
+
+
+class NeuTTSStreamingTTS:
+    """Local on-device streaming TTS powered by ``neuphonic/neutts-mini-1``."""
+
+    provider_name = "neutts"
+    supports_bidi_ws = False
+
+    def __init__(
+        self,
+        repo: str = "neuphonic/neutts-mini-1",
+        language: str = "zh",
+        speaker: str = "",
+        neural_engine: str = "background",
+        sample_rate: int = 24000,
+    ) -> None:
+        self._repo = repo
+        self._language = (language or "zh").strip()
+        self._speaker = (speaker or "").strip()
+        self._neural_engine = neural_engine if neural_engine in ("off", "background", "on") else "background"
+        self._sample_rate = sample_rate
+        self._model = None
+        self._model_lock = threading.Lock()
+        self._infer_lock = threading.Lock()
+        self._closed = False
+
+    @property
+    def voice(self) -> str:
+        spk = self._speaker or "default"
+        return f"neutts-{self._language}-{spk}"
+
+    def set_voice(self, voice: str) -> None:
+        cleaned = (voice or "").strip()
+        if cleaned.startswith("neutts-"):
+            parts = cleaned.split("-", 2)
+            if len(parts) == 3:
+                self._speaker = "" if parts[2] == "default" else parts[2]
+                return
+        self._speaker = "" if cleaned in ("", "default") else cleaned
+
+    def open_bidi_session(self) -> None:
+        return None
+
+    def _ensure_model(self):
+        with self._model_lock:
+            if self._closed:
+                raise RuntimeError("NeuTTSStreamingTTS is closed")
+            if self._model is not None:
+                return self._model
+            from neutts import NeuTTSMini
+
+            model = NeuTTSMini(
+                backbone_repo=self._repo,
+                language=self._language,
+                neural_engine=self._neural_engine,
+                watermark=False,
+                telemetry=False,
+            )
+            model.warmup()
+            self._model = model
+            return model
+
+    def warmup(self) -> None:
+        try:
+            self._ensure_model()
+        except Exception as exc:
+            print(f"[TTS] NeuTTS warmup failed: {exc}", flush=True)
+
+    def close(self) -> None:
+        with self._model_lock:
+            self._closed = True
+            model, self._model = self._model, None
+        if model is not None:
+            try:
+                model.close()
+            except Exception:
+                pass
+
+    def _iter_pcm(self, text: str, cancel_event: threading.Event) -> Iterator[bytes]:
+        if cancel_event.is_set():
+            return
+        model = self._ensure_model()
+        src_sr = int(getattr(model, "sample_rate", self._sample_rate) or self._sample_rate)
+        speaker = self._speaker or None
+        got_audio = False
+        with self._infer_lock:
+            stream = model.infer_stream(text, speaker=speaker, language=self._language)
+            try:
+                for chunk in stream:
+                    if cancel_event.is_set():
+                        break
+                    data = _float_to_pcm16_bytes(chunk, src_sr, self._sample_rate)
+                    if data:
+                        if not got_audio:
+                            play_event("first_pcm")
+                            got_audio = True
+                        yield data
+            finally:
+                close_fn = getattr(stream, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+
+    def synthesize_pcm(
+        self, text: str, timeout: float = 15.0, cancel_event: threading.Event | None = None
+    ) -> bytes:
+        del timeout
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return b""
+        ev = cancel_event if cancel_event is not None else threading.Event()
+        parts = list(self._iter_pcm(cleaned, ev))
+        return b"".join(parts)
+
+    @staticmethod
+    def _put_item(
+        pcm_queue: "queue.Queue[tuple[str, object]]",
+        item: tuple[str, object],
+        cancel_event: threading.Event,
+    ) -> bool:
+        while not cancel_event.is_set():
+            try:
+                pcm_queue.put(item, timeout=0.05)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    @staticmethod
+    def _drain_queue(pcm_queue: "queue.Queue[tuple[str, object]]") -> None:
+        while True:
+            try:
+                pcm_queue.get_nowait()
+            except queue.Empty:
+                return
+
+    @playback("neutts")
+    def speak_stream(
+        self,
+        sentences: Iterable[str],
+        cancel_event: threading.Event,
+        audio_io: BaseAudioIO | None = None,
+        on_sentence_spoken: Callable[[str], None] | None = None,
+        on_first_audio: Callable[[], None] | None = None,
+    ) -> tuple[str, bool]:
+        """Local streaming synthesis + producer-consumer playback with Barge-in."""
+        if cancel_event.is_set():
+            return "", True
+        pcm_queue: queue.Queue[tuple[str, object]] = queue.Queue(maxsize=64)
+
+        def producer() -> None:
+            try:
+                for sentence in sentences:
+                    text = (sentence or "").strip()
+                    if not text:
+                        continue
+                    if cancel_event.is_set():
+                        return
+                    if not self._put_item(pcm_queue, ("sentence_start", text), cancel_event):
+                        return
+                    queued_audio = False
+                    try:
+                        for data in self._iter_pcm(text, cancel_event):
+                            if not self._put_item(pcm_queue, ("pcm", data), cancel_event):
+                                return
+                            queued_audio = True
+                    except Exception as exc:
+                        if cancel_event.is_set():
+                            return
+                        if queued_audio:
+                            self._put_item(pcm_queue, ("partial_failure", None), cancel_event)
+                            return
+                        if not self._put_item(pcm_queue, ("error", str(exc)), cancel_event):
+                            return
+            finally:
+                while not cancel_event.is_set():
+                    try:
+                        pcm_queue.put(("done", None), timeout=0.05)
+                        return
+                    except queue.Full:
+                        continue
+
+        prod_thread = threading.Thread(target=bound(producer), daemon=True)
+        prod_thread.start()
+
+        slice_bytes = int(self._sample_rate * 0.04) * 2
+        spoken_parts: list[str] = []
+        interrupted = False
+        first_audio_fired = False
+        first_error: str | None = None
+
+        if audio_io is not None:
+            audio_io.begin_tts_playback()
+            out_stream = None
+        else:
+            out_stream = sd.RawOutputStream(
+                samplerate=self._sample_rate,
+                channels=1,
+                dtype="int16",
+                blocksize=int(self._sample_rate * 0.04),
+            )
+            out_stream.start()
+
+        try:
+            while True:
+                if cancel_event.is_set():
+                    interrupted = True
+                    break
+                try:
+                    kind, payload = pcm_queue.get(timeout=0.05)
+                except queue.Empty:
+                    if not prod_thread.is_alive():
+                        break
+                    continue
+                if cancel_event.is_set():
+                    interrupted = True
+                    break
+                if kind == "done":
+                    break
+                if kind == "partial_failure":
+                    interrupted = True
+                    break
+                if kind == "error":
+                    first_error = str(payload)
+                    break
+                if kind == "sentence_start":
+                    text = str(payload)
+                    spoken_parts.append(text)
+                    if on_sentence_spoken is not None:
+                        on_sentence_spoken(text)
+                    continue
+                if kind == "pcm":
+                    data = payload
+                    assert isinstance(data, (bytes, bytearray))
+                    if audio_io is not None:
+                        if not first_audio_fired:
+                            first_audio_fired = True
+                            if on_first_audio is not None:
+                                on_first_audio()
+                        audio_io.write_tts_pcm(bytes(data))
+                        play_event("first_write")
+                    elif out_stream is not None:
+                        for offset in range(0, len(data), slice_bytes):
+                            chunk = bytes(data[offset : offset + slice_bytes])
+                            if not chunk:
+                                continue
+                            if cancel_event.is_set():
+                                interrupted = True
+                                break
+                            if not first_audio_fired:
+                                first_audio_fired = True
+                                if on_first_audio is not None:
+                                    on_first_audio()
+                            out_stream.write(chunk)
+                            play_event("first_write")
+                        if interrupted:
+                            break
+
+            if audio_io is not None:
+                if interrupted or cancel_event.is_set() or first_error is not None:
+                    audio_io.stop_tts_playback()
+                    interrupted = interrupted or cancel_event.is_set()
+                else:
+                    interrupted = audio_io.finish_tts_playback(cancel_event)
+        finally:
+            self._drain_queue(pcm_queue)
+            prod_thread.join(timeout=1.0)
+            if out_stream is not None:
+                try:
+                    if interrupted or cancel_event.is_set() or first_error is not None:
+                        out_stream.abort()
+                    else:
+                        out_stream.stop()
+                    out_stream.close()
+                except Exception:
+                    pass
+
+        if first_error is not None:
+            raise RuntimeError(first_error)
+        return "".join(spoken_parts), interrupted
+
+    def speak_chunks_ws(
+        self,
+        chunks: Iterable[str],
+        cancel_event: threading.Event,
+        audio_io: BaseAudioIO | None = None,
+        bidi_session: object | None = None,
+        on_text_sent: Callable[[str], None] | None = None,
+        on_first_audio: Callable[[], None] | None = None,
+    ) -> tuple[str, bool]:
+        """Adapt token-stream chunks into clause-level local NeuTTS streaming."""
+        if bidi_session is not None:
+            close_fn = getattr(bidi_session, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn(wait=False)
+                except TypeError:
+                    close_fn()
+        if cancel_event.is_set():
+            return "", True
+
+        def _clause_gen() -> Iterator[str]:
+            buf = ""
+            for piece in chunks:
+                if cancel_event.is_set():
+                    return
+                if not piece:
+                    continue
+                buf += piece
+                while True:
+                    clause, rest = _pop_next_clause(buf, final=False)
+                    if clause is None:
+                        break
+                    buf = rest
+                    if clause:
+                        yield clause
+            if not cancel_event.is_set() and buf.strip():
+                clause, _ = _pop_next_clause(buf, final=True)
+                if clause:
+                    yield clause
+
+        return self.speak_stream(
+            _clause_gen(),
+            cancel_event,
+            audio_io=audio_io,
+            on_sentence_spoken=on_text_sent,
+            on_first_audio=on_first_audio,
+        )
