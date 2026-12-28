@@ -287,5 +287,96 @@ class Phase1DualModalTests(unittest.TestCase):
             self.assertIn("# 翻译\n你好世界", completed[0][0])
 
 
+class Phase2ContextTests(unittest.TestCase):
+    def test_osascript_error_classification_and_unsupported_browsers(self) -> None:
+        from hey_note.input_injector import _classify_osascript_error, get_frontmost_context
+
+        self.assertEqual(
+            _classify_osascript_error(1, "execution error: Not authorized to send Apple events to Google Chrome. (-1743)"),
+            "automation_denied",
+        )
+        self.assertEqual(_classify_osascript_error(1, "other error"), "no_active_window")
+        self.assertEqual(_classify_osascript_error(0, ""), "")
+
+        with patch("hey_note.input_injector.capture_ax_window_title", return_value="Docs"):
+            ctx = get_frontmost_context(app_name="Firefox", pid=1234)
+        self.assertEqual(ctx["context_error"], "unsupported_browser")
+        self.assertEqual(ctx["window_title"], "Docs")
+
+    def test_chrome_uses_active_tab_only_and_never_enumerates_tabs(self) -> None:
+        from hey_note.input_injector import get_frontmost_context
+
+        captured_cmd: list[str] = []
+
+        def _fake_run(cmd, **kw):
+            captured_cmd.extend(cmd)
+            res = MagicMock()
+            res.returncode = 0
+            res.stdout = "https://example.com/post\tExample Post\n"
+            res.stderr = ""
+            return res
+
+        with patch("hey_note.input_injector.subprocess.run", side_effect=_fake_run):
+            ctx = get_frontmost_context(app_name="Google Chrome", pid=100)
+        self.assertEqual(ctx["url"], "https://example.com/post")
+        self.assertEqual(ctx["page_title"], "Example Post")
+        self.assertEqual(ctx["context_error"], "")
+        script = captured_cmd[2]
+        self.assertIn("active tab of front window", script)
+        self.assertNotIn("repeat with", script)
+
+    def test_context_snapshot_note_respects_chip_removal(self) -> None:
+        snap = ContextSnapshot(
+            app_name="Arc",
+            url="https://example.com/article",
+            page_title="Deep Dive",
+            selected_text="Selected snippet",
+            selection_source="ax",
+        )
+        both = snap.to_system_context_note()
+        self.assertIn("Selected snippet", both)
+        self.assertIn("https://example.com/article", both)
+
+        snap.include_selection = False
+        page_only = snap.to_system_context_note()
+        self.assertNotIn("Selected snippet", page_only)
+        self.assertIn("https://example.com/article", page_only)
+
+        snap.include_page = False
+        self.assertEqual(snap.to_system_context_note(), "")
+
+        denied = ContextSnapshot(app_name="Chrome", context_error="automation_denied")
+        self.assertIn("权限", denied.to_system_context_note())
+
+    def test_tool_read_selection_reuses_panel_snapshot_without_cmd_c(self) -> None:
+        from hey_note.app import HeyNoteDaemon, _turn_audio_ctx
+
+        daemon = HeyNoteDaemon.__new__(HeyNoteDaemon)
+        daemon._last_selection = None
+        daemon._last_selection_ts = 0.0
+        snap = ContextSnapshot(
+            app_name="X",
+            url="https://x.com/user/status/1",
+            page_title="Post",
+            selected_text="Hello from AX selection",
+            selection_source="ax",
+        )
+        _turn_audio_ctx.panel_context = snap
+        try:
+            with patch("hey_note.app.read_selection_with_context") as m_clip:
+                res = daemon._tool_read_selection()
+                m_clip.assert_not_called()
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["text"], "Hello from AX selection")
+            self.assertEqual(res["selection_source"], "ax")
+            self.assertEqual(daemon._last_selection["url"], "https://x.com/user/status/1")
+
+            page_res = daemon._tool_get_active_page_context()
+            self.assertTrue(page_res["ok"])
+            self.assertEqual(page_res["url"], "https://x.com/user/status/1")
+        finally:
+            _turn_audio_ctx.panel_context = None
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

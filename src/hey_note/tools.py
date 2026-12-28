@@ -115,6 +115,7 @@ def build_core_registry(
     press_send_fn: Callable[[], dict[str, Any]] | None = None,
     undo_last_input_fn: Callable[[], dict[str, Any]] | None = None,
     get_frontmost_app_fn: Callable[[], dict[str, Any]] | None = None,
+    get_active_page_context_fn: Callable[[], dict[str, Any]] | None = None,
     enter_note_mode_fn: Callable[[], dict[str, Any]] | None = None,
     enter_dictation_mode_fn: Callable[[], dict[str, Any]] | None = None,
     get_time_fn: Callable[[], dict[str, Any]] | None = None,
@@ -465,6 +466,21 @@ def build_core_registry(
             risk_level="read",
         )
     )
+
+    if get_active_page_context_fn is not None:
+        reg.register(
+            ToolSpec(
+                name="get_active_page_context",
+                description=(
+                    "获取当前前台浏览器的活动标签页 URL、页面标题与应用名（无需选中文字，"
+                    "仅读取当前活动标签页，绝不读取其它标签页）。"
+                ),
+                parameters={"type": "object", "properties": {}},
+                handler=lambda _args: get_active_page_context_fn(),
+                capability_summary="获取当前浏览器活动标签页 URL 与标题（无需划词）",
+                risk_level="read",
+            )
+        )
 
     apps_label = "、".join(allowed_app_tuple)
     reg.register(

@@ -23,6 +23,7 @@ from .device_gateway import DeviceGateway, build_state_snapshot, ensure_pairing_
 from .extensions import ExtensionLoadReport, load_extensions_into_registry
 from .input_injector import (
     LastInjectionTracker,
+    get_frontmost_context,
     paste_text_and_maybe_send,
     press_send_key,
     press_undo_key,
@@ -1320,6 +1321,30 @@ class HeyNoteDaemon:
         return {"ok": False, "app": app_name, "error": "open_failed"}
 
     def _tool_read_selection(self) -> dict[str, object]:
+        panel_ctx = getattr(_turn_audio_ctx, "panel_context", None)
+        if panel_ctx is not None and panel_ctx.active_selection():
+            raw_text = panel_ctx.active_selection()
+            cached = {
+                "text": raw_text[:6000],
+                "app_name": panel_ctx.app_name,
+                "window_title": panel_ctx.window_title,
+                "url": panel_ctx.active_url(),
+                "page_title": panel_ctx.active_page_title(),
+                "selection_source": panel_ctx.selection_source or "ax",
+            }
+            self._last_selection = cached
+            self._last_selection_ts = time.monotonic()
+            clipped = raw_text[:3000]
+            return {
+                "ok": True,
+                "text": clipped,
+                "char_count": len(raw_text),
+                "app_name": cached["app_name"],
+                "window_title": cached["window_title"],
+                "url": cached["url"],
+                "page_title": cached["page_title"],
+                "selection_source": cached["selection_source"],
+            }
         ctx, reason = read_selection_with_context()
         if reason == "accessibility_required":
             self._emit_activity("需要开启辅助功能权限")
@@ -1442,6 +1467,44 @@ class HeyNoteDaemon:
         app_name = get_frontmost_app_name()
         print(f"[Tool:get_frontmost_app] {app_name!r}", flush=True)
         return {"ok": True, "app": app_name or "unknown"}
+
+    def _tool_get_active_page_context(self) -> dict[str, object]:
+        panel_ctx = getattr(_turn_audio_ctx, "panel_context", None)
+        if panel_ctx is not None:
+            if not panel_ctx.include_page:
+                return {"ok": False, "reason": "page_context_removed", "app_name": panel_ctx.app_name}
+            if panel_ctx.url:
+                return {
+                    "ok": True,
+                    "app_name": panel_ctx.app_name,
+                    "window_title": panel_ctx.window_title,
+                    "url": panel_ctx.url,
+                    "page_title": panel_ctx.page_title,
+                    "context_error": "",
+                }
+            if panel_ctx.context_error:
+                return {
+                    "ok": False,
+                    "reason": panel_ctx.context_error,
+                    "app_name": panel_ctx.app_name,
+                    "window_title": panel_ctx.window_title,
+                }
+        ctx = get_frontmost_context()
+        if ctx.get("url"):
+            return {
+                "ok": True,
+                "app_name": ctx.get("app_name", ""),
+                "window_title": ctx.get("window_title", ""),
+                "url": ctx.get("url", ""),
+                "page_title": ctx.get("page_title", ""),
+                "context_error": "",
+            }
+        return {
+            "ok": False,
+            "reason": ctx.get("context_error") or "no_active_page",
+            "app_name": ctx.get("app_name", ""),
+            "window_title": ctx.get("window_title", ""),
+        }
 
     def _tool_get_current_time(self) -> dict[str, object]:
         info = get_current_time_info()
@@ -1775,6 +1838,7 @@ class HeyNoteDaemon:
             press_send_fn=self._tool_press_send,
             undo_last_input_fn=self._tool_undo_last_input,
             get_frontmost_app_fn=self._tool_get_frontmost_app,
+            get_active_page_context_fn=self._tool_get_active_page_context,
             get_time_fn=self._tool_get_current_time,
             search_notes_fn=self._tool_search_recent_notes,
             open_url_fn=self._tool_open_url,
