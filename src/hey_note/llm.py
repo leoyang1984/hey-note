@@ -83,6 +83,85 @@ def _clean_for_text(text: str) -> str:
     return _PSEUDO_TAG_RE.sub("", text)
 
 
+_FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
+_MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
+_BARE_URL_RE = re.compile(r"https?://\S+")
+_HRULE_RE = re.compile(r"^\s*[-*_]{3,}\s*$")
+_TABLE_SEP_RE = re.compile(r"^\s*\|?[\s:-]+\|[\s|:-]*$")
+_HEADING_PREFIX_RE = re.compile(r"^\s*#{1,6}\s+")
+_BLOCKQUOTE_PREFIX_RE = re.compile(r"^\s*>\s?")
+_LIST_PREFIX_RE = re.compile(r"^\s*[-*+]\s+")
+_TASK_BOX_RE = re.compile(r"^\s*\[[ xX]\]\s+")
+_INLINE_MD_RE = re.compile(r"\*\*|__|\*|_|`|~~")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?；;])")
+
+
+def prepare_markdown_for_speech(text: str, max_chunk_chars: int = 120) -> list[str]:
+    """Convert Markdown text into natural, speakable chunks without reading syntax tokens."""
+    if not text:
+        return []
+    cleaned = _PSEUDO_TAG_RE.sub("", text)
+    cleaned = _FENCED_CODE_RE.sub("，代码片段略。", cleaned)
+    cleaned = _MD_IMAGE_RE.sub(lambda m: m.group(1).strip(), cleaned)
+    cleaned = _MD_LINK_RE.sub(lambda m: m.group(1).strip(), cleaned)
+    cleaned = _BARE_URL_RE.sub("", cleaned)
+
+    lines: list[str] = []
+    for raw_line in cleaned.splitlines():
+        if _HRULE_RE.match(raw_line) or _TABLE_SEP_RE.match(raw_line):
+            continue
+        line = _HEADING_PREFIX_RE.sub("", raw_line)
+        line = _BLOCKQUOTE_PREFIX_RE.sub("", line)
+        line = _LIST_PREFIX_RE.sub("", line)
+        line = _TASK_BOX_RE.sub("", line)
+        if "|" in line:
+            cells = [c.strip() for c in line.strip().strip("|").split("|") if c.strip()]
+            line = "，".join(cells)
+        line = _INLINE_MD_RE.sub("", line)
+        line = re.sub(r"\s+", " ", line).strip()
+        if line and _HAS_SPEAKABLE_RE.search(line):
+            lines.append(line)
+
+    if not lines:
+        return []
+
+    sentences: list[str] = []
+    for line in lines:
+        parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(line) if p.strip()]
+        for part in parts:
+            if not _HAS_SPEAKABLE_RE.search(part):
+                continue
+            if len(part) <= max_chunk_chars:
+                sentences.append(part)
+            else:
+                sub_parts = [s.strip() for s in re.split(r"(?<=[，,：:、])", part) if s.strip()]
+                buf = ""
+                for sub in sub_parts:
+                    if buf and len(buf) + len(sub) > max_chunk_chars:
+                        sentences.append(buf)
+                        buf = sub
+                    else:
+                        buf = f"{buf}{sub}" if buf else sub
+                if buf:
+                    sentences.append(buf)
+
+    chunks: list[str] = []
+    cur = ""
+    for sent in sentences:
+        if not cur:
+            cur = sent
+        elif len(cur) + len(sent) <= max_chunk_chars:
+            sep = "" if cur.endswith(("。", "！", "？", "!", "?", "；", ";", "，", ",")) else "。"
+            cur = f"{cur}{sep}{sent}"
+        else:
+            chunks.append(cur)
+            cur = sent
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
 @dataclass
 class ToolCall:
     id: str

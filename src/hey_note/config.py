@@ -148,6 +148,9 @@ class Settings:
     vad_threshold: float = 0.55
     vad_min_silence_sec: float = 0.60
     pause_shadow_enabled: bool = False
+    semantic_pause_hold_enabled: bool = True
+    semantic_pause_grace_sec: float = 1.4
+    one_breath_wake_enabled: bool = True
     enable_hardware_aec: bool = True
     enable_bilingual_wake_fallback: bool = True
     barge_in_vad_threshold: float = 0.65
@@ -256,6 +259,9 @@ class Settings:
             vad_threshold=_env_float("VAD_THRESHOLD", 0.55),
             vad_min_silence_sec=_env_float("VAD_MIN_SILENCE_SEC", 0.60),
             pause_shadow_enabled=_env_bool("HEY_NOTE_PAUSE_SHADOW", False),
+            semantic_pause_hold_enabled=_env_bool("SEMANTIC_PAUSE_HOLD", True),
+            semantic_pause_grace_sec=max(0.4, min(3.0, _env_float("SEMANTIC_PAUSE_GRACE_SEC", 1.4))),
+            one_breath_wake_enabled=_env_bool("ONE_BREATH_WAKE_ENABLED", True),
             enable_hardware_aec=_env_bool("ENABLE_HARDWARE_AEC", True),
             enable_bilingual_wake_fallback=_env_bool("ENABLE_BILINGUAL_WAKE_FALLBACK", True),
             barge_in_vad_threshold=_env_float("BARGE_IN_VAD_THRESHOLD", 0.65),

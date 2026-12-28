@@ -32,7 +32,7 @@ from .input_injector import (
     read_selected_text,
     read_selection_with_context,
 )
-from .llm import DeepSeekBrain
+from .llm import DeepSeekBrain, prepare_markdown_for_speech
 from .memory import load_personal_memory
 from .obsidian_note import (
     LastNoteTracker,
@@ -81,6 +81,7 @@ from .interaction import (
     resolve_default_output_mode,
 )
 from .tts import DoubaoStreamingTTS, speak_offline_say
+from .semantic_pause import should_hold_pause
 from .turn_pause import PauseCandidate, PauseCapture
 from .turn_playback import PlaybackGate, TurnPlayback, run_turn_tool, tool_turn_cancelled
 from .voice_cues import VOICE_CUES, VoiceCuePlayer
@@ -140,6 +141,14 @@ class HeyNoteDaemon:
     _on_demand_panel_speech: bool = False
     _last_archived_web: dict[str, str] | None = None
     _last_archived_web_ts: float = 0.0
+    _held_listen_audio: list[np.ndarray] | None = None
+    _held_listen_text: str = ""
+    _held_listen_stt_ms: int = 0
+    _held_listen_extensions: int = 0
+    _wake_probe_chunks: list[np.ndarray] | None = None
+    _wake_probe_checked: int = 0
+    _wake_probe_first_speech: bool = False
+    _wake_probe_post_speech: int = 0
 
     def __init__(
         self,
@@ -172,6 +181,14 @@ class HeyNoteDaemon:
         self._barge_preroll: deque[np.ndarray] = deque(maxlen=_BARGE_PREROLL_CHUNKS)
         self._barge_speech_streak = 0
         self._idle_wake_busy = False
+        self._held_listen_audio = None
+        self._held_listen_text = ""
+        self._held_listen_stt_ms = 0
+        self._held_listen_extensions = 0
+        self._wake_probe_chunks = None
+        self._wake_probe_checked = 0
+        self._wake_probe_first_speech = False
+        self._wake_probe_post_speech = 0
         self._ext_report = ExtensionLoadReport()
         self.worker_thread: threading.Thread | None = None
         self.audio_io: BaseAudioIO | None = None
@@ -606,6 +623,8 @@ class HeyNoteDaemon:
             effective = self.state
             if self._pause_capture is not None and self._pause_capture.mode != effective:
                 self._pause_capture = None
+            if effective != STATE_IDLE:
+                self._clear_wake_probe()
             if effective == STATE_SPEAKING:
                 self._speaking_started_at = time.monotonic()
                 self._barge_speech_streak = 0
@@ -655,6 +674,8 @@ class HeyNoteDaemon:
             effective = self.state
             if self._pause_capture is not None and self._pause_capture.mode != effective:
                 self._pause_capture = None
+            if effective != STATE_IDLE:
+                self._clear_wake_probe()
             if effective == STATE_SPEAKING:
                 self._speaking_started_at = time.monotonic()
                 self._barge_speech_streak = 0
@@ -801,6 +822,105 @@ class HeyNoteDaemon:
                             self._pause_capture = None
         return status, audio
 
+    def _clear_held_listen(self) -> None:
+        self._held_listen_audio = None
+        self._held_listen_text = ""
+        self._held_listen_stt_ms = 0
+        self._held_listen_extensions = 0
+
+    def _clear_wake_probe(self) -> None:
+        self._wake_probe_chunks = None
+        self._wake_probe_checked = 0
+        self._wake_probe_first_speech = False
+        self._wake_probe_post_speech = 0
+
+    def _process_listening_segment(
+        self,
+        utterance: np.ndarray,
+        *,
+        mode: str = STATE_LISTENING,
+    ) -> tuple[str, str, int, np.ndarray | None]:
+        """Classify a VAD-ended segment and optionally hold open mid-clause pauses."""
+        if self._held_listen_audio:
+            spacer = np.zeros(int(self.settings.sample_rate * 0.15), dtype=np.float32)
+            combined = np.concatenate([*self._held_listen_audio, spacer, utterance])
+        else:
+            combined = utterance
+
+        if not self.settings.semantic_pause_hold_enabled or self._held_listen_extensions >= 2:
+            self._clear_held_listen()
+            return ("fallback_audio", "", 0, combined)
+
+        text, stt_ms = self.stt.transcribe(combined, self.settings.sample_rate)
+        cleaned = strip_wake_prefix(text)
+        pending_confirm = (
+            mode == STATE_LISTENING
+            and self.agent is not None
+            and self.agent.has_pending_confirmation()
+        )
+        if cleaned and should_hold_pause(
+            cleaned,
+            mode=STATE_LISTENING,
+            confirmation_pending=pending_confirm,
+        ):
+            self._held_listen_audio = [combined]
+            self._held_listen_text = cleaned
+            self._held_listen_stt_ms = stt_ms
+            self._held_listen_extensions += 1
+            self.vad.reset()
+            return ("hold", cleaned, stt_ms, combined)
+
+        self._clear_held_listen()
+        if not cleaned:
+            return ("empty", "", stt_ms, None)
+        return ("dispatch", cleaned, stt_ms, combined)
+
+    def _step_wake_probe(self, chunk: np.ndarray) -> str:
+        """Probe 200-400ms after KWS trigger to detect one-breath continuation."""
+        if self._wake_probe_chunks is None:
+            return "play_cue"
+        self._wake_probe_chunks.append(chunk)
+        self._wake_probe_checked += 1
+        rms = float(np.sqrt(np.mean(chunk * chunk)))
+        is_speech = rms >= self.settings.barge_in_min_rms and self.barge_vad.is_speech_chunk(chunk)
+        checked = self._wake_probe_checked
+
+        if checked == 1:
+            self._wake_probe_first_speech = is_speech
+            return "probing"
+        if checked == 2:
+            if is_speech:
+                self._wake_probe_post_speech = 1
+                return "probing"
+            if not self._wake_probe_first_speech:
+                self._clear_wake_probe()
+                self._begin_cue_turn("wake", "listen")
+                return "play_cue"
+            return "probing"
+        if checked == 3:
+            if is_speech:
+                self._wake_probe_post_speech += 1
+                if self._wake_probe_post_speech >= 2:
+                    preroll = list(self._wake_probe_chunks)
+                    self._clear_wake_probe()
+                    print("[Wake] 检测到一口气连说，跳过提示音直接收音", flush=True)
+                    self._start_listening(followup=False, preroll=preroll)
+                    return "one_breath"
+                return "probing"
+            self._clear_wake_probe()
+            self._begin_cue_turn("wake", "listen")
+            return "play_cue"
+
+        if is_speech:
+            preroll = list(self._wake_probe_chunks)
+            self._clear_wake_probe()
+            print("[Wake] 检测到一口气连说，跳过提示音直接收音", flush=True)
+            self._start_listening(followup=False, preroll=preroll)
+            return "one_breath"
+        self._clear_wake_probe()
+        self._begin_cue_turn("wake", "listen")
+        return "play_cue"
+
     def _start_listening(
         self,
         followup: bool = False,
@@ -812,6 +932,7 @@ class HeyNoteDaemon:
         if turn_id is None:
             return
         self.performance.begin("followup" if followup else "listen", turn_id)
+        self._clear_held_listen()
         self._force_finish_capture.clear()
         self.followup_mode = followup
         self.wake.reset()
@@ -891,6 +1012,7 @@ class HeyNoteDaemon:
         if turn_id is None:
             return
         self.performance.begin("dictate", turn_id)
+        self._clear_held_listen()
         self._force_finish_capture.clear()
         self.followup_mode = False
         self.wake.reset()
@@ -914,6 +1036,7 @@ class HeyNoteDaemon:
         if turn_id is None:
             return
         self.performance.begin("note", turn_id)
+        self._clear_held_listen()
         self._force_finish_capture.clear()
         self.followup_mode = False
         self.wake.reset()
@@ -945,6 +1068,7 @@ class HeyNoteDaemon:
             play_chime = False
         target_mode = self._pending_listen_mode
         self._pending_listen_mode = "listen"
+        self._clear_held_listen()
         prev_state = self._get_state()
         print(f"[Interrupt] {reason} -> 立即打断播报")
         interrupted_capture = self.performance.interrupt()
@@ -2186,6 +2310,9 @@ class HeyNoteDaemon:
                     ok = perf.action(execute_open_app, intent.target)
                     if ok:
                         print(f"[Local] 已打开 {intent.target}")
+                        if self.brain is not None:
+                            self.brain.append_user_message(cleaned)
+                            self.brain.append_assistant_text(f"已为你打开 {intent.target}。")
                         self._emit_activity(f"已打开 {intent.target}")
                         self._emit_toast(f"已打开 {intent.target}")
                         interrupted = self._play_cue(turn_id, "app_opened")
@@ -2857,8 +2984,8 @@ class HeyNoteDaemon:
         on_done: Callable[[], None] | None = None,
     ) -> None:
         """Read panel response aloud ONLY when explicitly requested by the user."""
-        cleaned = (text or "").strip()
-        if not cleaned or self.tts is None:
+        chunks = prepare_markdown_for_speech(text or "")
+        if not chunks or self.tts is None:
             if on_done is not None:
                 on_done()
             return
@@ -2884,7 +3011,7 @@ class HeyNoteDaemon:
                 if not self._set_state_for_turn(turn_id, STATE_SPEAKING, "正在朗读…"):
                     return
                 out_io = self._output_audio_io(turn_id, local_only=True)
-                self.tts.speak_stream([cleaned], cancel, audio_io=out_io)
+                self.tts.speak_stream(chunks, cancel, audio_io=out_io)
             finally:
                 with self.state_lock:
                     if self._turn_id == turn_id:
@@ -2908,6 +3035,7 @@ class HeyNoteDaemon:
             self._set_state(STATE_IDLE)
 
     def _abort_panel_voice_input(self) -> None:
+        self._clear_held_listen()
         self._panel_voice_stop.clear()
         _on_t, _on_s, on_done = self._panel_voice_callbacks
         self._panel_voice_callbacks = (None, None, None)
@@ -2933,6 +3061,8 @@ class HeyNoteDaemon:
             self._next_turn_id()
             if self.agent is not None:
                 self.agent.discard_pending_confirmation()
+        self._clear_held_listen()
+        self._clear_wake_probe()
         self._panel_voice_stop.clear()
         self._panel_voice_callbacks = (on_transcript, on_status, on_done)
         self.wake.reset()
@@ -2946,6 +3076,25 @@ class HeyNoteDaemon:
     def stop_panel_voice_input(self) -> None:
         if self._get_state() == STATE_PANEL_LISTENING:
             self._panel_voice_stop.set()
+
+    def _finish_panel_voice_text(self, cleaned: str) -> None:
+        on_transcript, on_status, on_done = self._panel_voice_callbacks
+        self._panel_voice_callbacks = (None, None, None)
+        try:
+            if cleaned and on_transcript is not None:
+                on_transcript(cleaned)
+            elif on_status is not None:
+                on_status("未识别到有效语音")
+        finally:
+            self.wake.reset()
+            self.idle_vad.reset()
+            if self._get_state() == STATE_PANEL_LISTENING:
+                self._set_state(STATE_IDLE)
+            if on_done is not None:
+                try:
+                    on_done()
+                except Exception:
+                    pass
 
     def _finish_panel_voice_utterance(self, audio: np.ndarray | None) -> None:
         on_transcript, on_status, on_done = self._panel_voice_callbacks
@@ -2980,6 +3129,8 @@ class HeyNoteDaemon:
 
     def set_muted(self, muted: bool) -> None:
         self.muted = muted
+        self._clear_held_listen()
+        self._clear_wake_probe()
         if muted:
             self.performance.finish("cancelled", self._turn_id)
             self._next_turn_id()
@@ -3069,6 +3220,7 @@ class HeyNoteDaemon:
         self.worker_thread.start()
 
     def trigger_wake_manual(self) -> None:
+        self._clear_wake_probe()
         state = self._get_state()
         if state in (STATE_SPEAKING, STATE_THINKING):
             self._trigger_barge_in("菜单栏手动唤醒", start_listen=True)
@@ -3078,6 +3230,7 @@ class HeyNoteDaemon:
 
     def trigger_wake_toggle(self) -> None:
         """Toggle handler for Option+Space global hotkey."""
+        self._clear_wake_probe()
         state = self._get_state()
         if state == STATE_PANEL_LISTENING:
             self._abort_panel_voice_input()
@@ -3219,6 +3372,8 @@ class HeyNoteDaemon:
             self.audio_io = None
             print(f"[Audio] 音频通道重建失败 ({reason}): {exc}", flush=True)
             return False
+        self._clear_held_listen()
+        self._clear_wake_probe()
         for comp in (self.wake, self.vad, self.dictate_vad, self.barge_vad, self.idle_vad):
             try:
                 comp.reset()
@@ -3371,27 +3526,60 @@ class HeyNoteDaemon:
                         consecutive_loop_errors = 0
                         continue
                     if state == STATE_IDLE:
-                        hit = self.wake.accept_chunk(chunk)
-                        if hit:
-                            print(f"[Wake] 检测到唤醒词: {hit}")
-                            self.idle_vad.reset()
-                            self._warmup_connections()
-                            self._begin_cue_turn("wake", "listen")
-                        elif self.settings.enable_bilingual_wake_fallback and not self._idle_wake_busy:
-                            w_status, w_seg = self.idle_vad.accept_chunk(chunk, initial_timeout=999999.0)
-                            if w_status == "utterance" and w_seg is not None and w_seg.size >= 4800:
-                                self._idle_wake_busy = True
-                                threading.Thread(
-                                    target=self._check_idle_wake_fallback,
-                                    args=(w_seg,),
-                                    daemon=True,
-                                ).start()
+                        if self._wake_probe_chunks is not None:
+                            self._step_wake_probe(chunk)
+                        else:
+                            hit = self.wake.accept_chunk(chunk)
+                            if hit:
+                                print(f"[Wake] 检测到唤醒词: {hit}")
+                                self.idle_vad.reset()
+                                self._warmup_connections()
+                                if self.settings.one_breath_wake_enabled:
+                                    self.barge_vad.reset()
+                                    self._wake_probe_chunks = []
+                                    self._wake_probe_checked = 0
+                                    self._wake_probe_first_speech = False
+                                    self._wake_probe_post_speech = 0
+                                else:
+                                    self._begin_cue_turn("wake", "listen")
+                            elif self.settings.enable_bilingual_wake_fallback and not self._idle_wake_busy:
+                                w_status, w_seg = self.idle_vad.accept_chunk(chunk, initial_timeout=999999.0)
+                                if w_status == "utterance" and w_seg is not None and w_seg.size >= 4800:
+                                    self._idle_wake_busy = True
+                                    threading.Thread(
+                                        target=self._check_idle_wake_fallback,
+                                        args=(w_seg,),
+                                        daemon=True,
+                                    ).start()
                     elif state == STATE_LISTENING:
                         if self._force_finish_capture.is_set():
                             self._discard_pause_capture()
                             self._force_finish_capture.clear()
                             utterance = self.vad.flush()
-                            if utterance is not None and utterance.size >= 1600:
+                            if self._held_listen_audio:
+                                if utterance is not None and utterance.size >= 1600:
+                                    spacer = np.zeros(int(self.settings.sample_rate * 0.15), dtype=np.float32)
+                                    merged = np.concatenate([*self._held_listen_audio, spacer, utterance])
+                                    self._clear_held_listen()
+                                    turn_id = self._begin_thinking_turn("manual_end")
+                                    self.worker_thread = threading.Thread(
+                                        target=self._handle_utterance,
+                                        args=(merged, turn_id),
+                                        daemon=True,
+                                    )
+                                    self.worker_thread.start()
+                                else:
+                                    held_text = self._held_listen_text
+                                    held_ms = self._held_listen_stt_ms
+                                    self._clear_held_listen()
+                                    turn_id = self._begin_thinking_turn("manual_end")
+                                    self.worker_thread = threading.Thread(
+                                        target=self._handle_text_utterance,
+                                        args=(held_text, turn_id, held_ms),
+                                        daemon=True,
+                                    )
+                                    self.worker_thread.start()
+                            elif utterance is not None and utterance.size >= 1600:
                                 turn_id = self._begin_thinking_turn("manual_end")
                                 self.worker_thread = threading.Thread(
                                     target=self._handle_utterance,
@@ -3409,28 +3597,69 @@ class HeyNoteDaemon:
                                 self._set_state(STATE_IDLE)
                             consecutive_loop_errors = 0
                             continue
-                        timeout = (
-                            self.settings.followup_seconds
-                            if self.followup_mode
-                            else self.settings.initial_listen_timeout
-                        )
+                        if self._held_listen_audio:
+                            timeout = self.settings.semantic_pause_grace_sec
+                        else:
+                            timeout = (
+                                self.settings.followup_seconds
+                                if self.followup_mode
+                                else self.settings.initial_listen_timeout
+                            )
                         status, utterance = self._accept_capture_audio(chunk, self.vad, timeout, state)
                         if status == "utterance" and utterance is not None:
-                            turn_id = self._begin_thinking_turn("vad_return")
-                            self.worker_thread = threading.Thread(
-                                target=self._handle_utterance,
-                                args=(utterance, turn_id),
-                                daemon=True,
+                            action, cleaned, stt_ms, merged = self._process_listening_segment(
+                                utterance, mode=STATE_LISTENING
                             )
-                            self.worker_thread.start()
+                            if action == "hold":
+                                self._emit_state(STATE_LISTENING, f"继续说…（{cleaned[-12:]}）")
+                                print(
+                                    f"[PauseHold #{self._held_listen_extensions}] 未说完 ({cleaned!r})，"
+                                    f"延长等待 {self.settings.semantic_pause_grace_sec:.1f}s",
+                                    flush=True,
+                                )
+                            elif action == "dispatch":
+                                turn_id = self._begin_thinking_turn("vad_return")
+                                self.worker_thread = threading.Thread(
+                                    target=self._handle_text_utterance,
+                                    args=(cleaned, turn_id, stt_ms),
+                                    daemon=True,
+                                )
+                                self.worker_thread.start()
+                            elif action == "fallback_audio" and merged is not None:
+                                turn_id = self._begin_thinking_turn("vad_return")
+                                self.worker_thread = threading.Thread(
+                                    target=self._handle_utterance,
+                                    args=(merged, turn_id),
+                                    daemon=True,
+                                )
+                                self.worker_thread.start()
+                            else:
+                                perf.empty_input()
+                                print(f"[STT {stt_ms}ms] (空内容，回到待机)")
+                                self.wake.reset()
+                                self.idle_vad.reset()
+                                self._set_state(STATE_IDLE)
                         elif status == "timeout":
-                            self.performance.finish("timeout", self._turn_id)
-                            if not self.followup_mode:
-                                play_sleep()
-                            print("[State] 未检测到说话，回到待机。")
-                            self.wake.reset()
-                            self.idle_vad.reset()
-                            self._set_state(STATE_IDLE)
+                            if self._held_listen_audio:
+                                held_text = self._held_listen_text
+                                held_ms = self._held_listen_stt_ms
+                                self._clear_held_listen()
+                                print(f"[PauseHold] 延长等待结束，提交已说内容: {held_text!r}", flush=True)
+                                turn_id = self._begin_thinking_turn("vad_return")
+                                self.worker_thread = threading.Thread(
+                                    target=self._handle_text_utterance,
+                                    args=(held_text, turn_id, held_ms),
+                                    daemon=True,
+                                )
+                                self.worker_thread.start()
+                            else:
+                                self.performance.finish("timeout", self._turn_id)
+                                if not self.followup_mode:
+                                    play_sleep()
+                                print("[State] 未检测到说话，回到待机。")
+                                self.wake.reset()
+                                self.idle_vad.reset()
+                                self._set_state(STATE_IDLE)
                     elif state == STATE_DICTATING:
                         if self._force_finish_capture.is_set():
                             self._discard_pause_capture()
@@ -3518,29 +3747,90 @@ class HeyNoteDaemon:
                         if self._panel_voice_stop.is_set():
                             self._panel_voice_stop.clear()
                             utterance = self.vad.flush()
-                            self._set_state(STATE_IDLE)
-                            threading.Thread(
-                                target=self._finish_panel_voice_utterance,
-                                args=(utterance,),
-                                daemon=True,
-                            ).start()
+                            if self._held_listen_audio:
+                                if utterance is not None and utterance.size >= 1600:
+                                    spacer = np.zeros(int(self.settings.sample_rate * 0.15), dtype=np.float32)
+                                    merged = np.concatenate([*self._held_listen_audio, spacer, utterance])
+                                    self._clear_held_listen()
+                                    self._set_state(STATE_IDLE)
+                                    threading.Thread(
+                                        target=self._finish_panel_voice_utterance,
+                                        args=(merged,),
+                                        daemon=True,
+                                    ).start()
+                                else:
+                                    held_text = self._held_listen_text
+                                    self._clear_held_listen()
+                                    self._set_state(STATE_IDLE)
+                                    threading.Thread(
+                                        target=self._finish_panel_voice_text,
+                                        args=(held_text,),
+                                        daemon=True,
+                                    ).start()
+                            else:
+                                self._set_state(STATE_IDLE)
+                                threading.Thread(
+                                    target=self._finish_panel_voice_utterance,
+                                    args=(utterance,),
+                                    daemon=True,
+                                ).start()
                             consecutive_loop_errors = 0
                             continue
-                        status, utterance = self.vad.accept_chunk(chunk, initial_timeout=10.0)
+                        panel_timeout = (
+                            self.settings.semantic_pause_grace_sec
+                            if self._held_listen_audio
+                            else 10.0
+                        )
+                        status, utterance = self.vad.accept_chunk(chunk, initial_timeout=panel_timeout)
                         if status == "utterance" and utterance is not None:
-                            self._set_state(STATE_IDLE)
-                            threading.Thread(
-                                target=self._finish_panel_voice_utterance,
-                                args=(utterance,),
-                                daemon=True,
-                            ).start()
+                            action, cleaned, _stt_ms, merged = self._process_listening_segment(
+                                utterance, mode=STATE_PANEL_LISTENING
+                            )
+                            if action == "hold":
+                                _on_t, on_s, _on_d = self._panel_voice_callbacks
+                                if on_s is not None:
+                                    try:
+                                        on_s("继续说…")
+                                    except Exception:
+                                        pass
+                            elif action == "dispatch":
+                                self._set_state(STATE_IDLE)
+                                threading.Thread(
+                                    target=self._finish_panel_voice_text,
+                                    args=(cleaned,),
+                                    daemon=True,
+                                ).start()
+                            elif action == "fallback_audio" and merged is not None:
+                                self._set_state(STATE_IDLE)
+                                threading.Thread(
+                                    target=self._finish_panel_voice_utterance,
+                                    args=(merged,),
+                                    daemon=True,
+                                ).start()
+                            else:
+                                self._set_state(STATE_IDLE)
+                                threading.Thread(
+                                    target=self._finish_panel_voice_utterance,
+                                    args=(None,),
+                                    daemon=True,
+                                ).start()
                         elif status == "timeout":
-                            self._set_state(STATE_IDLE)
-                            threading.Thread(
-                                target=self._finish_panel_voice_utterance,
-                                args=(None,),
-                                daemon=True,
-                            ).start()
+                            if self._held_listen_audio:
+                                held_text = self._held_listen_text
+                                self._clear_held_listen()
+                                self._set_state(STATE_IDLE)
+                                threading.Thread(
+                                    target=self._finish_panel_voice_text,
+                                    args=(held_text,),
+                                    daemon=True,
+                                ).start()
+                            else:
+                                self._set_state(STATE_IDLE)
+                                threading.Thread(
+                                    target=self._finish_panel_voice_utterance,
+                                    args=(None,),
+                                    daemon=True,
+                                ).start()
                     elif state == STATE_THINKING:
                         hit = self.wake.accept_chunk(chunk)
                         if hit:
@@ -3571,6 +3861,8 @@ class HeyNoteDaemon:
                             flush=True,
                         )
                     last_error_sig = err_sig
+                    self._clear_held_listen()
+                    self._clear_wake_probe()
                     for comp in (self.wake, self.vad, self.dictate_vad, self.barge_vad, self.idle_vad):
                         try:
                             comp.reset()

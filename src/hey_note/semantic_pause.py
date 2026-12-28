@@ -21,8 +21,9 @@ class Advice:
 
 # A pause after one of these endings leaves an argument or a clause outstanding.
 _OPEN_END = re.compile(
-    r"(?:因为|如果|然后|还有|或者|比如|包括|分别是|第一[个点项]?|"
-    r"我想[要把]?|帮我把|调到|设[置成]为?|改成|百分之|呃|嗯|那个)$"
+    r"(?:因为|如果|然后|还有|或者|比如|比如说|包括|分别是|第一[个点项]?|第二[个点项]?|第三[个点项]?|"
+    r"首先|其次|就是|就是说|也就是|也就是说|那么|所以|但是|不过|另外|以及|关于|"
+    r"我想[要把问说]?|帮我把|帮我|给我|请问|告诉我|调到|设[置成]为?|改成|百分之|呃|嗯|那个)$"
 )
 _QUERY = re.compile(
     r"(?:(?:请问|告诉我)?(?:现在|今天|明天|后天)?(?:是)?"
@@ -74,3 +75,19 @@ def inspect_candidate(
     except Exception:
         advice = Advice("uncertain", "default", "recognition_failed")
     return advice if current() is candidate else None
+
+
+def should_hold_pause(
+    text: str,
+    *,
+    mode: str = "LISTENING",
+    confirmation_pending: bool = False,
+) -> bool:
+    """Return True only when an utterance clearly ends mid-clause or mid-hesitation."""
+    advice = classify(
+        text,
+        mode=mode,
+        full_prefix=True,
+        confirmation_pending=confirmation_pending,
+    )
+    return advice.suggestion == "wait"
