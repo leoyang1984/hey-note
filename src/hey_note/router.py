@@ -53,6 +53,14 @@ _OPEN_VERB_TAIL_RE = re.compile(
     r"(?:" + "|".join(re.escape(v) for v in sorted(_OPEN_VERBS, key=len, reverse=True)) + r")(.+)$"
 )
 
+_SLEEP_ASR_EXACT_HOMOPHONES = frozenset(
+    {
+        "退租",
+        "退租吧",
+        "退租了",
+    }
+)
+
 _SLEEP_PHRASES = (
     "退出语音输入",
     "退出输入模式",
@@ -707,6 +715,8 @@ def match_intent(
         return LocalIntent(kind="dictate_mode")
 
     # Sleep / cancel check (short utterances only, to avoid false positives in questions)
+    if compact in _SLEEP_ASR_EXACT_HOMOPHONES:
+        return LocalIntent(kind="sleep")
     if len(compact) <= 12:
         for phrase in _SLEEP_PHRASES:
             if phrase in ("取消", "停止") and (f"不{phrase}" in compact or f"别{phrase}" in compact):

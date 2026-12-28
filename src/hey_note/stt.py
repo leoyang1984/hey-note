@@ -24,7 +24,8 @@ _CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3000-\u303f\uff
 DEFAULT_TINYASR_CONTEXT_TITLE = "露西 Hey Note"
 DEFAULT_TINYASR_CONTEXT_WORDS = (
     "Obsidian Home Assistant AWR W2K GitHub README API "
-    "DeepSeek NeuTTS SenseVoice TinyASR Lucy Watch"
+    "DeepSeek NeuTTS SenseVoice TinyASR Lucy Watch "
+    "退出 退下 退出吧 退下吧 休眠 速记 语音输入"
 )
 
 
