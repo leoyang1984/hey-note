@@ -70,6 +70,12 @@ from .sounds import play_done, play_ready_tone, play_sleep, play_wake
 from .stt import SenseVoiceSTT
 from .tools import build_core_registry
 from .home_assistant import HomeLight, light_status
+from .interaction import (
+    ContextSnapshot,
+    TurnCallbacks,
+    TurnRequest,
+    resolve_default_output_mode,
+)
 from .tts import DoubaoStreamingTTS
 from .turn_pause import PauseCandidate, PauseCapture
 from .turn_playback import PlaybackGate, TurnPlayback, run_turn_tool, tool_turn_cancelled
@@ -80,18 +86,26 @@ STATE_IDLE = "IDLE"
 STATE_LISTENING = "LISTENING"
 STATE_DICTATING = "DICTATING"
 STATE_NOTE_CAPTURING = "NOTE_CAPTURING"
+STATE_PANEL_LISTENING = "PANEL_LISTENING"
 STATE_THINKING = "THINKING"
 STATE_SPEAKING = "SPEAKING"
 STATE_MUTED = "MUTED"
 _BARGE_PREROLL_CHUNKS = 12  # 1.2 s at 100 ms per AEC frame
+_PANEL_SESSION_IDLE_SEC = 1800.0  # 30 minutes
 _CANCELLED_TURN = threading.Event()
 _CANCELLED_TURN.set()
+_turn_audio_ctx = threading.local()
+
+
+def _is_silent_turn() -> bool:
+    return bool(getattr(_turn_audio_ctx, "silent", False))
 
 _STATE_LABELS = {
     STATE_IDLE: '待机 · 等待 "你好露西"',
     STATE_LISTENING: "正在听你说…",
     STATE_DICTATING: "语音输入中…（说完自动上屏）",
     STATE_NOTE_CAPTURING: "语音速记中…（说完自动存入 Obsidian）",
+    STATE_PANEL_LISTENING: "文字窗语音输入中…（说完填入输入框）",
     STATE_THINKING: "思考中…",
     STATE_SPEAKING: "播报中…",
     STATE_MUTED: "已暂停语音唤醒",
@@ -252,6 +266,36 @@ class HeyNoteDaemon:
             if self.brain is not None
             else None
         )
+        # Isolated session state for QuickPanel so reading/follow-up chats never pollute voice history.
+        self.panel_brain: DeepSeekBrain | None = (
+            DeepSeekBrain(
+                api_key=settings.deepseek_api_key,
+                model=settings.deepseek_model,
+                base_url=settings.deepseek_base_url,
+                disable_thinking=settings.deepseek_disable_thinking,
+                domain_vocab=self.vocab.domain_vocabulary_str(),
+                tools_schema=self.registry.openai_schemas(),
+                capabilities_text=self.registry.describe_capabilities(),
+                personal_memory=self.personal_memory,
+            )
+            if settings.has_deepseek_key
+            else None
+        )
+        self.panel_agent: ConversationEngine | None = (
+            ConversationEngine(self.panel_brain, self.registry, max_tool_rounds=7)
+            if self.panel_brain is not None
+            else None
+        )
+        self._panel_lock = threading.Lock()
+        self._panel_turn_id = 0
+        self._panel_cancel = threading.Event()
+        self._panel_last_active_at = 0.0
+        self._active_panel_context: ContextSnapshot | None = None
+        self._on_demand_panel_speech = False
+        self._panel_voice_callbacks: tuple[Callable[[str], None] | None, Callable[[str], None] | None, Callable[[], None] | None] = (None, None, None)
+        self._panel_voice_stop = threading.Event()
+        self._last_archived_web: dict[str, str] | None = None
+        self._last_archived_web_ts = 0.0
         self.cues = VoiceCuePlayer(
             voice=settings.doubao_voice,
             project_root=settings.project_root,
@@ -868,6 +912,10 @@ class HeyNoteDaemon:
         play_chime: bool = True,
         preroll: list[np.ndarray] | None = None,
     ) -> None:
+        if self._on_demand_panel_speech:
+            self._on_demand_panel_speech = False
+            start_listen = False
+            play_chime = False
         target_mode = self._pending_listen_mode
         self._pending_listen_mode = "listen"
         print(f"[Interrupt] {reason} -> 立即打断播报")
@@ -894,6 +942,9 @@ class HeyNoteDaemon:
             self._set_state_for_turn(interrupt_turn, STATE_IDLE)
 
     def _handle_speaking_audio(self, chunk: np.ndarray) -> None:
+        if self._on_demand_panel_speech:
+            # On-demand panel reading must never jump into voice listening/followup on coughs or typing.
+            return
         self._barge_preroll.append(chunk)
         hit = self.wake.accept_chunk(chunk)
         if hit:
@@ -1198,10 +1249,12 @@ class HeyNoteDaemon:
         self._emit_activity(f"已写入：{snippet}")
         self._emit_toast(toast_label)
         self._notify_walkie_result("ok", "NOTE SAVED", 2500)
-        play_done()
+        if not _is_silent_turn():
+            play_done()
         return {
             "ok": True,
             "file": path.name,
+            "path": str(path),
             "saved_chars": len(final_text),
             "zero_copy_selection": use_last_sel,
             "has_source": has_source,
@@ -1230,10 +1283,12 @@ class HeyNoteDaemon:
             print(f"[Tool:modify_last_note] {action} -> {res.get('file')}", flush=True)
             self._emit_activity(label)
             self._emit_toast(label)
-            play_done()
+            if not _is_silent_turn():
+                play_done()
         else:
             print(f"[Tool:modify_last_note] {action} 拒绝: {res}", flush=True)
-            play_sleep()
+            if not _is_silent_turn():
+                play_sleep()
         return res
 
     def _tool_read_today_notes(self) -> dict[str, object]:
@@ -1255,11 +1310,13 @@ class HeyNoteDaemon:
             print(f"[Tool:open_app] 已打开 {app_name}", flush=True)
             self._emit_activity(f"已打开 {app_name}")
             self._emit_toast(f"已打开 {app_name}")
-            play_done()
+            if not _is_silent_turn():
+                play_done()
             return {"ok": True, "app": app_name}
         print(f"[Tool:open_app] 打开 {app_name} 失败", flush=True)
         self._emit_activity(f"打开 {app_name} 失败")
-        play_sleep()
+        if not _is_silent_turn():
+            play_sleep()
         return {"ok": False, "app": app_name, "error": "open_failed"}
 
     def _tool_read_selection(self) -> dict[str, object]:
@@ -1409,10 +1466,12 @@ class HeyNoteDaemon:
             print(f"[Tool:open_url] 已打开 {res.get('url')}", flush=True)
             self._emit_activity(f"已打开网页：{res.get('url')}")
             self._emit_toast("已打开网页")
-            play_done()
+            if not _is_silent_turn():
+                play_done()
         else:
             print(f"[Tool:open_url] 打开失败: {res.get('error')}", flush=True)
-            play_sleep()
+            if not _is_silent_turn():
+                play_sleep()
         return res
 
     def _tool_set_system_volume(self, action: str, level: int | None) -> dict[str, object]:
@@ -1424,7 +1483,8 @@ class HeyNoteDaemon:
             self._emit_toast(state_lbl)
         else:
             print(f"[Tool:set_system_volume] 失败: {res.get('error')}", flush=True)
-            play_sleep()
+            if not _is_silent_turn():
+                play_sleep()
         return res
 
     def _tool_manage_reminder(
@@ -1757,8 +1817,17 @@ class HeyNoteDaemon:
         )
         if self.agent is not None:
             self.agent.set_registry(new_registry)
+        if self.panel_agent is not None:
+            self.panel_agent.set_registry(new_registry)
         if self.brain is not None:
             self.brain.update_tools(
+                tools_schema=new_registry.openai_schemas(),
+                capabilities_text=new_registry.describe_capabilities(),
+                domain_vocab=self.vocab.domain_vocabulary_str(),
+                personal_memory=self.personal_memory,
+            )
+        if self.panel_brain is not None:
+            self.panel_brain.update_tools(
                 tools_schema=new_registry.openai_schemas(),
                 capabilities_text=new_registry.describe_capabilities(),
                 domain_vocab=self.vocab.domain_vocabulary_str(),
@@ -2342,6 +2411,355 @@ class HeyNoteDaemon:
                 play_sleep()
                 self._set_state_for_turn(turn_id, STATE_IDLE)
 
+    # --- Unified dual-modal (QuickPanel & programmatic) controls ---
+
+    def _maybe_expire_panel_session(self) -> None:
+        if (
+            self._panel_last_active_at > 0
+            and (time.monotonic() - self._panel_last_active_at) > _PANEL_SESSION_IDLE_SEC
+        ):
+            self.clear_panel_session()
+
+    def clear_panel_session(self) -> None:
+        """Reset QuickPanel conversation history and untrusted-web session guards."""
+        self.cancel_panel_turn()
+        if self.panel_brain is not None:
+            self.panel_brain.clear_memory()
+        if self.panel_agent is not None:
+            self.panel_agent.reset_session_guards()
+        self._panel_last_active_at = 0.0
+        self._active_panel_context = None
+
+    def cancel_panel_turn(self) -> None:
+        """Explicitly cancel active QuickPanel generation and stop any on-demand speech."""
+        with self._panel_lock:
+            self._panel_cancel.set()
+            self._panel_turn_id += 1
+        if self._on_demand_panel_speech:
+            self._on_demand_panel_speech = False
+            self._cancel_current_turn()
+            self._set_state(STATE_IDLE)
+
+    def _run_local_intent_text(
+        self,
+        cleaned: str,
+        context_snapshot: ContextSnapshot | None,
+    ) -> tuple[bool, str]:
+        """Execute deterministic zero-LLM local intents in text mode with ZERO TTS/cues."""
+        if context_snapshot is not None and context_snapshot.has_any_context():
+            # Let the planner handle page/selection-aware requests properly.
+            return False, ""
+        intent = match_intent(
+            cleaned,
+            command_table=self.command_table,
+            light_enabled=self.light is not None,
+        )
+        if intent.kind in ("none", "dictate_mode", "quick_note_mode", "quick_note", "type_text", "send_now", "undo_input"):
+            return False, ""
+        if intent.kind == "clear_memory":
+            self.clear_panel_session()
+            return True, "已清空当前文字对话记忆。"
+        if intent.kind == "sleep":
+            return True, "好的，已待机（按 Esc 隐藏窗口）。"
+        if intent.kind == "open_app":
+            ok = execute_open_app(intent.target)
+            return True, f"已打开 {intent.target}。" if ok else f"打开 {intent.target} 失败。"
+        if intent.kind == "open_url":
+            res = execute_open_url(intent.target)
+            label = intent.reply_text or intent.target
+            return True, f"已打开 {label}（{intent.target}）。" if res.get("ok") else f"打开 {label} 失败：{res.get('error', '')}"
+        if intent.kind == "open_folder":
+            res = execute_open_folder(intent.target)
+            label = intent.reply_text or intent.target
+            return True, f"已打开目录 {label}。" if res.get("ok") else f"打开目录 {label} 失败：{res.get('error', '')}"
+        if intent.kind == "get_time":
+            info = self._tool_get_current_time()
+            return True, format_time_speech(info, include_date=(intent.target == "date"))
+        if intent.kind == "set_volume":
+            if intent.target.startswith("set:"):
+                act, lvl = "set", int(intent.target.split(":", 1)[1])
+            else:
+                act, lvl = intent.target, None
+            res = self._tool_set_system_volume(act, lvl)
+            return True, format_volume_speech(res) if res.get("ok") else f"调节音量失败：{res.get('error', '')}"
+        if intent.kind == "light":
+            action, _, value = intent.target.partition(":")
+            args: dict[str, object] = {"action": action}
+            if action == "effect":
+                args["effect"] = value
+            elif value:
+                args["level"] = int(value)
+            res = self.registry.execute("control_light", args)
+            return True, light_status(res)
+        if intent.kind == "list_reminders":
+            res = self._tool_manage_reminder("list")
+            return True, str(res.get("speech", "你现在没有待触发的提醒。"))
+        if intent.kind == "add_reminder":
+            try:
+                payload = json.loads(intent.target)
+            except json.JSONDecodeError:
+                payload = {}
+            title = str(payload.get("title", "")).strip() or "倒计时结束"
+            delay_val = payload.get("delay_minutes")
+            delay_min = float(delay_val) if delay_val is not None else None
+            at_time = str(payload.get("at_time", "")).strip()
+            if at_time and payload.get("tomorrow"):
+                tmr = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+                at_time = f"{tmr} {at_time}"
+            res = self._tool_manage_reminder("add", title, delay_min, at_time, False)
+            return True, str(res.get("speech", "")) if res.get("ok") else f"没能设好提醒：{res.get('error', '')}"
+        return False, ""
+
+    def submit_turn(
+        self,
+        request: TurnRequest,
+        callbacks: TurnCallbacks | None = None,
+        *,
+        sync: bool = False,
+    ) -> int:
+        """Unified dual-modal entry point supporting all 4 (input_mode, output_mode) combos.
+
+        Zero-TTS invariant: when resolved output_mode == 'text', this method NEVER
+        warms up or calls TTS, VoiceCuePlayer, or system sound chimes.
+        """
+        cb = callbacks or TurnCallbacks()
+        cleaned = (request.text or "").strip()
+        output_mode = resolve_default_output_mode(
+            request.invocation_source, request.output_mode
+        )
+        if not cleaned:
+            if cb.on_complete is not None:
+                cb.on_complete("", False)
+            return 0
+
+        if output_mode == "voice":
+            # Delegate to standard voice path (supports text -> voice & voice -> voice).
+            turn_id = self._begin_thinking_turn("panel_voice")
+            def _voice_runner() -> None:
+                self._warmup_connections()
+                self._handle_text_utterance(cleaned, turn_id, stt_ms=0)
+                if cb.on_complete is not None:
+                    cb.on_complete("", False)
+            if sync:
+                _voice_runner()
+            else:
+                threading.Thread(target=_voice_runner, daemon=True).start()
+            return turn_id
+
+        # Text output mode: strictly zero TTS, zero cues, zero WS prewarm.
+        self._maybe_expire_panel_session()
+        with self._panel_lock:
+            self._panel_cancel.set()
+            self._panel_turn_id += 1
+            turn_id = self._panel_turn_id
+            cancel = threading.Event()
+            self._panel_cancel = cancel
+            self._panel_last_active_at = time.monotonic()
+
+        def _text_runner() -> None:
+            prev_silent = getattr(_turn_audio_ctx, "silent", False)
+            prev_ctx = getattr(_turn_audio_ctx, "panel_context", None)
+            _turn_audio_ctx.silent = True
+            _turn_audio_ctx.panel_context = request.context_snapshot
+            self._active_panel_context = request.context_snapshot
+            try:
+                if cancel.is_set():
+                    if cb.on_complete is not None:
+                        cb.on_complete("", True)
+                    return
+
+                has_pending = (
+                    self.panel_agent is not None
+                    and self.panel_agent.has_pending_confirmation()
+                )
+                if not has_pending:
+                    handled, reply_text = self._run_local_intent_text(
+                        cleaned, request.context_snapshot
+                    )
+                    if handled:
+                        if self.panel_brain is not None:
+                            self.panel_brain.append_user_message(cleaned)
+                            self.panel_brain.append_assistant_text(reply_text)
+                        if cb.on_delta is not None and reply_text:
+                            cb.on_delta(reply_text)
+                        if cb.on_complete is not None:
+                            cb.on_complete(reply_text, False)
+                        return
+
+                if self.panel_agent is None or self.panel_brain is None:
+                    err = "未配置 DEEPSEEK_API_KEY，当前仅支持本地快指令。"
+                    if cb.on_error is not None:
+                        cb.on_error(err)
+                    elif cb.on_delta is not None:
+                        cb.on_delta(err)
+                    if cb.on_complete is not None:
+                        cb.on_complete(err, False)
+                    return
+
+                if cb.on_status is not None:
+                    cb.on_status("思考中…")
+
+                def _deliver_text(stream, _unused) -> tuple[str, bool]:
+                    parts: list[str] = []
+                    for piece in stream:
+                        if cancel.is_set():
+                            return "".join(parts), True
+                        parts.append(piece)
+                        if cb.on_delta is not None:
+                            cb.on_delta(piece)
+                    return "".join(parts), False
+
+                def _tool_cb(name: str, result: dict[str, object]) -> None:
+                    if cancel.is_set():
+                        return
+                    if result.get("needs_confirmation") is True and cb.on_confirmation_needed is not None:
+                        msg = str(result.get("message") or f"请确认是否执行工具：{name}")
+                        cb.on_confirmation_needed(name, msg)
+                    if cb.on_tool_event is not None:
+                        cb.on_tool_event(name, result)
+                    if cb.on_status is not None:
+                        labels = {
+                            "read_selection": "已读取选区",
+                            "get_active_page_context": "已获取当前网页地址",
+                            "save_note": "已保存到笔记",
+                            "modify_last_note": "已更新笔记",
+                            "archive_webpage": "已归档网页" if result.get("ok") else "网页归档失败",
+                            "mcp_awr_read_url": "已提取网页正文" if result.get("ok") else "网页提取失败",
+                        }
+                        if name in labels:
+                            cb.on_status(labels[name])
+
+                ctx_note = (
+                    request.context_snapshot.to_system_context_note()
+                    if request.context_snapshot is not None
+                    else ""
+                )
+                outcome = self.panel_agent.handle_turn(
+                    user_text=cleaned,
+                    cancel_event=cancel,
+                    chunk_mode="raw",
+                    speak_stream_fn=_deliver_text,
+                    on_tool_event=_tool_cb,
+                    output_mode="text",
+                    context_note=ctx_note,
+                    force_deep_thinking=request.deep_thinking,
+                )
+                self._panel_last_active_at = time.monotonic()
+                if cb.on_complete is not None:
+                    cb.on_complete(outcome.spoken_text, outcome.interrupted)
+            except Exception as exc:
+                err_msg = f"处理失败：{exc}"
+                if cb.on_error is not None:
+                    cb.on_error(err_msg)
+                if cb.on_complete is not None:
+                    cb.on_complete(err_msg, False)
+            finally:
+                _turn_audio_ctx.silent = prev_silent
+                _turn_audio_ctx.panel_context = prev_ctx
+
+        if sync:
+            _text_runner()
+        else:
+            threading.Thread(target=_text_runner, daemon=True).start()
+        return turn_id
+
+    def speak_text_on_demand(
+        self,
+        text: str,
+        on_done: Callable[[], None] | None = None,
+    ) -> None:
+        """Read panel response aloud ONLY when explicitly requested by the user."""
+        cleaned = (text or "").strip()
+        if not cleaned or self.tts is None:
+            if on_done is not None:
+                on_done()
+            return
+        if self._on_demand_panel_speech:
+            self._on_demand_panel_speech = False
+            self._cancel_current_turn()
+        turn_id = self._next_turn_id()
+        if turn_id is None:
+            if on_done is not None:
+                on_done()
+            return
+        self._on_demand_panel_speech = True
+
+        def _speak_worker() -> None:
+            try:
+                cancel = self._cancel_for_turn(turn_id)
+                if not self._set_state_for_turn(turn_id, STATE_SPEAKING, "正在朗读…"):
+                    return
+                out_io = self._output_audio_io(turn_id, local_only=True)
+                self.tts.speak_stream([cleaned], cancel, audio_io=out_io)
+            finally:
+                if self._turn_id == turn_id:
+                    self._on_demand_panel_speech = False
+                    self._set_state_for_turn(turn_id, STATE_IDLE)
+                if on_done is not None:
+                    try:
+                        on_done()
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_speak_worker, daemon=True).start()
+
+    def stop_on_demand_speech(self) -> None:
+        if self._on_demand_panel_speech:
+            self._on_demand_panel_speech = False
+            self._cancel_current_turn()
+            self._set_state(STATE_IDLE)
+
+    def start_panel_voice_input(
+        self,
+        on_transcript: Callable[[str], None] | None = None,
+        on_status: Callable[[str], None] | None = None,
+        on_done: Callable[[], None] | None = None,
+    ) -> None:
+        """Capture one utterance exclusively for QuickPanel without wake word or TTS."""
+        self.stop_on_demand_speech()
+        self._panel_voice_stop.clear()
+        self._panel_voice_callbacks = (on_transcript, on_status, on_done)
+        self.wake.reset()
+        self.idle_vad.reset()
+        self.vad.reset()
+        self._drain_audio_queue()
+        self._set_state(STATE_PANEL_LISTENING, "文字窗语音输入中…")
+        if on_status is not None:
+            on_status("正在听你说…（说完自动填入输入框）")
+
+    def stop_panel_voice_input(self) -> None:
+        if self._get_state() == STATE_PANEL_LISTENING:
+            self._panel_voice_stop.set()
+
+    def _finish_panel_voice_utterance(self, audio: np.ndarray | None) -> None:
+        on_transcript, on_status, on_done = self._panel_voice_callbacks
+        self._panel_voice_callbacks = (None, None, None)
+        try:
+            if audio is not None and audio.size >= 1600:
+                if on_status is not None:
+                    on_status("正在识别语音…")
+                text, _stt_ms = self.stt.transcribe(audio, self.settings.sample_rate)
+                cleaned = strip_wake_prefix(text).strip()
+                if cleaned and on_transcript is not None:
+                    on_transcript(cleaned)
+                elif on_status is not None:
+                    on_status("未识别到有效语音")
+            elif on_status is not None:
+                on_status("未检测到语音")
+        except Exception as exc:
+            if on_status is not None:
+                on_status(f"语音识别失败：{exc}")
+        finally:
+            self.wake.reset()
+            self.idle_vad.reset()
+            if self._get_state() == STATE_PANEL_LISTENING:
+                self._set_state(STATE_IDLE)
+            if on_done is not None:
+                try:
+                    on_done()
+                except Exception:
+                    pass
+
     # --- Public controls for Menu Bar UI ---
 
     def set_muted(self, muted: bool) -> None:
@@ -2821,6 +3239,34 @@ class HeyNoteDaemon:
                             self.wake.reset()
                             self.idle_vad.reset()
                             self._set_state(STATE_IDLE)
+                    elif state == STATE_PANEL_LISTENING:
+                        # Exclusive capture for QuickPanel voice input: KWS & idle_vad paused, zero cues/TTS.
+                        if self._panel_voice_stop.is_set():
+                            self._panel_voice_stop.clear()
+                            utterance = self.vad.flush()
+                            self._set_state(STATE_IDLE)
+                            threading.Thread(
+                                target=self._finish_panel_voice_utterance,
+                                args=(utterance,),
+                                daemon=True,
+                            ).start()
+                            consecutive_loop_errors = 0
+                            continue
+                        status, utterance = self.vad.accept_chunk(chunk, initial_timeout=10.0)
+                        if status == "utterance" and utterance is not None:
+                            self._set_state(STATE_IDLE)
+                            threading.Thread(
+                                target=self._finish_panel_voice_utterance,
+                                args=(utterance,),
+                                daemon=True,
+                            ).start()
+                        elif status == "timeout":
+                            self._set_state(STATE_IDLE)
+                            threading.Thread(
+                                target=self._finish_panel_voice_utterance,
+                                args=(None,),
+                                daemon=True,
+                            ).start()
                     elif state == STATE_THINKING:
                         hit = self.wake.accept_chunk(chunk)
                         if hit:
@@ -2856,6 +3302,8 @@ class HeyNoteDaemon:
                 self.audio_io.close()
             if self.brain is not None:
                 self.brain.close()
+            if self.panel_brain is not None:
+                self.panel_brain.close()
             if self.tts is not None:
                 self.tts.close()
             if self.device_gateway is not None:

@@ -78,6 +78,11 @@ def _clean_for_speech(text: str) -> str:
     return cleaned
 
 
+def _clean_for_text(text: str) -> str:
+    """Remove accidental [[...]] pseudo-tags while preserving Markdown and newlines."""
+    return _PSEUDO_TAG_RE.sub("", text)
+
+
 @dataclass
 class ToolCall:
     id: str
@@ -139,12 +144,24 @@ class DeepSeekBrain:
     def clear_memory(self) -> None:
         self._history.clear()
 
-    def compact_tool_history(self, max_text_chars: int = 360) -> int:
-        """Fold bulky tool payload text in history after a turn finishes while keeping provenance."""
+    def compact_tool_history(
+        self,
+        max_text_chars: int = 360,
+        keep_recent_tool_msgs: int = 2,
+        max_content_chars: int = 1600,
+    ) -> int:
+        """Fold bulky tool payload text/content in older history while preserving recent follow-ups."""
+        tool_indices = [
+            idx for idx, msg in enumerate(self._history) if msg.get("role") == "tool"
+        ]
+        if keep_recent_tool_msgs > 0:
+            compactable = set(tool_indices[:-keep_recent_tool_msgs])
+        else:
+            compactable = set(tool_indices)
+
         compacted = 0
-        for msg in self._history:
-            if msg.get("role") != "tool":
-                continue
+        for idx in sorted(compactable):
+            msg = self._history[idx]
             raw = msg.get("content")
             if not isinstance(raw, str) or len(raw) <= max_text_chars:
                 continue
@@ -158,9 +175,24 @@ class DeepSeekBrain:
             text_val = data.get("text")
             if isinstance(text_val, str) and len(text_val) > max_text_chars:
                 data["total_chars"] = len(text_val)
-                data["text_preview"] = text_val[:160] + "…"
+                data["text_preview"] = text_val[:240] + "…"
                 del data["text"]
                 changed = True
+            content_val = data.get("content")
+            if isinstance(content_val, str) and len(content_val) > max_content_chars:
+                data["content_total_chars"] = len(content_val)
+                data["content_preview"] = content_val[:240] + "…"
+                del data["content"]
+                changed = True
+            elif isinstance(content_val, dict):
+                body_val = content_val.get("body")
+                if isinstance(body_val, str) and len(body_val) > max_content_chars:
+                    content_val = dict(content_val)
+                    content_val["body_total_chars"] = len(body_val)
+                    content_val["body_preview"] = body_val[:240] + "…"
+                    del content_val["body"]
+                    data["content"] = content_val
+                    changed = True
             if changed:
                 data["compacted"] = True
                 msg["content"] = json.dumps(data, ensure_ascii=False)
@@ -259,6 +291,7 @@ class DeepSeekBrain:
         extra_system_note: str = "",
         tool_choice: str | None = None,
         enable_thinking: bool = False,
+        max_tokens: int | None = None,
     ) -> Iterator[str]:
         """Stream from current self._history with native tool calling support.
 
@@ -276,11 +309,14 @@ class DeepSeekBrain:
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
         }
+        resolved_max_tokens = (
+            max_tokens if max_tokens is not None else (1500 if enable_thinking else 300)
+        )
         payload: dict[str, Any] = {
             "model": self._model,
             "messages": messages,
             "stream": True,
-            "max_tokens": 1500 if enable_thinking else 300,
+            "max_tokens": resolved_max_tokens,
         }
         if enable_thinking:
             payload["thinking"] = {"type": "enabled"}
@@ -365,6 +401,14 @@ class DeepSeekBrain:
                 if buf.lstrip().startswith("[") and "]]" not in buf and len(buf) < 48:
                     continue
 
+                if chunk_mode == "raw":
+                    piece = _clean_for_text(buf)
+                    buf = ""
+                    if piece:
+                        emitted_first = True
+                        yield piece
+                    continue
+
                 while buf:
                     if chunk_mode == "ws":
                         m = _WS_PUNCT_RE.search(buf)
@@ -420,11 +464,15 @@ class DeepSeekBrain:
                         break
 
         if not has_tool_calls and not cancel_event.is_set():
-            tail = _clean_for_speech(buf)
+            tail = _clean_for_text(buf) if chunk_mode == "raw" else _clean_for_speech(buf)
             if tail:
                 yield tail
 
-        turn_state.full_text = _clean_for_speech("".join(full_parts))
+        turn_state.full_text = (
+            _clean_for_text("".join(full_parts)).strip()
+            if chunk_mode == "raw"
+            else _clean_for_speech("".join(full_parts))
+        )
         if has_tool_calls:
             turn_state.tool_calls = [
                 tc_map[k] for k in sorted(tc_map.keys()) if tc_map[k].name
