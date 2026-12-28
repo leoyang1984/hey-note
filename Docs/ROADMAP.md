@@ -158,6 +158,7 @@
 - **状态**：**已完成**——已实现 `src/hey_note/memory.py`（默认读取根目录 gitignored `memory.md`，提供 `memory.example.md` 模板，`1200` 字符上限保护，支持 `MEMORY_PATH` 环境变量与菜单栏编辑/一键热重载）。
 
 ### 4.3 大脑按需切换（快问 vs 深度想）
+- **状态**：**已完成**——日常默认 `deepseek-flash` 关思考极速模式；检测到「认真想想 / 仔细分析 / 深度思考」等触发词时，仅该轮临时开启思考模式并同步播报本地缓存 `working` 过渡音，答完自动恢复极速模式。
 
 ---
 
@@ -169,22 +170,46 @@
 - [x] 原生 macOS `QuickPanel`（`src/hey_note/quick_panel.py`）：全局快捷键 `⌥ K`（`PANEL_HOTKEY` 可配，原 `⌥ Space` / `⌥ D` 保持不变）、可移除上下文 Chip、Accessory App Edit 快捷键、IME `hasMarkedText()` 保护、`Esc` 隐藏并恢复原应用焦点、`⌘.` 取消、`⌘M` 互斥语音填入输入框、`⌘S` 保存、`⌘⇧C` 复制、按需朗读（禁用自动追问与插话）
 - [x] `StdioMCPClient` 加固与 AWR MCP 接入：`stderr` 守护线程排空防死锁、超时/输出上限可配、崩溃单次重建、`scutil --proxy` 代理透传、`shape_awr_tool_result` 质量门禁与错误透传、会话级 `untrusted_content` 写工具硬护栏
 - [x] W2K `archive_webpage` 确定性归档工具：强制 `W2K_OUTPUT_DIR` 与 `/Volumes` 挂载校验、区分新建/去重/失败并返回绝对路径、与 `save_note` 自动建立 `[[wikilink]]` 双链引用
-- **状态**：**已完成**——日常默认 `deepseek-flash` 关思考极速模式；检测到「认真想想 / 仔细分析 / 深度思考」等触发词时，仅该轮临时开启思考模式并同步播报本地缓存 `working` 过渡音，答完自动恢复极速模式。
 
 ---
 
-## Phase 5：独立分发与 `.dmg` 安装包（产品化交付）
+## 语音 AI 架构符合性审计跟进与 ASR 路线（2026-12-28）
+
+### P0 可靠性与打断修复（已完成，`feature/dual-modal-agent`）
+- [x] 音频主循环异常自愈与指数退避重启（消除连续报错退出导致的僵尸菜单栏图标）
+- [x] 断网 / DeepSeek 超时与 API 错误的离线本地语音（`say`）+ HUD/Toast 兜底反馈（零云端 TTS 二次阻塞）
+- [x] 插话打断保留已播半句 `[被打断]` 上下文记忆（含 `DeepSeekBrain` 锁与乱序插回保护）及播报期插话保留 `pending_confirmation` 确认态
+
+### P1 交互体验待办
+- [ ] 智能语义判停线上化（优先低成本复用仓库已有 `turn_pause.py` / `semantic_pause.py` 动态延长停顿，缓解 0.6s 思考截断）
+- [ ] 一口气连说（`"你好露西 + 指令"`）与 `⌥ Space` 提示音期间防吞前半句
+- [ ] `THINKING` / 过渡音打断完善 & 文字窗按需朗读剥离 Markdown
+- [ ] `open_app` 历史写回、听写休眠词防误吞、语音模式工具结果适度保留
+
+### P2 工程基建待办
+- [ ] 可观测性补全（`vad_speech_start`、`model_end`、`audio_recovery`、`panel_turn`）
+- [ ] 动态模型路由与断网快速断路器
+- [ ] 音频稳定性（`preroll` 返回值处理、AEC 临时降级后探测恢复、零电平静音麦检测）
+
+### TinyASR 可插拔引擎评估（暂不接入，记入路线图）
+- **价值**：纯 Rust 轻量（`zh.tzf.gz` 37.2 MB / ~46 MB RAM）、原生流式 `partial` + 神经 End-of-Turn `eou` 概率判停 + `beam=4` 二次精修 `commit` + BPE `set_context` 词表偏置。
+- **暂缓与约束**：① `ONE LANGUAGE PER RECOGNITION` 单语限制（无 `zh-en` 双语包），高频中英混说技术词准确率未经真人样本实测；② `GPL-3.0-or-later` 与本项目 `PolyForm Noncommercial 1.0.0` 协议不兼容，未来若接入仅能作为用户本地自装的外部独立子进程/插件，不得静态链接或随包分发。
+- **后续触发**：完成 P0/P1 后，在独立环境用真人中英混说样本与 `SenseVoice` 对比准确率、首字延迟、`eou` 误判率与内存/CPU，再决定是否作为可选外置引擎并存接入。
+
+---
+
+## Phase 6：独立分发与 `.dmg` 安装包（产品化交付）
 
 目标：让没有 Python / `uv` / 终端背景的用户也能拖进 `/Applications` 开箱即用，并为后续正式对外发布或商业授权做好准备。
 
-### 5.1 自包含便携包、数据目录解耦与首次引导（阶段 1 · 可免开发者账号内测）
+### 6.1 自包含便携包、数据目录解耦与首次引导（阶段 1 · 可免开发者账号内测）
 - **独立运行时封装**：内置便携版 arm64 `python-build-standalone` + `site-packages`（约 89 MB）+ `src/hey_note` + `HeyNoteAudioBridge` 到 `HeyNote.app/Contents/Resources/`，Swift 启动器改为基于 `Bundle.main` 相对路径加载（彻底去除本机路径与开发机 Python 依赖）。
 - **用户数据与 App 包分离**：运行在 `/Applications/HeyNote.app`（只读）时，将 `.env`、`memory.md`、`commands.yaml`、`reminders.json`、`vocabulary.json`、`custom_tools.json`、`models/`、`voice_cache/` 统一落盘到 `~/Library/Application Support/HeyNote/`（保留仓库开发模式覆盖开关）。
 - **首次启动引导 / 设置窗口**：极简原生窗口（填写 DeepSeek / 豆包 API Key、带进度条一键下载约 266 MB 本地模型、引导授予「麦克风」与「辅助功能」权限）。
 - **一键打包脚本（`scripts/build_dmg.py`）**：使用 `hdiutil` 生成拖拽安装 `.dmg`——在线按需下模型版约 **50–70 MB**（推荐），可选离线全内置模型版约 **280–310 MB**。
 - **阶段验收**：在一台未安装 Python / `uv` / Homebrew 的 Apple Silicon Mac 上拖拽安装后，完成首次引导、唤醒、快路由、云端对话与硬件 AEC 插话。
 
-### 5.2 Apple Developer ID 签名、公证与自动更新（阶段 2 · 正式公开 / 商业交付）
+### 6.2 Apple Developer ID 签名、公证与自动更新（阶段 2 · 正式公开 / 商业交付）
 - **Developer ID 签名 + Hardened Runtime**：使用 Apple Developer ID 证书（`$99/年`）统一签发 `HeyNote.app` 与内嵌 `HeyNoteAudioBridge` / Python 动态库，保证同证书跨版本升级**不丢失 macOS 辅助功能权限**。
 - **官方公证（Notarization）**：接入 `xcrun notarytool` 提交公证并 `stapler staple`，消除 Gatekeeper「无法验证开发者 / 已损坏」拦截。
 - **可选自动更新**：后续视发布节奏接入 Sparkle 等轻量自动更新机制。
@@ -205,8 +230,13 @@ Phase 1–4 主线里程碑已全部完成，后续聚焦按需扩展、稳定�
 - [x] `E 第一步：候选停顿语义建议与标注回放`（仅离线）
 - [ ] `E 真人语料与分模式评估 / G 推测式预处理`
 - [x] `4.1 工具白名单 / MCP` / `4.2 memory.md` / `4.3 按需深度思考`
+- [x] `5 双模态交互扩展与 AWR / W2K 工具集成`（开发分支 `feature/dual-modal-agent`）
+- [x] `架构审计 P0 修复`：音频主循环异常自愈、断网/超时离线兜底播报、插话保留 `[被打断]` 上下文与 `pending_confirmation` 确认态（开发分支）
+- [ ] **架构审计 P1**：语义判停线上化（复用 `turn_pause.py` / `semantic_pause.py`）、一口气连说防吞前半句、`THINKING` / 文字窗朗读打断与 Markdown 清洗、`open_app` 历史写回与听写休眠词防误吞
+- [ ] **架构审计 P2**：可观测性补全、动态模型路由与断网断路器、AEC 恢复与静音麦检测
+- [ ] **TinyASR 独立实测评估**：真人中英混说样本 + `eou` 语义判停 vs `SenseVoice` 对比（遵循 GPL-3.0 外置子进程边界）
 - [ ] **生态扩展（基于现有 `custom_tools.json` / MCP）**：按需接入提醒事项、日历、邮件草稿、天气、搜索等工具
 - [ ] **可选增强**：终端应用强制确认发送（复用 `is_terminal_app()`）、屏幕截图多模态视觉提问
 - [ ] **稳定性维护**：继续观察模型首段延迟、豆包 WebSocket 握手超时和 HTTP 回退
-- [ ] **`5.1 自包含便携包与 .dmg 内测版`**：内置 Python 运行时 + `Application Support` 数据目录解耦 + 首次引导设置窗 + `scripts/build_dmg.py`
-- [ ] **`5.2 Apple Developer ID 签名与公证`**：正式公开发布 / 商业授权前接入 Developer ID 签名、`notarytool` 公证及可选自动更新
+- [ ] **`6.1 自包含便携包与 .dmg 内测版`**：内置 Python 运行时 + `Application Support` 数据目录解耦 + 首次引导设置窗 + `scripts/build_dmg.py`
+- [ ] **`6.2 Apple Developer ID 签名与公证`**：正式公开发布 / 商业授权前接入 Developer ID 签名、`notarytool` 公证及可选自动更新

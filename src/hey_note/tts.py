@@ -22,6 +22,40 @@ from .audio_bridge import BaseAudioIO
 from .performance import bound, playback, play_event
 
 
+def speak_offline_say(text: str, cancel_event: threading.Event | None = None) -> bool:
+    """Speak a short notice via macOS offline ``say`` without network dependency.
+
+    Returns True if interrupted by ``cancel_event``, False otherwise.
+    """
+    ev = cancel_event if cancel_event is not None else threading.Event()
+    if ev.is_set():
+        return True
+    cleaned = (text or "").strip()
+    if not cleaned or sys.platform != "darwin":
+        return False
+    try:
+        proc = subprocess.Popen(
+            ["say", "-v", "Tingting", cleaned],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return False
+    try:
+        while proc.poll() is None:
+            if ev.wait(0.05):
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                return True
+        return False
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
 class DoubaoBidiWebSocketSession:
     """Connects to Doubao Seed-TTS 3.0 Bidirectional WebSocket in parallel with LLM startup."""
 
@@ -196,28 +230,7 @@ class DoubaoStreamingTTS:
         )
 
     def _fallback_say(self, text: str, cancel_event: threading.Event) -> bool:
-        if cancel_event.is_set():
-            return True
-        if sys.platform != "darwin":
-            return False
-        proc = subprocess.Popen(
-            ["say", "-v", "Tingting", text],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        try:
-            while proc.poll() is None:
-                if cancel_event.wait(0.05):
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=0.5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                    return True
-            return False
-        finally:
-            if proc.poll() is None:
-                proc.kill()
+        return speak_offline_say(text, cancel_event)
 
     @playback("ws")
     def speak_chunks_ws(

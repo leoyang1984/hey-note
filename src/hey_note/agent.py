@@ -266,8 +266,13 @@ class ConversationEngine:
             return join_speech_chunks(parts), False
 
         def _remember_reply(text: str, interrupted: bool = False) -> None:
-            if not cancel_event.is_set():
-                self._brain.append_assistant_text(text, interrupted=interrupted)
+            cleaned = (text or "").strip()
+            if not cleaned:
+                return
+            if interrupted:
+                self._brain.append_assistant_text(cleaned, interrupted=True)
+            elif not cancel_event.is_set():
+                self._brain.append_assistant_text(cleaned, interrupted=False)
 
         # Handle active voice confirmation gate before starting a fresh planning loop
         with self._confirm_lock:
@@ -279,7 +284,7 @@ class ConversationEngine:
             if decision == "cancel":
                 msg = "好的，已经取消，没有执行。"
                 spoken, interrupted = _deliver_stream(iter([msg]))
-                outcome.spoken_text = spoken or msg
+                outcome.spoken_text = spoken if interrupted else (spoken or msg)
                 outcome.interrupted = interrupted
                 _remember_reply(outcome.spoken_text, interrupted=interrupted)
                 outcome.total_ms = int((time.perf_counter() - turn_t0) * 1000)
@@ -513,7 +518,7 @@ class ConversationEngine:
                             _remember_reply(prompt_text, interrupted=interrupted)
                             break
                     spoken, interrupted = _deliver_stream(iter([prompt_text]))
-                    outcome.spoken_text = spoken or prompt_text
+                    outcome.spoken_text = spoken if interrupted else (spoken or prompt_text)
                     outcome.interrupted = interrupted
                     _remember_reply(outcome.spoken_text, interrupted=interrupted)
                     break
@@ -528,7 +533,7 @@ class ConversationEngine:
                             from .home_assistant import light_status
                             msg = light_status(res)
                             spoken, interrupted = _deliver_stream(iter([msg]))
-                            outcome.spoken_text = spoken or msg
+                            outcome.spoken_text = spoken if interrupted else (spoken or msg)
                             outcome.interrupted = interrupted
                             _remember_reply(outcome.spoken_text, interrupted=interrupted)
                             break
@@ -554,20 +559,22 @@ class ConversationEngine:
                             msg = f"已收藏完整网页到知识库：`{fp}`"
                         if is_text_mode:
                             spoken, interrupted = _deliver_stream(iter([msg]))
-                            outcome.spoken_text = spoken or msg
+                            outcome.spoken_text = spoken if interrupted else (spoken or msg)
                             outcome.interrupted = interrupted
                             _remember_reply(outcome.spoken_text, interrupted=interrupted)
                             break
+                        played, interrupted = (False, False)
                         if play_cue_fn is not None:
-                            play_cue_fn("note_saved")
-                        _remember_reply(msg.replace("`", ""))
+                            played, interrupted = play_cue_fn("note_saved")
+                        if played or not cancel_event.is_set():
+                            _remember_reply(msg.replace("`", ""), interrupted=interrupted)
                         break
                     if tc.name == "save_note":
                         if is_text_mode:
                             saved_path = str(res.get("path") or res.get("file") or "")
                             confirm = f"已保存到笔记：`{saved_path}`" if saved_path else "已保存到今天的笔记。"
                             spoken, interrupted = _deliver_stream(iter([confirm]))
-                            outcome.spoken_text = spoken or confirm
+                            outcome.spoken_text = spoken if interrupted else (spoken or confirm)
                             outcome.interrupted = interrupted
                             _remember_reply(outcome.spoken_text, interrupted=interrupted)
                             break
@@ -589,63 +596,71 @@ class ConversationEngine:
                         msg = f"已为你打开 {app_name}。"
                         if is_text_mode:
                             spoken, interrupted = _deliver_stream(iter([msg]))
-                            outcome.spoken_text = spoken or msg
+                            outcome.spoken_text = spoken if interrupted else (spoken or msg)
                             outcome.interrupted = interrupted
                             _remember_reply(outcome.spoken_text, interrupted=interrupted)
                             break
+                        played, interrupted = (False, False)
                         if play_cue_fn is not None:
-                            play_cue_fn("app_opened")
-                        _remember_reply(msg)
+                            played, interrupted = play_cue_fn("app_opened")
+                        if played or not cancel_event.is_set():
+                            _remember_reply(msg, interrupted=interrupted)
                         break
                     if tc.name == "open_url":
                         msg = f"已为你打开网页：{res.get('url', '')}" if is_text_mode else "已为你打开网页。"
                         if is_text_mode:
                             spoken, interrupted = _deliver_stream(iter([msg]))
-                            outcome.spoken_text = spoken or msg
+                            outcome.spoken_text = spoken if interrupted else (spoken or msg)
                             outcome.interrupted = interrupted
                             _remember_reply(outcome.spoken_text, interrupted=interrupted)
                             break
+                        played, interrupted = (False, False)
                         if play_cue_fn is not None:
-                            play_cue_fn("app_opened")
-                        _remember_reply(msg)
+                            played, interrupted = play_cue_fn("app_opened")
+                        if played or not cancel_event.is_set():
+                            _remember_reply(msg, interrupted=interrupted)
                         break
                     if tc.name == "type_text":
                         sent = bool(res.get("sent"))
                         msg = "已经输入并发送了。" if sent else "已经输好了。"
                         if is_text_mode:
                             spoken, interrupted = _deliver_stream(iter([msg]))
-                            outcome.spoken_text = spoken or msg
+                            outcome.spoken_text = spoken if interrupted else (spoken or msg)
                             outcome.interrupted = interrupted
                             _remember_reply(outcome.spoken_text, interrupted=interrupted)
                             break
+                        played, interrupted = (False, False)
                         if play_cue_fn is not None:
-                            play_cue_fn("dictate_sent" if sent else "dictate_done")
-                        _remember_reply(msg)
+                            played, interrupted = play_cue_fn("dictate_sent" if sent else "dictate_done")
+                        if played or not cancel_event.is_set():
+                            _remember_reply(msg, interrupted=interrupted)
                         break
                     if tc.name == "press_send":
                         msg = "已经输入并发送了。"
                         if is_text_mode:
                             spoken, interrupted = _deliver_stream(iter([msg]))
-                            outcome.spoken_text = spoken or msg
+                            outcome.spoken_text = spoken if interrupted else (spoken or msg)
                             outcome.interrupted = interrupted
                             _remember_reply(outcome.spoken_text, interrupted=interrupted)
                             break
+                        played, interrupted = (False, False)
                         if play_cue_fn is not None:
-                            play_cue_fn("dictate_sent")
-                        _remember_reply(msg)
+                            played, interrupted = play_cue_fn("dictate_sent")
+                        if played or not cancel_event.is_set():
+                            _remember_reply(msg, interrupted=interrupted)
                         break
                     if tc.name == "get_current_time":
                         include_date = any(w in user_text for w in ("几号", "几日", "几月", "日期"))
                         reply = format_time_speech(res, include_date=include_date)
                         spoken, interrupted = _deliver_stream(iter([reply]))
-                        outcome.spoken_text = spoken or reply
+                        outcome.spoken_text = spoken if interrupted else (spoken or reply)
                         outcome.interrupted = interrupted
                         _remember_reply(outcome.spoken_text, interrupted=interrupted)
                         break
                     if tc.name == "set_system_volume":
                         reply = format_volume_speech(res)
                         spoken, interrupted = _deliver_stream(iter([reply]))
-                        outcome.spoken_text = spoken or reply
+                        outcome.spoken_text = spoken if interrupted else (spoken or reply)
                         outcome.interrupted = interrupted
                         _remember_reply(outcome.spoken_text, interrupted=interrupted)
                         break

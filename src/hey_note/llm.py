@@ -124,6 +124,7 @@ class DeepSeekBrain:
             personal_memory=personal_memory,
         )
         self._history: list[dict[str, Any]] = []
+        self._history_lock = threading.RLock()
         self._client = httpx.Client(
             timeout=httpx.Timeout(connect=10.0, read=45.0, write=10.0, pool=10.0),
             trust_env=False,
@@ -142,7 +143,8 @@ class DeepSeekBrain:
             pass
 
     def clear_memory(self) -> None:
-        self._history.clear()
+        with self._history_lock:
+            self._history.clear()
 
     def compact_tool_history(
         self,
@@ -151,53 +153,54 @@ class DeepSeekBrain:
         max_content_chars: int = 1600,
     ) -> int:
         """Fold bulky tool payload text/content in older history while preserving recent follow-ups."""
-        tool_indices = [
-            idx for idx, msg in enumerate(self._history) if msg.get("role") == "tool"
-        ]
-        if keep_recent_tool_msgs > 0:
-            compactable = set(tool_indices[:-keep_recent_tool_msgs])
-        else:
-            compactable = set(tool_indices)
+        with self._history_lock:
+            tool_indices = [
+                idx for idx, msg in enumerate(self._history) if msg.get("role") == "tool"
+            ]
+            if keep_recent_tool_msgs > 0:
+                compactable = set(tool_indices[:-keep_recent_tool_msgs])
+            else:
+                compactable = set(tool_indices)
 
-        compacted = 0
-        for idx in sorted(compactable):
-            msg = self._history[idx]
-            raw = msg.get("content")
-            if not isinstance(raw, str) or len(raw) <= max_text_chars:
-                continue
-            try:
-                data = json.loads(raw)
-            except (TypeError, json.JSONDecodeError):
-                continue
-            if not isinstance(data, dict) or data.get("compacted") is True:
-                continue
-            changed = False
-            text_val = data.get("text")
-            if isinstance(text_val, str) and len(text_val) > max_text_chars:
-                data["total_chars"] = len(text_val)
-                data["text_preview"] = text_val[:240] + "…"
-                del data["text"]
-                changed = True
-            content_val = data.get("content")
-            if isinstance(content_val, str) and len(content_val) > max_content_chars:
-                data["content_total_chars"] = len(content_val)
-                data["content_preview"] = content_val[:240] + "…"
-                del data["content"]
-                changed = True
-            elif isinstance(content_val, dict):
-                body_val = content_val.get("body")
-                if isinstance(body_val, str) and len(body_val) > max_content_chars:
-                    content_val = dict(content_val)
-                    content_val["body_total_chars"] = len(body_val)
-                    content_val["body_preview"] = body_val[:240] + "…"
-                    del content_val["body"]
-                    data["content"] = content_val
+            compacted = 0
+            for idx in sorted(compactable):
+                msg = self._history[idx]
+                raw = msg.get("content")
+                if not isinstance(raw, str) or len(raw) <= max_text_chars:
+                    continue
+                try:
+                    data = json.loads(raw)
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(data, dict) or data.get("compacted") is True:
+                    continue
+                changed = False
+                text_val = data.get("text")
+                if isinstance(text_val, str) and len(text_val) > max_text_chars:
+                    data["total_chars"] = len(text_val)
+                    data["text_preview"] = text_val[:240] + "…"
+                    del data["text"]
                     changed = True
-            if changed:
-                data["compacted"] = True
-                msg["content"] = json.dumps(data, ensure_ascii=False)
-                compacted += 1
-        return compacted
+                content_val = data.get("content")
+                if isinstance(content_val, str) and len(content_val) > max_content_chars:
+                    data["content_total_chars"] = len(content_val)
+                    data["content_preview"] = content_val[:240] + "…"
+                    del data["content"]
+                    changed = True
+                elif isinstance(content_val, dict):
+                    body_val = content_val.get("body")
+                    if isinstance(body_val, str) and len(body_val) > max_content_chars:
+                        content_val = dict(content_val)
+                        content_val["body_total_chars"] = len(body_val)
+                        content_val["body_preview"] = body_val[:240] + "…"
+                        del content_val["body"]
+                        data["content"] = content_val
+                        changed = True
+                if changed:
+                    data["compacted"] = True
+                    msg["content"] = json.dumps(data, ensure_ascii=False)
+                    compacted += 1
+            return compacted
 
     def update_tools(
         self,
@@ -228,49 +231,67 @@ class DeepSeekBrain:
         cleaned = content.strip()
         if not cleaned:
             return
-        self._history.append({"role": "user", "content": cleaned})
-        self._trim_history()
+        with self._history_lock:
+            self._history.append({"role": "user", "content": cleaned})
+            self._trim_history()
 
     def append_assistant_text(self, content: str, interrupted: bool = False) -> None:
         cleaned = content.strip()
         if not cleaned:
             return
-        if interrupted:
-            cleaned = f"{cleaned} [被打断]"
-        self._history.append({"role": "assistant", "content": cleaned})
-        self._trim_history()
+        with self._history_lock:
+            if interrupted:
+                if not self._history:
+                    return
+                if not cleaned.endswith("[被打断]"):
+                    cleaned = f"{cleaned} [被打断]"
+                if (
+                    len(self._history) >= 2
+                    and self._history[-1].get("role") == "user"
+                    and self._history[-2].get("role") == "user"
+                ):
+                    self._history.insert(
+                        len(self._history) - 1,
+                        {"role": "assistant", "content": cleaned},
+                    )
+                else:
+                    self._history.append({"role": "assistant", "content": cleaned})
+            else:
+                self._history.append({"role": "assistant", "content": cleaned})
+            self._trim_history()
 
     def append_tool_exchange(
         self,
         tool_calls: list[ToolCall],
         tool_results: list[tuple[ToolCall, dict[str, Any]]],
     ) -> None:
-        self._history.append(
-            {
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [
-                    {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {
-                            "name": tc.name,
-                            "arguments": tc.arguments or "{}",
-                        },
-                    }
-                    for tc in tool_calls
-                ],
-            }
-        )
-        for tc, result in tool_results:
+        with self._history_lock:
             self._history.append(
                 {
-                    "role": "tool",
-                    "tool_call_id": tc.id,
-                    "content": json.dumps(result, ensure_ascii=False),
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": tc.arguments or "{}",
+                            },
+                        }
+                        for tc in tool_calls
+                    ],
                 }
             )
-        self._trim_history()
+            for tc, result in tool_results:
+                self._history.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": json.dumps(result, ensure_ascii=False),
+                    }
+                )
+            self._trim_history()
 
     def commit_assistant_turn(
         self,
@@ -300,8 +321,9 @@ class DeepSeekBrain:
         or tool result messages to ``self._history``.
         """
         turn_state = state if state is not None else StreamTurnState()
-        messages: list[dict[str, Any]] = [{"role": "system", "content": self._system_prompt}]
-        messages.extend(self._history)
+        with self._history_lock:
+            messages: list[dict[str, Any]] = [{"role": "system", "content": self._system_prompt}]
+            messages.extend(self._history)
         if extra_system_note:
             messages.append({"role": "system", "content": extra_system_note})
 

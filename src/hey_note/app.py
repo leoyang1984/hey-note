@@ -8,10 +8,12 @@ from datetime import datetime, timedelta
 import itertools
 import json
 import queue
+import re
 import threading
 import time
 import traceback
 
+import httpx
 import numpy as np
 
 from . import performance as perf
@@ -78,7 +80,7 @@ from .interaction import (
     TurnRequest,
     resolve_default_output_mode,
 )
-from .tts import DoubaoStreamingTTS
+from .tts import DoubaoStreamingTTS, speak_offline_say
 from .turn_pause import PauseCandidate, PauseCapture
 from .turn_playback import PlaybackGate, TurnPlayback, run_turn_tool, tool_turn_cancelled
 from .voice_cues import VOICE_CUES, VoiceCuePlayer
@@ -94,9 +96,28 @@ STATE_SPEAKING = "SPEAKING"
 STATE_MUTED = "MUTED"
 _BARGE_PREROLL_CHUNKS = 12  # 1.2 s at 100 ms per AEC frame
 _PANEL_SESSION_IDLE_SEC = 1800.0  # 30 minutes
+_HTTP_5XX_RE = re.compile(r"\bHTTP 5\d\d\b")
 _CANCELLED_TURN = threading.Event()
 _CANCELLED_TURN.set()
 _turn_audio_ctx = threading.local()
+
+
+def format_turn_error_message(exc: BaseException) -> tuple[str, str]:
+    """Classify a voice turn exception into (spoken_zh, short_ui_label)."""
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+        return ("请求超时了，请稍后再试。", "请求超时")
+    if isinstance(exc, (httpx.ConnectError, httpx.NetworkError, ConnectionError)) or (
+        isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError)
+    ):
+        return ("现在连不上网络，请检查网络连接。", "网络连接失败")
+    err_str = str(exc)
+    if "HTTP 401" in err_str or "HTTP 403" in err_str:
+        return ("接口密钥无效或权限不足，请检查配置。", "接口认证失败")
+    if "HTTP 429" in err_str:
+        return ("请求太频繁或额度不足，请稍后再试。", "接口限流或额度不足")
+    if _HTTP_5XX_RE.search(err_str):
+        return ("云端服务暂时异常，请稍后再试。", "云端服务异常")
+    return ("刚才处理出错了，请再试一次。", "处理出错")
 
 
 def _is_silent_turn() -> bool:
@@ -924,10 +945,18 @@ class HeyNoteDaemon:
             play_chime = False
         target_mode = self._pending_listen_mode
         self._pending_listen_mode = "listen"
+        prev_state = self._get_state()
         print(f"[Interrupt] {reason} -> 立即打断播报")
         interrupted_capture = self.performance.interrupt()
         interrupt_turn = self._next_turn_id()
-        if self.agent is not None:
+        keep_pending_confirm = (
+            start_listen
+            and target_mode == "listen"
+            and prev_state == STATE_SPEAKING
+            and self.agent is not None
+            and self.agent.has_pending_confirmation()
+        )
+        if self.agent is not None and not keep_pending_confirm:
             self.agent.discard_pending_confirmation()
         if interrupted_capture is not None:
             interrupted_capture.mark("stop_return")
@@ -1870,9 +1899,7 @@ class HeyNoteDaemon:
         except Exception as exc:
             perf.mark("error")
             print(f"[Error] 语音速记出错: {exc}")
-            if self._is_turn_active(turn_id):
-                play_sleep()
-                self._set_state_for_turn(turn_id, STATE_IDLE)
+            self._notify_turn_error(turn_id, exc)
 
     @perf.worker(1)
     def _handle_dictation(self, audio: np.ndarray, turn_id: int) -> None:
@@ -1909,9 +1936,7 @@ class HeyNoteDaemon:
         except Exception as exc:
             perf.mark("error")
             print(f"[Error] 语音输入出错: {exc}")
-            if self._is_turn_active(turn_id):
-                play_sleep()
-                self._set_state_for_turn(turn_id, STATE_IDLE)
+            self._notify_turn_error(turn_id, exc)
 
     def _build_registry(self):
         return build_core_registry(
@@ -2004,6 +2029,22 @@ class HeyNoteDaemon:
         play_done()
         return custom_n, mcp_n, err_n
 
+    def _notify_turn_error(self, turn_id: int, exc: BaseException) -> None:
+        if not self._is_turn_active(turn_id) or self.stop_event.is_set():
+            return
+        spoken_msg, short_ui = format_turn_error_message(exc)
+        self._emit_activity(f"失败：{short_ui}")
+        self._emit_toast(spoken_msg)
+        self._notify_walkie_result("error", "ERROR", 2000)
+        play_sleep()
+        if not _is_silent_turn():
+            cancel = self._cancel_for_turn(turn_id)
+            if self._set_state_for_turn(turn_id, STATE_SPEAKING):
+                self._emit_state(STATE_SPEAKING, spoken_msg)
+                speak_offline_say(spoken_msg, cancel)
+        if self._is_turn_active(turn_id):
+            self._set_state_for_turn(turn_id, STATE_IDLE)
+
     @perf.worker(1)
     def _handle_utterance(self, audio: np.ndarray, turn_id: int) -> None:
         if not self._is_turn_active(turn_id):
@@ -2024,9 +2065,7 @@ class HeyNoteDaemon:
         except Exception as exc:
             perf.mark("error")
             print(f"[Error] 处理请求时出错: {exc}")
-            if self._is_turn_active(turn_id):
-                play_sleep()
-                self._set_state_for_turn(turn_id, STATE_IDLE)
+            self._notify_turn_error(turn_id, exc)
 
     def _speak_local_reply(
         self,
@@ -2558,9 +2597,7 @@ class HeyNoteDaemon:
         except Exception as exc:
             perf.mark("error")
             print(f"[Error] 处理请求时出错: {exc}")
-            if self._is_turn_active(turn_id):
-                play_sleep()
-                self._set_state_for_turn(turn_id, STATE_IDLE)
+            self._notify_turn_error(turn_id, exc)
 
     # --- Unified dual-modal (QuickPanel & programmatic) controls ---
 
@@ -3166,9 +3203,43 @@ class HeyNoteDaemon:
                 self._drain_audio_queue()
                 self._start_listening(followup=False)
 
+    def _recover_audio_io(self, reason: str, *, notify_user: bool = False) -> bool:
+        old_io = self.audio_io
+        self.audio_io = None
+        if old_io is not None:
+            try:
+                old_io.close()
+            except Exception:
+                pass
+        try:
+            new_io = create_audio_io(self.settings)
+            self.audio_io = new_io
+            self._attach_audio_observers()
+        except Exception as exc:
+            self.audio_io = None
+            print(f"[Audio] 音频通道重建失败 ({reason}): {exc}", flush=True)
+            return False
+        for comp in (self.wake, self.vad, self.dictate_vad, self.barge_vad, self.idle_vad):
+            try:
+                comp.reset()
+            except Exception:
+                pass
+        if self._get_state() != STATE_MUTED:
+            self._set_state(STATE_IDLE)
+        print(f"[Audio] 音频通道已恢复 ({reason})", flush=True)
+        if notify_user:
+            self._emit_activity("音频通道已自动恢复")
+            self._emit_toast("音频通道已自动恢复")
+        return True
+
     def run(self, enable_stdin: bool = True) -> None:
-        self.audio_io = create_audio_io(self.settings)
-        self._attach_audio_observers()
+        try:
+            self.audio_io = create_audio_io(self.settings)
+            self._attach_audio_observers()
+        except Exception as exc:
+            self.audio_io = None
+            print(f"[Audio] 启动初始化音频通道失败，将自动重试: {exc}", flush=True)
+            self._emit_activity("音频初始化失败，正在重连…")
 
         print("=" * 56)
         print('Hey Note 已启动（说 "你好露西" 或按 ⌥ Space 唤醒；⌥ D 语音输入）')
@@ -3256,27 +3327,43 @@ class HeyNoteDaemon:
 
         try:
             consecutive_loop_errors = 0
+            audio_outage_active = self.audio_io is None
+            last_error_sig = ""
             while not self.stop_event.is_set():
                 try:
+                    if self.audio_io is None:
+                        if self._recover_audio_io("audio_missing", notify_user=audio_outage_active):
+                            consecutive_loop_errors = 0
+                            audio_outage_active = False
+                            last_error_sig = ""
+                            continue
+                        consecutive_loop_errors += 1
+                        if not audio_outage_active:
+                            audio_outage_active = True
+                            self._emit_activity("音频通道异常，正在自动重连…")
+                            self._emit_toast("音频通道异常，正在重连…")
+                        backoff = min(15.0, 0.5 * (2 ** min(consecutive_loop_errors - 1, 5)))
+                        self.stop_event.wait(backoff)
+                        continue
                     chunk = self.audio_io.read_mic_chunk(timeout=0.1)
                     if chunk is None:
                         if self.audio_io.is_stalled(3.5):
                             self.performance.finish("failed")
                             self._next_turn_id()
                             print("[Audio] 检测到音频流中断，正在自动重启音频通道...", flush=True)
-                            try:
-                                self.audio_io.close()
-                            except Exception:
-                                pass
-                            self.audio_io = create_audio_io(self.settings)
-                            self._attach_audio_observers()
-                            self.wake.reset()
-                            self.vad.reset()
-                            self.dictate_vad.reset()
-                            self.barge_vad.reset()
-                            if self._get_state() != STATE_MUTED:
-                                self._set_state(STATE_IDLE)
+                            if self._recover_audio_io("stalled", notify_user=True):
+                                consecutive_loop_errors = 0
+                                audio_outage_active = False
+                                last_error_sig = ""
+                            else:
+                                audio_outage_active = True
+                                consecutive_loop_errors += 1
+                                self.stop_event.wait(0.5)
+                            continue
                         consecutive_loop_errors = 0
+                        last_error_sig = ""
+                        if audio_outage_active:
+                            audio_outage_active = False
                         continue
 
                     state = self._get_state()
@@ -3461,24 +3548,48 @@ class HeyNoteDaemon:
                     elif state == STATE_SPEAKING:
                         self._handle_speaking_audio(chunk)
                     consecutive_loop_errors = 0
+                    last_error_sig = ""
+                    if audio_outage_active:
+                        audio_outage_active = False
                 except Exception as exc:
                     self.performance.finish("failed")
                     self._next_turn_id()
                     consecutive_loop_errors += 1
-                    print(
-                        f"[AudioLoop Error] ({consecutive_loop_errors}) {exc}\n{traceback.format_exc()}",
-                        flush=True,
-                    )
+                    err_sig = f"{type(exc).__name__}:{exc}"
+                    if (
+                        consecutive_loop_errors <= 3
+                        or err_sig != last_error_sig
+                        or consecutive_loop_errors % 10 == 0
+                    ):
+                        print(
+                            f"[AudioLoop Error] ({consecutive_loop_errors}) {exc}\n{traceback.format_exc()}",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"[AudioLoop Error] ({consecutive_loop_errors}) {exc}",
+                            flush=True,
+                        )
+                    last_error_sig = err_sig
                     for comp in (self.wake, self.vad, self.dictate_vad, self.barge_vad, self.idle_vad):
                         try:
                             comp.reset()
                         except Exception:
                             pass
+                    if consecutive_loop_errors >= 3:
+                        if not audio_outage_active:
+                            audio_outage_active = True
+                            self._emit_activity("音频通道异常，正在自动重连…")
+                            self._emit_toast("音频通道异常，正在重连…")
+                        if self._recover_audio_io("loop_error", notify_user=True):
+                            consecutive_loop_errors = 0
+                            audio_outage_active = False
+                            last_error_sig = ""
+                            continue
                     if self._get_state() != STATE_MUTED:
                         self._set_state(STATE_IDLE)
-                    time.sleep(0.05)
-                    if consecutive_loop_errors >= 10:
-                        raise
+                    backoff = min(15.0, 0.25 * (2 ** min(consecutive_loop_errors - 1, 6)))
+                    self.stop_event.wait(backoff)
         except KeyboardInterrupt:
             self.performance.finish("cancelled")
             print("\n[Exit] 正在退出 Hey Note...")
