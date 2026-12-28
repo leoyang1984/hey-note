@@ -76,16 +76,20 @@ def main() -> None:
     gw.send_caption("user", "开灯")
     assert len(loop.calls) == 7
 
-    # 6. 120-character cap & empty/whitespace skip
+    # 6. 600-character cap, multi-line preservation & empty/whitespace skip
     gw.send_caption("assistant", "   ")
     assert len(loop.calls) == 7
-    long_text = "测" * 200
-    gw.send_caption("assistant", long_text)
+    gw.send_caption("assistant", "  第一点   内容 \n  第二点\t内容  ")
     assert len(loop.calls) == 8
-    p_long = json.loads(loop.calls[7][1][0])  # type: ignore[index]
-    assert len(p_long["text"]) == 120
+    p_ml = json.loads(loop.calls[7][1][0])  # type: ignore[index]
+    assert p_ml == {"type": "bridge.caption", "role": "assistant", "text": "第一点 内容\n第二点 内容"}
+    long_text = "测" * 800
+    gw.send_caption("assistant", long_text)
+    assert len(loop.calls) == 9
+    p_long = json.loads(loop.calls[8][1][0])  # type: ignore[index]
+    assert len(p_long["text"]) == 600
 
-    print("[PASS] test_walkie_caption (6/6 checks)")
+    print("[PASS] test_walkie_caption (7/7 checks)")
 
 
 if __name__ == "__main__":

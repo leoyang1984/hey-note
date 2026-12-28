@@ -408,7 +408,9 @@ class DeviceGateway:
         if loop is None or loop.is_closed() or self.connected_count == 0:
             return
         norm_role = role if role in ("user", "assistant", "status") else "status"
-        clean = re.sub(r"\s+", " ", str(text or "")).strip()[:120]
+        raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+        clean = re.sub(r"[ \t]+", " ", raw)
+        clean = re.sub(r" *\n+ *", "\n", clean).strip()[:600]
         if not clean:
             return
         key = (norm_role, clean)

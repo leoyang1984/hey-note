@@ -367,7 +367,9 @@ class HeyNoteDaemon:
     def aec_active(self) -> bool:
         return self.audio_io is not None and self.audio_io.aec_enabled
 
-    def _emit_state(self, state: str, label: str | None = None) -> None:
+    def _emit_state(
+        self, state: str, label: str | None = None, *, caption_text: str | None = None
+    ) -> None:
         if self._on_state_change is not None:
             try:
                 self._on_state_change(state, label or _STATE_LABELS.get(state, state))
@@ -378,13 +380,15 @@ class HeyNoteDaemon:
         if gw is not None:
             if state == STATE_IDLE:
                 gw.clear_caption_cache()
-            elif label:
-                if state == STATE_THINKING and label.startswith("问："):
-                    gw.send_caption("user", label[2:])
-                elif state == STATE_SPEAKING:
-                    gw.send_caption("assistant", label)
-                elif state == STATE_THINKING:
-                    gw.send_caption("status", label)
+            else:
+                watch_label = caption_text if caption_text is not None else label
+                if watch_label:
+                    if state == STATE_THINKING and watch_label.startswith("问："):
+                        gw.send_caption("user", watch_label[2:])
+                    elif state == STATE_SPEAKING:
+                        gw.send_caption("assistant", watch_label)
+                    elif state == STATE_THINKING:
+                        gw.send_caption("status", watch_label)
 
     def _notify_walkie_state(self) -> None:
         gw = self.device_gateway
@@ -2553,6 +2557,7 @@ class HeyNoteDaemon:
             llm_first_ms = 0
             first_audio_ms: list[int] = []
             subtitle_buf = ""
+            full_reply_buf = ""
 
             def _on_first_llm(ms: int) -> None:
                 nonlocal llm_first_ms
@@ -2566,18 +2571,23 @@ class HeyNoteDaemon:
                     print(f"[Timing|{mode}] LLM首块={llm_first_ms}ms | 首声={ms}ms", flush=True)
 
             def _on_text_chunk(piece: str) -> None:
-                nonlocal subtitle_buf
+                nonlocal subtitle_buf, full_reply_buf
                 if cancel.is_set():
                     return
                 subtitle_buf += piece
+                full_reply_buf += piece
                 if len(subtitle_buf) > 42:
                     subtitle_buf = subtitle_buf[-36:]
-                self._emit_state(STATE_SPEAKING, subtitle_buf)
+                self._emit_state(STATE_SPEAKING, subtitle_buf, caption_text=full_reply_buf)
 
             def _on_sentence_spoken(sentence: str) -> None:
+                nonlocal full_reply_buf
                 if not cancel.is_set():
                     print(f"[Hey Note] {sentence}", flush=True)
-                    self._emit_state(STATE_SPEAKING, sentence)
+                    full_reply_buf = (
+                        f"{full_reply_buf}\n{sentence}" if full_reply_buf else sentence
+                    )
+                    self._emit_state(STATE_SPEAKING, sentence, caption_text=full_reply_buf)
 
             def _on_before_speak() -> bool:
                 return self._set_state_for_turn(turn_id, STATE_SPEAKING)
