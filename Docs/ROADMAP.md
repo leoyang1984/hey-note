@@ -158,6 +158,17 @@
 - **状态**：**已完成**——已实现 `src/hey_note/memory.py`（默认读取根目录 gitignored `memory.md`，提供 `memory.example.md` 模板，`1200` 字符上限保护，支持 `MEMORY_PATH` 环境变量与菜单栏编辑/一键热重载）。
 
 ### 4.3 大脑按需切换（快问 vs 深度想）
+
+---
+
+## Phase 5：双模态交互扩展与 AWR / W2K 工具集成（已完成，`feature/dual-modal-agent`）
+
+- [x] 输入/输出解耦（`interaction.py`）：按触发入口决定默认输出，支持全部 4 种 `(input_mode, output_mode)` 组合；文字模式从调用链彻底跳过 TTS、WS 预热、预缓存提示音与 `afplay`（`scripts/test_dual_modal.py` Spy 断言验证）
+- [x] 独立 `panel_brain` / `panel_agent` 会话隔离（30 分钟闲置重置、`⌘N` 新建）+ `chunk_mode="raw"` 保留 Markdown/换行 + 智能 `compact_tool_history`（文字模式保留最近 2 条工具结果供连续追问）
+- [x] 上下文捕获增强：主线程 `ctypes` Accessibility API 零剪贴板读选区（唤出不自动发 `Cmd+C`）、异步读取当前活动标签页 URL/标题（绝不枚举其他标签页）、显式权限/不支持浏览器错误码、`TransientType` 剪贴板降级、`get_active_page_context` 只读工具
+- [x] 原生 macOS `QuickPanel`（`src/hey_note/quick_panel.py`）：全局快捷键 `⌥ K`（`PANEL_HOTKEY` 可配，原 `⌥ Space` / `⌥ D` 保持不变）、可移除上下文 Chip、Accessory App Edit 快捷键、IME `hasMarkedText()` 保护、`Esc` 隐藏并恢复原应用焦点、`⌘.` 取消、`⌘M` 互斥语音填入输入框、`⌘S` 保存、`⌘⇧C` 复制、按需朗读（禁用自动追问与插话）
+- [x] `StdioMCPClient` 加固与 AWR MCP 接入：`stderr` 守护线程排空防死锁、超时/输出上限可配、崩溃单次重建、`scutil --proxy` 代理透传、`shape_awr_tool_result` 质量门禁与错误透传、会话级 `untrusted_content` 写工具硬护栏
+- [x] W2K `archive_webpage` 确定性归档工具：强制 `W2K_OUTPUT_DIR` 与 `/Volumes` 挂载校验、区分新建/去重/失败并返回绝对路径、与 `save_note` 自动建立 `[[wikilink]]` 双链引用
 - **状态**：**已完成**——日常默认 `deepseek-flash` 关思考极速模式；检测到「认真想想 / 仔细分析 / 深度思考」等触发词时，仅该轮临时开启思考模式并同步播报本地缓存 `working` 过渡音，答完自动恢复极速模式。
 
 ---

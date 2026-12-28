@@ -653,13 +653,13 @@ class Phase5W2kTests(unittest.TestCase):
                 "url": "https://example.com/deep",
                 "deduplicated": False,
             }
-            with patch("hey_note.app.run_w2k_collect", return_value=fake_archive):
-                a_res = daemon._tool_archive_webpage(url="https://example.com/deep")
-            self.assertTrue(a_res["ok"])
-
             from hey_note.app import _turn_audio_ctx
             _turn_audio_ctx.silent = True
             try:
+                with patch("hey_note.app.run_w2k_collect", return_value=fake_archive):
+                    a_res = daemon._tool_archive_webpage(url="https://example.com/deep")
+                self.assertTrue(a_res["ok"])
+
                 n_res = daemon._tool_save_note_rich(
                     {"content": "这篇文章强调了双模态解耦", "include_selection_source": True}
                 )
@@ -670,6 +670,70 @@ class Phase5W2kTests(unittest.TestCase):
             saved_md = inbox.read_text(encoding="utf-8")
             self.assertIn("[[Deep Dive]]", saved_md)
             self.assertIn("https://example.com/deep", saved_md)
+
+            # 3) Unrelated selection with include_selection_source must NOT inherit unrelated archived wikilink
+            from hey_note.interaction import ContextSnapshot
+            _turn_audio_ctx.panel_context = ContextSnapshot(
+                app_name="X",
+                url="https://x.com/other/post/9",
+                selected_text="Totally unrelated tweet",
+                selection_source="ax",
+            )
+            _turn_audio_ctx.silent = True
+            try:
+                n_res2 = daemon._tool_save_note_rich(
+                    {"content": "无关笔记", "include_selection_source": True}
+                )
+            finally:
+                _turn_audio_ctx.silent = False
+                _turn_audio_ctx.panel_context = None
+            self.assertTrue(n_res2["ok"])
+            self.assertNotIn("[[Deep Dive]]", n_res2["saved_content"])
+
+    def test_w2k_output_dir_escape_and_mcp_timeout_no_retry(self) -> None:
+        from hey_note.mcp_client import StdioMCPClient
+        from hey_note.web_tools import run_w2k_collect
+
+        with tempfile.TemporaryDirectory() as td:
+            res = run_w2k_collect(
+                "https://example.com",
+                output_dir=str(Path(td).parent),
+                allowed_base_dir=td,
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["error_code"], "OUTPUT_DIR_NOT_ALLOWED")
+
+        client = StdioMCPClient("t", [sys.executable, "-c", "pass"], timeout=2.0)
+        client._proc = MagicMock(poll=lambda: None)
+        spawn_calls = {"n": 0}
+
+        def _fake_spawn():
+            spawn_calls["n"] += 1
+
+        def _fake_req(method, params):
+            raise TimeoutError("timed out")
+
+        with (
+            patch.object(client, "_spawn_and_init_locked", side_effect=_fake_spawn),
+            patch.object(client, "_request_locked", side_effect=_fake_req),
+        ):
+            with self.assertRaises(TimeoutError):
+                client._request("tools/call", {})
+        self.assertEqual(spawn_calls["n"], 0)
+
+    def test_quick_panel_stale_request_id_ignored(self) -> None:
+        from hey_note.quick_panel import QuickTextPanelController
+
+        ctrl = QuickTextPanelController(get_daemon=lambda: None)
+        ctrl._active_request_id = 2
+        ctrl._current_reply_buf = "new"
+        ctrl._is_generating = True
+        ctrl._render_output = lambda: None
+        ctrl._layout = lambda: None
+        ctrl._on_delta(1, "stale")
+        ctrl._on_complete(1, "stale full", False)
+        self.assertEqual(ctrl._current_reply_buf, "new")
+        self.assertTrue(ctrl._is_generating)
 
 
 if __name__ == "__main__":

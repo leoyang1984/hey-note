@@ -124,7 +124,10 @@ hey-note/
    - `OBSIDIAN_QUICK_NOTE_POLISH` (`true` by default) and `OBSIDIAN_NOTE_FORMAT` (`bullet` or `heading`)
    - `VAD_MIN_SILENCE_SEC` (`0.60` by default for normal conversation; dictation/note capture stays `1.4s`)
    - `ENABLE_BILINGUAL_WAKE_FALLBACK` (`true` by default: WenetSpeech KWS + local SenseVoice fallback)
-   - `CUSTOM_TOOLS_PATH` (optional path to `custom_tools.json` for local `shell=False` tools and stdio MCP servers; see `custom_tools.example.json`)
+   - `CUSTOM_TOOLS_PATH` (optional path to `custom_tools.json` for local `shell=False` tools and stdio MCP servers such as Agent Web Reader `awr`; see `custom_tools.example.json`)
+   - `PANEL_HOTKEY` (optional QuickPanel summon shortcut, default `option+k`; keeps `⌥ Space` and `⌥ D` unchanged)
+   - `W2K_OUTPUT_DIR` (optional Web2Knowledge full-webpage archive directory; required for `archive_webpage`)
+   - `AWR_CLI_PATH` / `W2K_CLI_PATH` / `WEB_PROXY_URL` (optional overrides; auto-detects sibling `agent-web-reader` repo and macOS `scutil --proxy` when omitted)
 4. **Pre-generate local voice cues** (optional, requires `DOUBAO_SPEECH_API_KEY`):
    ```zsh
    uv run python scripts/generate_voice_cues.py
@@ -168,6 +171,7 @@ hey-note/
 | `清空记忆` | Reset rolling conversation history |
 | `⌥ Space` (global hotkey) | Wake/listen, interrupt current reply, or cancel active listening |
 | `⌥ D` (global hotkey) | Start long voice dictation into the focused input immediately |
+| `⌥ K` (global hotkey, `PANEL_HOTKEY`) | Summon/hide the lightweight native QuickPanel text window (zero-TTS text mode, AX selection & active-tab context chips, `Esc` hides & restores focus, `⌘M` voice input, `⌘.` cancel, `⌘S` save note, `⌘⇧C` copy, `⌘N` new session, on-demand TTS) |
 
 Menu bar actions include **显示悬浮小胶囊**, **免唤醒直插话（硬件 AEC）**, **语音输入自动润色（DeepSeek）**, **开麦提示音**, **切换音色**, **语音速记到 Obsidian**, **打开速记文件**, **编辑指令表（commands.yaml）**, **编辑个人记忆（memory.md）**, **重载配置（指令表 / 工具 / 记忆）**, and **开机自动启动** (macOS LaunchAgent).
 

@@ -17,23 +17,49 @@ from .obsidian_note import _check_volume_mounted
 _SCUTIL_KV_RE = re.compile(r"^\s*([A-Za-z0-9_]+)\s*:\s*(.+?)\s*$")
 
 
+def _build_minimal_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Pass only safe runtime + proxy vars (never leak API keys or HA tokens to Node)."""
+    env: dict[str, str] = {}
+    for key in (
+        "PATH", "HOME", "TMPDIR", "USER", "LOGNAME", "SHELL", "LANG",
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+        "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
+    ):
+        val = os.environ.get(key)
+        if val:
+            env[key] = val
+    for key, val in os.environ.items():
+        if key.startswith("LC_") and val:
+            env[key] = val
+    if extra:
+        env.update({str(k): str(v) for k, v in extra.items()})
+    return env
+
+
 def detect_proxy_env(explicit_proxy: str = "") -> dict[str, str]:
-    """Resolve HTTP/HTTPS proxy env vars for Node subprocesses (works inside LaunchAgent apps)."""
+    """Resolve HTTP/HTTPS/NO_PROXY env vars for Node subprocesses (works inside LaunchAgent apps)."""
     explicit = (explicit_proxy or "").strip()
+    no_proxy_existing = (os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or "").strip()
+    base_no_proxy = no_proxy_existing or "localhost,127.0.0.1,::1"
     if explicit:
         return {
             "HTTP_PROXY": explicit,
             "HTTPS_PROXY": explicit,
             "http_proxy": explicit,
             "https_proxy": explicit,
+            "NO_PROXY": base_no_proxy,
+            "no_proxy": base_no_proxy,
         }
 
     existing: dict[str, str] = {}
-    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"):
         val = os.environ.get(key, "").strip()
         if val:
             existing[key] = val
     if existing.get("HTTPS_PROXY") or existing.get("https_proxy") or existing.get("HTTP_PROXY") or existing.get("http_proxy"):
+        existing.setdefault("NO_PROXY", base_no_proxy)
+        existing.setdefault("no_proxy", base_no_proxy)
         return existing
 
     if sys.platform != "darwin":
@@ -49,7 +75,20 @@ def detect_proxy_env(explicit_proxy: str = "") -> dict[str, str]:
         if proc.returncode != 0:
             return {}
         parsed: dict[str, str] = {}
+        exceptions: list[str] = []
+        in_exceptions = False
         for line in proc.stdout.splitlines():
+            if "ExceptionsList" in line and "{" in line:
+                in_exceptions = True
+                continue
+            if in_exceptions:
+                if "}" in line:
+                    in_exceptions = False
+                else:
+                    em = re.match(r"^\s*\d+\s*:\s*(.+?)\s*$", line)
+                    if em:
+                        exceptions.append(em.group(1))
+                continue
             m = _SCUTIL_KV_RE.match(line)
             if m:
                 parsed[m.group(1)] = m.group(2)
@@ -62,6 +101,11 @@ def detect_proxy_env(explicit_proxy: str = "") -> dict[str, str]:
             url = f"http://{parsed['HTTPSProxy']}:{parsed['HTTPSPort']}"
             env["HTTPS_PROXY"] = url
             env["https_proxy"] = url
+        if env:
+            exc_list = exceptions or ["localhost", "127.0.0.1", "::1"]
+            np_val = ",".join(dict.fromkeys([*exc_list, "localhost", "127.0.0.1", "::1"]))
+            env["NO_PROXY"] = np_val
+            env["no_proxy"] = np_val
         return env
     except Exception:
         return {}
@@ -248,6 +292,7 @@ def run_w2k_collect(
     proxy_url: str = "",
     timeout_sec: float = 45.0,
     project_root: Path = PROJECT_ROOT,
+    allowed_base_dir: str = "",
 ) -> dict[str, Any]:
     """Run W2K CLI deterministically to archive a full webpage into an Obsidian clippings directory."""
     clean_url = (url or "").strip()
@@ -268,6 +313,16 @@ def run_w2k_collect(
     except OSError as exc:
         return {"ok": False, "error_code": "VOLUME_NOT_MOUNTED", "error": str(exc)}
 
+    if allowed_base_dir.strip():
+        base_resolved = Path(allowed_base_dir).expanduser().resolve()
+        out_resolved = out_path.resolve()
+        if not out_resolved.is_relative_to(base_resolved):
+            return {
+                "ok": False,
+                "error_code": "OUTPUT_DIR_NOT_ALLOWED",
+                "error": "归档目录超出已配置的 W2K_OUTPUT_DIR 范围，已拒绝写入。",
+            }
+
     node_bin = resolve_node_binary()
     if not node_bin:
         return {"ok": False, "error_code": "NODE_NOT_FOUND", "error": "未找到 Node.js 运行环境。"}
@@ -280,17 +335,12 @@ def run_w2k_collect(
     for t in tags or []:
         clean_t = str(t).strip().lstrip("#")
         if clean_t:
-            argv.extend(["--tag", clean_t])
+            argv.append(f"--tag={clean_t}")
     if update:
         argv.append("--update")
+    # Pass proxy solely via environment variables (never expose credentials in `ps aux` argv).
     proxy_env = detect_proxy_env(proxy_url)
-    proxy_val = proxy_env.get("HTTPS_PROXY") or proxy_env.get("https_proxy") or proxy_env.get("HTTP_PROXY") or proxy_env.get("http_proxy")
-    if proxy_val:
-        argv.extend(["--proxy", proxy_val])
-
-    env = os.environ.copy()
-    env.update(proxy_env)
-    env["W2K_OUTPUT_DIR"] = str(out_path)
+    env = _build_minimal_env({**proxy_env, "W2K_OUTPUT_DIR": str(out_path)})
 
     try:
         proc = subprocess.run(

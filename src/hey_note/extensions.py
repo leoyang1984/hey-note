@@ -12,7 +12,7 @@ from typing import Any
 from .config import PROJECT_ROOT
 from .mcp_client import StdioMCPClient
 from .tools import ToolRegistry, ToolSpec
-from .web_tools import detect_proxy_env, shape_awr_tool_result
+from .web_tools import _build_minimal_env, detect_proxy_env, shape_awr_tool_result
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_]+")
 _PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -52,6 +52,7 @@ def load_extensions_into_registry(
     registry: ToolRegistry,
     config_path: Path | None = None,
     project_root: Path = PROJECT_ROOT,
+    explicit_proxy: str = "",
 ) -> ExtensionLoadReport:
     """Load optional custom CLI tools (shell=False) and whitelisted stdio MCP tools."""
     report = ExtensionLoadReport()
@@ -119,10 +120,7 @@ def load_extensions_into_registry(
                     except ValueError as exc:
                         return {"ok": False, "error": str(exc)}
                     try:
-                        import os
-                        merged_env = os.environ.copy()
-                        if extra_env:
-                            merged_env.update(extra_env)
+                        merged_env = _build_minimal_env(extra_env)
                         proc = subprocess.run(
                             argv,
                             capture_output=True,
@@ -174,7 +172,7 @@ def load_extensions_into_registry(
                 continue
             env: dict[str, str] = {}
             if srv.get("inherit_system_proxy") is True:
-                env.update(detect_proxy_env())
+                env.update(detect_proxy_env(explicit_proxy))
             if isinstance(srv.get("env"), dict):
                 env.update({str(k): str(v) for k, v in srv["env"].items()})
             try:
@@ -224,11 +222,11 @@ def load_extensions_into_registry(
                 if not isinstance(schema, dict):
                     schema = {"type": "object", "properties": {}}
 
-                def _make_mcp_handler(mcp_c: StdioMCPClient, tool_n: str, srv_n: str):
+                def _make_mcp_handler(mcp_c: StdioMCPClient, tool_n: str, srv_n: str, is_awr_fmt: bool):
                     def _call(args: dict[str, Any]) -> dict[str, Any]:
                         try:
                             raw_res = mcp_c.call_tool(tool_n, args)
-                            if srv_n == "awr":
+                            if is_awr_fmt:
                                 return shape_awr_tool_result(tool_n, raw_res)
                             return raw_res
                         except Exception as exc:
@@ -236,12 +234,13 @@ def load_extensions_into_registry(
 
                     return _call
 
+                use_awr_shaper = (srv_name == "awr") or (str(srv.get("format", "")).lower() == "awr")
                 registry.register(
                     ToolSpec(
                         name=reg_name,
                         description=desc,
                         parameters=schema,
-                        handler=_make_mcp_handler(client, orig_name, srv_name),
+                        handler=_make_mcp_handler(client, orig_name, srv_name, use_awr_shaper),
                         capability_summary=f"MCP({srv_name})：{desc[:60]}",
                         risk_level=risk,
                     )

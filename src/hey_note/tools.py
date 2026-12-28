@@ -636,10 +636,6 @@ def build_core_registry(
                             "items": {"type": "string"},
                             "description": "可选标签列表（仅用户明确要求时填写）。",
                         },
-                        "output_dir": {
-                            "type": "string",
-                            "description": "可选归档目录覆盖，默认使用配置的 W2K_OUTPUT_DIR。",
-                        },
                         "update": {
                             "type": "boolean",
                             "description": "若内容变化是否覆盖更新已有文件，默认 false（保护已有编辑）。",
@@ -651,7 +647,7 @@ def build_core_registry(
                     [str(t).strip() for t in (args.get("tags") or []) if str(t).strip()]
                     if isinstance(args.get("tags"), list)
                     else [],
-                    str(args.get("output_dir", "")).strip(),
+                    "",
                     bool(args.get("update", False)),
                 ),
                 capability_summary="用 W2K 将完整网页归档到 Obsidian 剪藏目录（去重、Frontmatter、索引）",

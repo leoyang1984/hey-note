@@ -296,28 +296,19 @@ def _mark_pasteboard_transient(pb) -> None:
 
 
 def _restore_pasteboard(pb, snapshot: tuple[list[tuple[str, object]], str | None]) -> None:
-    """Restore pasteboard contents captured by _snapshot_pasteboard."""
+    """Restore pasteboard contents captured by _snapshot_pasteboard cleanly."""
     saved, fallback_str = snapshot
     try:
         from AppKit import NSPasteboardTypeString
 
         if saved:
             pb.clearContents()
-            types = [t for t, _ in saved]
-            for extra in _TRANSIENT_PASTEBOARD_TYPES:
-                if extra not in types:
-                    types.append(extra)
-            pb.declareTypes_owner_(types, None)
+            pb.declareTypes_owner_([t for t, _ in saved], None)
             for t, data in saved:
                 pb.setData_forType_(data, t)
-            for extra in _TRANSIENT_PASTEBOARD_TYPES:
-                pb.setString_forType_("", extra)
         elif fallback_str is not None:
             pb.clearContents()
-            pb.declareTypes_owner_([NSPasteboardTypeString, *_TRANSIENT_PASTEBOARD_TYPES], None)
             pb.setString_forType_(fallback_str, NSPasteboardTypeString)
-            for extra in _TRANSIENT_PASTEBOARD_TYPES:
-                pb.setString_forType_("", extra)
     except Exception:
         pass
 
@@ -570,8 +561,9 @@ def get_frontmost_context(
             'end tell'
         )
     elif low in _CHROMIUM_BROWSERS:
+        safe_name = resolved_name.replace("\\", "\\\\").replace('"', '\\"')
         script = (
-            f'tell application "{resolved_name}"\n'
+            f'tell application "{safe_name}"\n'
             '  if (count of windows) > 0 then\n'
             '    return (URL of active tab of front window) & "\t" & (title of active tab of front window)\n'
             '  end if\n'

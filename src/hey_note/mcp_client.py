@@ -45,7 +45,19 @@ class StdioMCPClient:
         self._terminate_proc_locked()
         self._closed = False
         self._stderr_tail.clear()
-        merged_env = os.environ.copy()
+        merged_env: dict[str, str] = {}
+        for key in (
+            "PATH", "HOME", "TMPDIR", "USER", "LOGNAME", "SHELL", "LANG",
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+            "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+            "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
+        ):
+            val = os.environ.get(key)
+            if val:
+                merged_env[key] = val
+        for key, val in os.environ.items():
+            if key.startswith("LC_") and val:
+                merged_env[key] = val
         if self._env:
             merged_env.update({str(k): str(v) for k, v in self._env.items()})
         proc = subprocess.Popen(
@@ -58,6 +70,7 @@ class StdioMCPClient:
             errors="replace",
             bufsize=1,
             env=merged_env,
+            start_new_session=True,
         )
         self._proc = proc
         if proc.stderr is not None:
@@ -92,14 +105,20 @@ class StdioMCPClient:
             return
         if proc.poll() is None:
             try:
-                proc.terminate()
+                import signal
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
                 proc.wait(timeout=1.0)
             except Exception:
                 try:
-                    proc.kill()
+                    import signal
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
                     proc.wait(timeout=0.5)
                 except Exception:
-                    pass
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        pass
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None:
                 try:
@@ -176,6 +195,9 @@ class StdioMCPClient:
                 self._spawn_and_init_locked()
             try:
                 return self._request_locked(method, params)
+            except TimeoutError:
+                # Never retry a timed-out request (avoids double timeout & duplicate side effects).
+                raise
             except (BrokenPipeError, OSError, RuntimeError) as exc:
                 if self._closed:
                     raise

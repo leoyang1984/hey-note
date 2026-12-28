@@ -102,10 +102,13 @@ class QuickPanelWindow(NSPanel):
         flags = int(event.modifierFlags())
         cmd = bool(flags & NSEventModifierFlagCommand)
         shift = bool(flags & NSEventModifierFlagShift)
+        from AppKit import NSEventModifierFlagOption, NSEventModifierFlagControl
+        opt = bool(flags & NSEventModifierFlagOption)
+        ctrl_mod = bool(flags & NSEventModifierFlagControl)
         key = str(event.charactersIgnoringModifiers() or "").lower()
         keycode = int(event.keyCode())
 
-        # Always let active IME composition consume Esc/Return first.
+        # Always let active IME composition consume Esc/Return/shortcuts first.
         if keycode == KEYCODE_ESC:
             if self._input_has_marked_text():
                 return objc.super(QuickPanelWindow, self).performKeyEquivalent_(event)
@@ -113,26 +116,27 @@ class QuickPanelWindow(NSPanel):
                 ctrl.hide_panel(restore_focus=True)
             return True
 
-        if cmd and key == ".":
-            if ctrl is not None:
-                ctrl.cancel_active_task()
-            return True
-        if cmd and key == "n":
-            if ctrl is not None:
-                ctrl.new_session()
-            return True
-        if cmd and key == "m":
-            if ctrl is not None:
-                ctrl.toggle_voice_input()
-            return True
-        if cmd and key == "s":
-            if ctrl is not None:
-                ctrl.save_last_reply_to_note()
-            return True
-        if cmd and shift and key == "c":
-            if ctrl is not None:
-                ctrl.copy_last_reply()
-            return True
+        if cmd and not opt and not ctrl_mod and not self._input_has_marked_text():
+            if key == ".":
+                if ctrl is not None:
+                    ctrl.cancel_active_task()
+                return True
+            if key == "n":
+                if ctrl is not None:
+                    ctrl.new_session()
+                return True
+            if key == "m":
+                if ctrl is not None:
+                    ctrl.toggle_voice_input()
+                return True
+            if key == "s":
+                if ctrl is not None:
+                    ctrl.save_last_reply_to_note()
+                return True
+            if shift and key == "c":
+                if ctrl is not None:
+                    ctrl.copy_last_reply()
+                return True
 
         # Standard text editing shortcuts inside LSUIElement / Accessory apps.
         if cmd and key in ("a", "c", "v", "x", "z"):
@@ -228,6 +232,7 @@ class QuickTextPanelController:
         self._is_generating = False
         self._is_listening_voice = False
         self._is_speaking = False
+        self._last_input_was_voice = False
         self._prev_app = None
         self._context = ContextSnapshot()
         self._transcript_entries: list[tuple[str, str]] = []  # (role, text)
@@ -236,6 +241,9 @@ class QuickTextPanelController:
         self._last_active_ts = 0.0
         self._pending_confirm_tool = ""
         self._pending_confirm_msg = ""
+        self._confirm_created_at = 0.0
+        self._active_request_id = 0
+        self._grab_seq = 0
         self._status_text = ""
 
         self._delegate = QuickPanelDelegate.alloc().initWithController_(self)
@@ -527,6 +535,11 @@ class QuickTextPanelController:
 
     def toggle_panel(self) -> None:
         if self.is_visible:
+            if self._panel is not None and not self._panel.isKeyWindow():
+                NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+                self._panel.makeKeyAndOrderFront_(None)
+                self._panel.makeFirstResponder_(self._input_field)
+                return
             self.hide_panel(restore_focus=True)
         else:
             self.show_panel()
@@ -618,6 +631,8 @@ class QuickTextPanelController:
         if self._prev_app is None:
             self._footer_label.setStringValue_("无原应用可读取")
             return
+        self._grab_seq += 1
+        seq = self._grab_seq
         self._status_text = "正在读取原应用选区…"
         self._layout()
         prev = self._prev_app
@@ -627,13 +642,15 @@ class QuickTextPanelController:
                 prev.activateWithOptions_(0)
             except Exception:
                 pass
-            time.sleep(0.12)
+            time.sleep(0.20)
             ctx, reason = read_selection_with_context(allow_clipboard_fallback=True)
-            AppHelper.callAfter(self._finish_grab_selection, ctx, reason)
+            AppHelper.callAfter(self._finish_grab_selection, seq, ctx, reason)
 
         threading.Thread(target=_bg, daemon=True).start()
 
-    def _finish_grab_selection(self, ctx: dict[str, str] | None, reason: str) -> None:
+    def _finish_grab_selection(self, seq: int, ctx: dict[str, str] | None, reason: str) -> None:
+        if seq != self._grab_seq:
+            return
         self._status_text = ""
         if ctx and ctx.get("text"):
             self._context.selected_text = ctx["text"]
@@ -644,7 +661,8 @@ class QuickTextPanelController:
             self._footer_label.setStringValue_(
                 "未检测到选中文字" if reason == "empty_selection" else f"抓取失败：{reason}"
             )
-        if self._panel is not None:
+        # Never force-pop the panel back open if the user dismissed it with Esc mid-grab.
+        if self.is_visible and self._panel is not None:
             NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
             self._panel.makeKeyAndOrderFront_(None)
             self._panel.makeFirstResponder_(self._input_field)
@@ -677,8 +695,13 @@ class QuickTextPanelController:
             self._layout()
             return
         self._input_field.setStringValue_("")
+        used_voice = self._last_input_was_voice
+        self._last_input_was_voice = False
+        self._active_request_id += 1
+        req_id = self._active_request_id
         self._pending_confirm_tool = ""
         self._pending_confirm_msg = ""
+        self._confirm_created_at = 0.0
         self._transcript_entries.append(("user", text))
         self._current_reply_buf = ""
         self._is_generating = True
@@ -690,36 +713,46 @@ class QuickTextPanelController:
 
         req = TurnRequest(
             text=text,
-            input_mode="text",
+            input_mode="voice" if used_voice else "text",
             output_mode="text",
-            invocation_source="hotkey_panel",
+            invocation_source="panel_voice" if used_voice else "hotkey_panel",
             context_snapshot=self._context,
             session_id="panel",
+            request_id=str(req_id),
         )
         cb = TurnCallbacks(
-            on_delta=lambda chunk: AppHelper.callAfter(self._on_delta, chunk),
-            on_status=lambda st: AppHelper.callAfter(self._on_status, st),
-            on_confirmation_needed=lambda t, m: AppHelper.callAfter(self._on_confirm_needed, t, m),
-            on_complete=lambda full, intr: AppHelper.callAfter(self._on_complete, full, intr),
-            on_error=lambda err: AppHelper.callAfter(self._on_status, err),
+            on_delta=lambda chunk, rid=req_id: AppHelper.callAfter(self._on_delta, rid, chunk),
+            on_status=lambda st, rid=req_id: AppHelper.callAfter(self._on_status, rid, st),
+            on_confirmation_needed=lambda t, m, rid=req_id: AppHelper.callAfter(self._on_confirm_needed, rid, t, m),
+            on_complete=lambda full, intr, rid=req_id: AppHelper.callAfter(self._on_complete, rid, full, intr),
+            on_error=lambda err, rid=req_id: AppHelper.callAfter(self._on_status, rid, err),
         )
         daemon.submit_turn(req, cb)
 
-    def _on_delta(self, chunk: str) -> None:
+    def _on_delta(self, req_id: int, chunk: str) -> None:
+        if req_id != self._active_request_id:
+            return
         self._current_reply_buf += chunk
         self._render_output()
         self._layout()
 
-    def _on_status(self, status: str) -> None:
+    def _on_status(self, req_id: int, status: str) -> None:
+        if req_id != 0 and req_id != self._active_request_id:
+            return
         self._status_text = status
         self._layout()
 
-    def _on_confirm_needed(self, tool_name: str, msg: str) -> None:
+    def _on_confirm_needed(self, req_id: int, tool_name: str, msg: str) -> None:
+        if req_id != self._active_request_id:
+            return
         self._pending_confirm_tool = tool_name
         self._pending_confirm_msg = msg
+        self._confirm_created_at = time.monotonic()
         self._layout()
 
-    def _on_complete(self, full_text: str, interrupted: bool) -> None:
+    def _on_complete(self, req_id: int, full_text: str, interrupted: bool) -> None:
+        if req_id != self._active_request_id:
+            return
         self._is_generating = False
         reply = self._current_reply_buf or full_text
         self._current_reply_buf = ""
@@ -732,8 +765,16 @@ class QuickTextPanelController:
         self._layout()
 
     def respond_confirmation(self, confirm: bool) -> None:
+        if self._confirm_created_at > 0 and (time.monotonic() - self._confirm_created_at) > 45.0:
+            self._pending_confirm_tool = ""
+            self._pending_confirm_msg = ""
+            self._confirm_created_at = 0.0
+            self._status_text = "确认已超时，请重新发起请求"
+            self._layout()
+            return
         self._pending_confirm_tool = ""
         self._pending_confirm_msg = ""
+        self._confirm_created_at = 0.0
         if self._input_field is not None:
             self._input_field.setStringValue_("确认执行" if confirm else "取消")
         self.submit_input()
@@ -750,13 +791,14 @@ class QuickTextPanelController:
         self._layout()
         daemon.start_panel_voice_input(
             on_transcript=lambda txt: AppHelper.callAfter(self._on_voice_transcript, txt),
-            on_status=lambda st: AppHelper.callAfter(self._on_status, st),
+            on_status=lambda st: AppHelper.callAfter(self._on_status, 0, st),
             on_done=lambda: AppHelper.callAfter(self._on_voice_done),
         )
 
     def _on_voice_transcript(self, text: str) -> None:
         if self._input_field is None:
             return
+        self._last_input_was_voice = True
         existing = str(self._input_field.stringValue() or "").strip()
         self._input_field.setStringValue_(f"{existing} {text}".strip() if existing else text)
         self._panel.makeFirstResponder_(self._input_field)
@@ -826,8 +868,12 @@ class QuickTextPanelController:
         self._last_reply = ""
         self._pending_confirm_tool = ""
         self._pending_confirm_msg = ""
+        self._confirm_created_at = 0.0
+        self._active_request_id = 0
+        self._grab_seq = 0
         self._status_text = ""
         self._last_active_ts = 0.0
+        self._last_input_was_voice = False
         if notify_daemon:
             daemon = self._get_daemon()
             if daemon is not None:

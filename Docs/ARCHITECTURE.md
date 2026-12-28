@@ -166,3 +166,31 @@ stateDiagram-v2
    - `[MenuBar] status_item visible=True`
    - `[Audio] 硬件级回声消除已启用 (HeyNoteAudioBridge)`（若出现 `config_changed_restarting` 紧接 `restarted aec_enabled=true` 属正常自愈）
    - `本地提示语音: 10/10 条已缓存`、`自主规划工具: 15 个已注册`
+
+---
+
+## 7. 双模态交互扩展与 AWR / W2K 工具集成（`feature/dual-modal-agent`）
+
+定位：**Voice-first, not voice-only**。在保留全部语音链路与 Home Assistant 灯控零回归的前提下，增加随时唤出的原生轻量文字交互窗口、确定性零 TTS 文字输出通道，以及 AWR / W2K 网页工具协作。
+
+### 7.1 输入/输出解耦与零 TTS 不变量
+
+- 统一请求/回调协议位于 `src/hey_note/interaction.py`：`ContextSnapshot`、`TurnRequest`、`TurnCallbacks`、`resolve_default_output_mode()`。
+- **按触发入口（per-turn）决定默认输出模式**（非全局静音开关，确保“你好露西”灯控语音确认不受影响）：
+  - `wake` / `hotkey_voice` / `walkie` → 默认 `voice`（保持流式 TTS、AEC、抢话与预缓存提示音）；
+  - `hotkey_panel` / `panel_voice` → 默认 `text`（`chunk_mode="raw"` 保留 Markdown 与换行，`max_tokens=1600/2400`，**调用链完全跳过豆包 WS 预热、`tts`、`VoiceCuePlayer` 与 `afplay` 提示音**）；
+  - 显式 `output_mode` 覆盖支持全部四种 `(input_mode, output_mode)` 组合。
+- **独立会话隔离**：QuickPanel 使用独立的 `panel_brain` / `panel_agent`（30 分钟闲置自动重置或 `⌘N` 新建），不与语音聊天、听写或提醒播报串上下文；`compact_tool_history(keep_recent_tool_msgs=...)` 默认 `0` 保持语音模式兼容，文字模式传 `2` 保留最近工具结果支持连续追问，同时折叠更早轮次的 `text` / `content`（含 MCP 长文）。
+
+### 7.2 上下文感知与原生 QuickPanel
+
+- **零剪贴板优先**：`capture_quick_context_sync()` 在面板抢焦点前 `<5 ms` 记录 `prev_app`（`NSRunningApplication` + PID，防 `os.getpid()` 自锁）并通过 `ctypes` 调用 macOS Accessibility API（`AXFocusedUIElement` → `AXSelectedText`）读取选区，**绝不在唤出时自动发送 `Cmd+C`**。
+- **仅活动标签页**：`enrich_context_with_browser_async()` 后台读取 Safari / Chrome / Arc / Edge / Brave / Vivaldi / Chromium 的 `active tab of front window`（绝不枚举其它标签页）；显式区分 `automation_denied`、`unsupported_browser`、`no_active_window`、`timeout`。
+- **原生 `NSPanel`（`src/hey_note/quick_panel.py`）**：默认快捷键 **`⌥ K`**（`PANEL_HOTKEY` 可配，保留原 `⌥ Space` / `⌥ D` 不动）；顶部可移除上下文 Chip、手动 `抓选区`、`↻` 重新抓取；处理 Accessory App 下 `Cmd+C/V/X/A/Z` 与中文 IME `hasMarkedText()` 防误触；`Esc` 仅隐藏并恢复原应用焦点（保留会话与后台任务）；`⌘.` 显式停止生成；`⌘M` 切入互斥 `STATE_PANEL_LISTENING` 语音填入输入框（暂停 KWS/`idle_vad`）；按需朗读禁用播完自动追问与咳嗽插话。
+
+### 7.3 AWR（MCP）与 W2K（CLI）协作及安全护栏
+
+- **MCP 客户端加固（`src/hey_note/mcp_client.py`）**：守护线程持续排空 `stderr`（防 64 KB 管道死锁）、可配置超时（默认 30 s）与输出上限（默认 16,000 字符）、崩溃自动单次重启、超时终止子进程防 JSON-RPC ID 错位。
+- **AWR 接入（`src/hey_note/web_tools.py` + `extensions.py`）**：通过 `custom_tools.json` 配置 `mcp_awr_{read_url,read_urls,extract_html}`（`risk_level="read"`），`detect_proxy_env()` 自动探测环境变量或 `scutil --proxy` 供 LaunchAgent 应用透传代理，`shape_awr_tool_result()` 保留 `untrusted_content: true` 并显式透传错误与质量门禁失败。
+- **提示词注入硬护栏**：会话一旦接触 `untrusted_content: true` 网页内容，`ConversationEngine` 在代码层将 `save_note` / `modify_last_note` / `archive_webpage` 之外的所有 `write` / `confirm` 工具强制降级为人工确认（`reason="untrusted_web_guard"`）。
+- **W2K 归档（`archive_webpage` 工具）**：强校验 `W2K_OUTPUT_DIR`（未配置绝不回落写入仓库目录）与 `/Volumes` 挂载状态；`shell=False` 调用 W2K CLI，区分 `created` / `skipped_duplicate` / `skipped_existing` / `error` 并返回真实绝对路径；与同会话随后的 `save_note` 自动写入 `[[filename_stem]]` 双链引用。

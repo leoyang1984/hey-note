@@ -147,7 +147,7 @@ class DeepSeekBrain:
     def compact_tool_history(
         self,
         max_text_chars: int = 360,
-        keep_recent_tool_msgs: int = 2,
+        keep_recent_tool_msgs: int = 0,
         max_content_chars: int = 1600,
     ) -> int:
         """Fold bulky tool payload text/content in older history while preserving recent follow-ups."""
@@ -397,8 +397,12 @@ class DeepSeekBrain:
                 buf += content_delta
                 full_parts.append(content_delta)
 
-                # Hold briefly if output starts with '[' so accidental pseudo-tags get stripped cleanly
-                if buf.lstrip().startswith("[") and "]]" not in buf and len(buf) < 48:
+                # Hold briefly if output starts with '[[' so accidental pseudo-tags get stripped cleanly
+                if (
+                    buf.lstrip().startswith("[[")
+                    and "]]" not in buf
+                    and len(buf) < 48
+                ) or (chunk_mode != "raw" and buf.lstrip().startswith("[") and "]]" not in buf and len(buf) < 48):
                     continue
 
                 if chunk_mode == "raw":

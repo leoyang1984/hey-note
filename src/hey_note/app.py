@@ -116,6 +116,9 @@ _STATE_LABELS = {
 
 class HeyNoteDaemon:
     _pause_capture: PauseCapture | None = None
+    _on_demand_panel_speech: bool = False
+    _last_archived_web: dict[str, str] | None = None
+    _last_archived_web_ts: float = 0.0
 
     def __init__(
         self,
@@ -232,6 +235,7 @@ class HeyNoteDaemon:
             self.registry,
             config_path=settings.custom_tools_path,
             project_root=settings.project_root,
+            explicit_proxy=settings.web_proxy_url,
         )
         self.brain: DeepSeekBrain | None = (
             DeepSeekBrain(
@@ -1023,7 +1027,7 @@ class HeyNoteDaemon:
             and self.brain is not None
             and self.polisher.count_content_chars(body) >= self.settings.dictation_polish_min_chars
         )
-        if needs_llm_polish:
+        if needs_llm_polish and not _is_silent_turn():
             self._emit_state(STATE_THINKING, "正在润色文本…")
         final_body, meta = self.polisher.polish(
             body,
@@ -1213,6 +1217,7 @@ class HeyNoteDaemon:
             w2k_cli_path=self.settings.w2k_cli_path,
             proxy_url=self.settings.web_proxy_url,
             project_root=self.settings.project_root,
+            allowed_base_dir=self.settings.w2k_output_dir,
         )
         if res.get("ok"):
             self._last_archived_web = {
@@ -1252,14 +1257,27 @@ class HeyNoteDaemon:
         tags = [str(t).strip() for t in raw_tags] if isinstance(raw_tags, list) else []
 
         cleaned_content = self.vocab.apply_local_replacements(strip_note_command_tail(raw_content)) if raw_content else ""
-        # If the user just archived a webpage in the same session, link it automatically via wikilink.
+        # Link newly archived webpage strictly when URL matches (or active page matches without unrelated selection).
+        def _norm_url(u: str) -> str:
+            return (u or "").strip().split("#", 1)[0].rstrip("/").lower()
+
         archived = self._get_fresh_archived_web()
-        if archived is not None and (include_sel_src or (source_url and source_url == archived.get("url"))):
-            wl = archived.get("wikilink", "")
-            if wl and wl not in cleaned_content:
-                cleaned_content = f"{cleaned_content}\n\n关联原文：{wl}".strip()
-            source_title = source_title or archived.get("title", "")
-            source_url = source_url or archived.get("url", "")
+        if archived is not None:
+            panel_ctx = getattr(_turn_audio_ctx, "panel_context", None)
+            active_page_url = panel_ctx.active_url() if panel_ctx is not None else ""
+            has_sel = bool(use_last_sel or raw_quote or (panel_ctx is not None and panel_ctx.active_selection()))
+            arch_norm = _norm_url(archived.get("url", ""))
+            url_matches = bool(arch_norm and source_url and _norm_url(source_url) == arch_norm)
+            page_matches = bool(
+                arch_norm and include_sel_src and not has_sel
+                and (not active_page_url or _norm_url(active_page_url) == arch_norm)
+            )
+            if url_matches or page_matches:
+                wl = archived.get("wikilink", "")
+                if wl and wl not in cleaned_content:
+                    cleaned_content = f"{cleaned_content}\n\n关联原文：{wl}".strip()
+                source_title = source_title or archived.get("title", "")
+                source_url = source_url or archived.get("url", "")
         if use_last_sel:
             sel = self._get_fresh_selection()
             if sel is None or not sel.get("text"):
@@ -1449,7 +1467,7 @@ class HeyNoteDaemon:
             and self.brain is not None
             and self.polisher.count_content_chars(text) >= self.settings.dictation_polish_min_chars
         )
-        if needs_llm_polish:
+        if needs_llm_polish and not _is_silent_turn():
             self._emit_state(STATE_THINKING, "正在润色文本…")
         final_body, _meta = self.polisher.polish(
             text,
@@ -1481,7 +1499,8 @@ class HeyNoteDaemon:
             return {"ok": True, "typed": final_body, "sent": send}
         self._emit_activity("需要开启辅助功能权限" if reason == "accessibility_required" else f"输入失败: {reason}")
         self._emit_toast("需要开启辅助功能权限" if reason == "accessibility_required" else "输入失败")
-        play_sleep()
+        if not _is_silent_turn():
+            play_sleep()
         return {"ok": False, "reason": reason}
 
     def _tool_press_send(self) -> dict[str, object]:
@@ -1494,7 +1513,8 @@ class HeyNoteDaemon:
             return {"ok": True}
         self._emit_activity("需要开启辅助功能权限" if reason == "accessibility_required" else f"发送失败: {reason}")
         self._emit_toast("需要开启辅助功能权限" if reason == "accessibility_required" else "发送失败")
-        play_sleep()
+        if not _is_silent_turn():
+            play_sleep()
         return {"ok": False, "reason": reason}
 
     def _tool_undo_last_input(self) -> dict[str, object]:
@@ -1938,6 +1958,7 @@ class HeyNoteDaemon:
             new_registry,
             config_path=self.settings.custom_tools_path,
             project_root=self.settings.project_root,
+            explicit_proxy=self.settings.web_proxy_url,
         )
         self.registry = new_registry
         self._ext_report = report
@@ -2804,15 +2825,21 @@ class HeyNoteDaemon:
             if on_done is not None:
                 on_done()
             return
-        if self._on_demand_panel_speech:
-            self._on_demand_panel_speech = False
-            self._cancel_current_turn()
+        # Cleanly abort any active panel voice recording so the mic button never gets stuck.
+        if self._get_state() == STATE_PANEL_LISTENING:
+            self._abort_panel_voice_input()
+        with self.state_lock:
+            if self._on_demand_panel_speech:
+                self._on_demand_panel_speech = False
+                self._pause_capture = None
+                self._playback_gate.cancel(self._turn_cancel)
         turn_id = self._next_turn_id()
         if turn_id is None:
             if on_done is not None:
                 on_done()
             return
-        self._on_demand_panel_speech = True
+        with self.state_lock:
+            self._on_demand_panel_speech = True
 
         def _speak_worker() -> None:
             try:
@@ -2822,8 +2849,10 @@ class HeyNoteDaemon:
                 out_io = self._output_audio_io(turn_id, local_only=True)
                 self.tts.speak_stream([cleaned], cancel, audio_io=out_io)
             finally:
+                with self.state_lock:
+                    if self._turn_id == turn_id:
+                        self._on_demand_panel_speech = False
                 if self._turn_id == turn_id:
-                    self._on_demand_panel_speech = False
                     self._set_state_for_turn(turn_id, STATE_IDLE)
                 if on_done is not None:
                     try:
@@ -2834,10 +2863,25 @@ class HeyNoteDaemon:
         threading.Thread(target=_speak_worker, daemon=True).start()
 
     def stop_on_demand_speech(self) -> None:
-        if self._on_demand_panel_speech:
+        with self.state_lock:
+            active = self._on_demand_panel_speech
             self._on_demand_panel_speech = False
+        if active:
             self._cancel_current_turn()
             self._set_state(STATE_IDLE)
+
+    def _abort_panel_voice_input(self) -> None:
+        self._panel_voice_stop.clear()
+        _on_t, _on_s, on_done = self._panel_voice_callbacks
+        self._panel_voice_callbacks = (None, None, None)
+        self.wake.reset()
+        self.idle_vad.reset()
+        self.vad.reset()
+        if on_done is not None:
+            try:
+                on_done()
+            except Exception:
+                pass
 
     def start_panel_voice_input(
         self,
@@ -2847,6 +2891,11 @@ class HeyNoteDaemon:
     ) -> None:
         """Capture one utterance exclusively for QuickPanel without wake word or TTS."""
         self.stop_on_demand_speech()
+        # Cancel any active voice turn so old TTS/STT never overlaps panel dictation.
+        if self._get_state() in (STATE_THINKING, STATE_SPEAKING, STATE_LISTENING, STATE_DICTATING, STATE_NOTE_CAPTURING):
+            self._next_turn_id()
+            if self.agent is not None:
+                self.agent.discard_pending_confirmation()
         self._panel_voice_stop.clear()
         self._panel_voice_callbacks = (on_transcript, on_status, on_done)
         self.wake.reset()
@@ -2993,6 +3042,10 @@ class HeyNoteDaemon:
     def trigger_wake_toggle(self) -> None:
         """Toggle handler for Option+Space global hotkey."""
         state = self._get_state()
+        if state == STATE_PANEL_LISTENING:
+            self._abort_panel_voice_input()
+            self._set_state(STATE_IDLE)
+            return
         if state in (STATE_LISTENING, STATE_DICTATING, STATE_NOTE_CAPTURING):
             play_sleep()
             self.performance.finish("cancelled", self._turn_id)
@@ -3020,6 +3073,10 @@ class HeyNoteDaemon:
 
     def trigger_interrupt_manual(self) -> None:
         state = self._get_state()
+        if state == STATE_PANEL_LISTENING:
+            self._abort_panel_voice_input()
+            self._set_state(STATE_IDLE)
+            return
         if state in (
             STATE_SPEAKING,
             STATE_THINKING,

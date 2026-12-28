@@ -22,7 +22,7 @@ _SLOW_TOOLS = frozenset(
     {"read_selection", "read_today_notes", "search_recent_notes", "get_active_page_context", "archive_webpage"}
 )
 _UNTRUSTED_WEB_ALLOWED_WRITE_TOOLS = frozenset(
-    {"save_note", "modify_last_note", "archive_webpage"}
+    {"save_note", "modify_last_note"}
 )
 _TEXT_OUTPUT_SYSTEM_NOTE = (
     "【当前为文字交互模式】本轮回复直接展示在屏幕上，不会进行语音播报。"
@@ -437,11 +437,21 @@ class ConversationEngine:
                 else:
                     spec_for_guard = self._tools.get(tc.name)
                     untrusted_active = self._session_saw_untrusted_web or turn_saw_untrusted_web
+                    allow_archive_safe = False
+                    if tc.name == "archive_webpage":
+                        try:
+                            parsed_arch = json.loads(tc.arguments) if tc.arguments else {}
+                        except json.JSONDecodeError:
+                            parsed_arch = {}
+                        is_update = isinstance(parsed_arch, dict) and parsed_arch.get("update") is True
+                        has_intent = any(w in user_text for w in ("收藏", "归档", "剪藏", "保存这篇文章", "存这篇文章", "archive"))
+                        allow_archive_safe = (not is_update) and has_intent
                     if (
                         untrusted_active
                         and spec_for_guard is not None
                         and spec_for_guard.risk_level in ("write", "confirm")
                         and tc.name not in _UNTRUSTED_WEB_ALLOWED_WRITE_TOOLS
+                        and not allow_archive_safe
                     ):
                         res = {
                             "ok": False,
@@ -641,6 +651,6 @@ class ConversationEngine:
                         break
 
         if not cancel_event.is_set():
-            self._brain.compact_tool_history()
+            self._brain.compact_tool_history(keep_recent_tool_msgs=2 if is_text_mode else 0)
         outcome.total_ms = int((time.perf_counter() - turn_t0) * 1000)
         return outcome
