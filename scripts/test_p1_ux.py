@@ -234,23 +234,26 @@ class P1SemanticPauseHoldTests(unittest.TestCase):
 
 
 class P1OneBreathWakeTests(unittest.TestCase):
-    def _init_probe(self, d: HeyNoteDaemon) -> None:
+    def _init_probe(self, d: HeyNoteDaemon, pre_chunks: list[np.ndarray] | None = None) -> None:
+        d.wake_probe_vad = Mock(is_speech_chunk=Mock(return_value=True))
+        d._wake_probe_pre_chunks = list(pre_chunks) if pre_chunks is not None else []
         d._wake_probe_chunks = []
         d._wake_probe_checked = 0
         d._wake_probe_first_speech = False
         d._wake_probe_post_speech = 0
+        d._wake_probe_max_rms = 0.0
 
-    def test_silent_chunks_play_cue(self) -> None:
+    def test_silent_chunks_play_cue_after_400ms(self) -> None:
         d = _make_stub_daemon()
         self.addCleanup(d.brain.close)
         d._begin_cue_turn = Mock()
         d._start_listening = Mock()
         self._init_probe(d)
 
-        r1 = d._step_wake_probe(_silent_chunk())
-        r2 = d._step_wake_probe(_silent_chunk())
+        with redirect_stdout(io.StringIO()):
+            results = [d._step_wake_probe(_silent_chunk()) for _ in range(4)]
 
-        self.assertEqual((r1, r2), ("probing", "play_cue"))
+        self.assertEqual(results, ["probing", "probing", "probing", "play_cue"])
         d._begin_cue_turn.assert_called_once_with("wake", "listen")
         d._start_listening.assert_not_called()
         self.assertIsNone(d._wake_probe_chunks)
@@ -261,70 +264,104 @@ class P1OneBreathWakeTests(unittest.TestCase):
         d._begin_cue_turn = Mock()
         d._start_listening = Mock()
         self._init_probe(d)
+        d.wake_probe_vad.is_speech_chunk.side_effect = [True, False, False, False]
 
-        r1 = d._step_wake_probe(_loud_chunk())
-        r2 = d._step_wake_probe(_silent_chunk())
-        r3 = d._step_wake_probe(_silent_chunk())
+        with redirect_stdout(io.StringIO()):
+            results = [
+                d._step_wake_probe(_loud_chunk()),
+                d._step_wake_probe(_silent_chunk()),
+                d._step_wake_probe(_silent_chunk()),
+                d._step_wake_probe(_silent_chunk()),
+            ]
 
-        self.assertEqual((r1, r2, r3), ("probing", "probing", "play_cue"))
+        self.assertEqual(results, ["probing", "probing", "probing", "play_cue"])
         d._begin_cue_turn.assert_called_once_with("wake", "listen")
         d._start_listening.assert_not_called()
 
-    def test_continuous_speech_triggers_one_breath_with_3_preroll_chunks(self) -> None:
+    def test_continuous_speech_triggers_one_breath_at_200ms_with_preroll(self) -> None:
         d = _make_stub_daemon()
         self.addCleanup(d.brain.close)
         d._begin_cue_turn = Mock()
         d._start_listening = Mock()
-        self._init_probe(d)
-        c1, c2, c3 = _loud_chunk(amp=0.05), _loud_chunk(amp=0.06), _loud_chunk(amp=0.07)
+        pre = _loud_chunk(amp=0.04)
+        self._init_probe(d, pre_chunks=[pre])
+        c1, c2 = _loud_chunk(amp=0.05), _loud_chunk(amp=0.06)
 
         with redirect_stdout(io.StringIO()):
             r1 = d._step_wake_probe(c1)
             r2 = d._step_wake_probe(c2)
-            r3 = d._step_wake_probe(c3)
 
-        self.assertEqual((r1, r2, r3), ("probing", "probing", "one_breath"))
+        self.assertEqual((r1, r2), ("probing", "one_breath"))
         d._begin_cue_turn.assert_not_called()
         d._start_listening.assert_called_once()
         kwargs = d._start_listening.call_args.kwargs
         self.assertFalse(kwargs["followup"])
-        self.assertEqual(kwargs["preroll"], [c1, c2, c3])
+        self.assertTrue(kwargs["from_one_breath"])
+        self.assertEqual(kwargs["preroll"], [pre, c1, c2])
         self.assertIsNone(d._wake_probe_chunks)
 
-    def test_brief_100ms_breath_then_speech_triggers_one_breath_with_4_preroll_chunks(self) -> None:
+    def test_brief_breath_then_speech_triggers_one_breath_with_preroll(self) -> None:
         d = _make_stub_daemon()
         self.addCleanup(d.brain.close)
         d._begin_cue_turn = Mock()
         d._start_listening = Mock()
-        self._init_probe(d)
+        pre = _loud_chunk(amp=0.04)
+        self._init_probe(d, pre_chunks=[pre])
         c1, c2, c3, c4 = (
             _loud_chunk(amp=0.05),
             _silent_chunk(),
-            _loud_chunk(amp=0.06),
+            _silent_chunk(),
             _loud_chunk(amp=0.07),
         )
+        d.wake_probe_vad.is_speech_chunk.side_effect = [True, True]
 
         with redirect_stdout(io.StringIO()):
-            r1 = d._step_wake_probe(c1)
-            r2 = d._step_wake_probe(c2)
-            r3 = d._step_wake_probe(c3)
-            r4 = d._step_wake_probe(c4)
+            results = [d._step_wake_probe(c) for c in (c1, c2, c3, c4)]
 
-        self.assertEqual((r1, r2, r3, r4), ("probing", "probing", "probing", "one_breath"))
+        self.assertEqual(results, ["probing", "probing", "probing", "one_breath"])
         d._begin_cue_turn.assert_not_called()
         d._start_listening.assert_called_once()
-        self.assertEqual(d._start_listening.call_args.kwargs["preroll"], [c1, c2, c3, c4])
+        kwargs = d._start_listening.call_args.kwargs
+        self.assertTrue(kwargs["from_one_breath"])
+        self.assertEqual(kwargs["preroll"], [pre, c1, c2, c3, c4])
+
+    def test_empty_remainder_after_one_breath_falls_back_to_wake_cue(self) -> None:
+        d = _make_stub_daemon(with_tts=False)
+        self.addCleanup(d.brain.close)
+        d._set_state(STATE_LISTENING)
+        d._listening_from_one_breath = True
+        d._begin_cue_turn = Mock()
+        d.stt.transcribe.return_value = ("你好露西", 45)
+
+        def fake_accept(chunk, initial_timeout=0.0):
+            d.stop_event.set()
+            return ("utterance", _loud_chunk(3200, 0.04))
+
+        d.vad.accept_chunk.side_effect = fake_accept
+        d.audio_io.read_mic_chunk.return_value = _silent_chunk()
+
+        with (
+            redirect_stdout(io.StringIO()),
+            patch("hey_note.app.create_audio_io", return_value=d.audio_io),
+        ):
+            d.run(enable_stdin=False)
+
+        self.assertFalse(d._listening_from_one_breath)
+        d._begin_cue_turn.assert_called_once_with("wake", "listen")
 
     def test_leaving_idle_clears_active_wake_probe(self) -> None:
         d = _make_stub_daemon()
         self.addCleanup(d.brain.close)
-        self._init_probe(d)
+        self._init_probe(d, pre_chunks=[_loud_chunk()])
+        d._idle_preroll = deque([_loud_chunk()], maxlen=12)
         d._step_wake_probe(_loud_chunk())
         self.assertIsNotNone(d._wake_probe_chunks)
 
         d._set_state(STATE_MUTED)
         self.assertIsNone(d._wake_probe_chunks)
+        self.assertIsNone(d._wake_probe_pre_chunks)
         self.assertEqual(d._wake_probe_checked, 0)
+        self.assertEqual(len(d._idle_preroll), 0)
 
         self._init_probe(d)
         d._set_state(STATE_IDLE)
@@ -332,6 +369,106 @@ class P1OneBreathWakeTests(unittest.TestCase):
         d.trigger_wake_toggle()
         self.assertIsNone(d._wake_probe_chunks)
         d._begin_cue_turn.assert_called_once_with("wake", "listen")
+
+    def test_real_models_one_breath_vs_wake_only(self) -> None:
+        from tempfile import TemporaryDirectory
+        from hey_note.router import strip_wake_prefix
+        from hey_note.stt import SenseVoiceSTT
+        from hey_note.wake_vad import UtteranceCollector, WakeWordDetector
+        sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
+        from self_test import synthesize_16k_wav
+
+        settings = Settings.from_env()
+        if not settings.vad_path.is_file():
+            self.skipTest("Runtime models not available")
+
+        kws = WakeWordDetector(settings.kws_dir, settings.keywords_file, sample_rate=16000)
+        probe_vad = UtteranceCollector(
+            settings.vad_path,
+            sample_rate=16000,
+            threshold=0.45,
+            min_silence_duration=0.30,
+            min_speech_duration=0.06,
+        )
+        listen_vad = UtteranceCollector(
+            settings.vad_path,
+            sample_rate=16000,
+            threshold=settings.vad_threshold,
+            min_silence_duration=settings.vad_min_silence_sec,
+        )
+        stt = SenseVoiceSTT(settings.stt_dir, num_threads=4)
+
+        cases = [
+            ("你好露西", "play_cue", None),
+            ("你好露西现在几点了", "one_breath", "现在几点了"),
+            ("你好露西，帮我打开备忘录", "one_breath", "帮我打开备忘录"),
+        ]
+        with TemporaryDirectory(prefix="heynote-onebreath-") as tmp:
+            for idx, (phrase, expected_decision, expected_sub) in enumerate(cases):
+                wav = synthesize_16k_wav(phrase, "Tingting", Path(tmp) / f"ob-{idx}.wav")
+                # Scale to quiet realistic AEC desk level
+                wav = np.concatenate([
+                    np.zeros(3200, dtype=np.float32),
+                    (wav * 0.25).astype(np.float32),
+                    np.zeros(24000, dtype=np.float32),
+                ])
+                kws.reset()
+                probe_vad.reset()
+                listen_vad.reset()
+
+                d = _make_stub_daemon(with_tts=False)
+                d.wake = kws
+                d.wake_probe_vad = probe_vad
+                d.vad = listen_vad
+                d._idle_preroll = deque(maxlen=12)
+
+                decision = None
+                captured_preroll: list[np.ndarray] = []
+                d._begin_cue_turn = Mock()
+
+                def _capture_start(followup=False, preroll=None, **kw):
+                    nonlocal captured_preroll
+                    captured_preroll = list(preroll or [])
+                    d.state = STATE_LISTENING
+
+                d._start_listening = _capture_start
+                recognized = None
+
+                with redirect_stdout(io.StringIO()):
+                    for pos in range(0, wav.size, 1600):
+                        chunk = wav[pos : pos + 1600]
+                        if d.state == STATE_IDLE:
+                            if d._wake_probe_chunks is not None:
+                                res = d._step_wake_probe(chunk)
+                                if res in ("one_breath", "play_cue"):
+                                    decision = res
+                                    if res == "play_cue":
+                                        break
+                                    d.vad.reset()
+                                    for pc in captured_preroll:
+                                        d.vad.accept_chunk(pc, initial_timeout=6.0)
+                            else:
+                                d._idle_preroll.append(chunk)
+                                if d.wake.accept_chunk(chunk):
+                                    d.wake_probe_vad.reset()
+                                    d._wake_probe_pre_chunks = list(d._idle_preroll)
+                                    d._idle_preroll.clear()
+                                    d._wake_probe_chunks = []
+                                    d._wake_probe_checked = 0
+                                    d._wake_probe_post_speech = 0
+                                    d._wake_probe_max_rms = 0.0
+                        elif d.state == STATE_LISTENING:
+                            st, utt = d.vad.accept_chunk(chunk, initial_timeout=6.0)
+                            if st == "utterance" and utt is not None:
+                                raw, _ = stt.transcribe(utt, 16000)
+                                recognized = strip_wake_prefix(raw)
+                                break
+
+                d.brain.close()
+                self.assertEqual(decision, expected_decision, f"Phrase={phrase!r}")
+                if expected_sub is not None:
+                    self.assertIsNotNone(recognized, f"No STT output for {phrase!r}")
+                    self.assertIn(expected_sub, recognized, f"Phrase={phrase!r} got {recognized!r}")
 
 
 class P1MarkdownAndHistoryTests(unittest.TestCase):

@@ -146,9 +146,14 @@ class HeyNoteDaemon:
     _held_listen_stt_ms: int = 0
     _held_listen_extensions: int = 0
     _wake_probe_chunks: list[np.ndarray] | None = None
+    _wake_probe_pre_chunks: list[np.ndarray] | None = None
     _wake_probe_checked: int = 0
     _wake_probe_first_speech: bool = False
     _wake_probe_post_speech: int = 0
+    _wake_probe_max_rms: float = 0.0
+    _idle_preroll: deque[np.ndarray] | None = None
+    _listening_from_one_breath: bool = False
+    wake_probe_vad: UtteranceCollector | None = None
 
     def __init__(
         self,
@@ -186,9 +191,13 @@ class HeyNoteDaemon:
         self._held_listen_stt_ms = 0
         self._held_listen_extensions = 0
         self._wake_probe_chunks = None
+        self._wake_probe_pre_chunks = None
         self._wake_probe_checked = 0
         self._wake_probe_first_speech = False
         self._wake_probe_post_speech = 0
+        self._wake_probe_max_rms = 0.0
+        self._idle_preroll = deque(maxlen=12)
+        self._listening_from_one_breath = False
         self._ext_report = ExtensionLoadReport()
         self.worker_thread: threading.Thread | None = None
         self.audio_io: BaseAudioIO | None = None
@@ -233,6 +242,14 @@ class HeyNoteDaemon:
             min_silence_duration=0.45,
             min_speech_duration=0.20,
             max_speech_duration=3.5,
+        )
+        # Fast Silero VAD for one-breath wake continuation probe (60ms speech confirm)
+        self.wake_probe_vad = UtteranceCollector(
+            vad_path=settings.vad_path,
+            sample_rate=settings.sample_rate,
+            threshold=0.45,
+            min_silence_duration=0.30,
+            min_speech_duration=0.06,
         )
         print("[Init] 正在加载 SenseVoice-small 本地识别模型...")
         self.stt = SenseVoiceSTT(stt_dir=settings.stt_dir, num_threads=4)
@@ -625,6 +642,8 @@ class HeyNoteDaemon:
                 self._pause_capture = None
             if effective != STATE_IDLE:
                 self._clear_wake_probe()
+                if self._idle_preroll is not None:
+                    self._idle_preroll.clear()
             if effective == STATE_SPEAKING:
                 self._speaking_started_at = time.monotonic()
                 self._barge_speech_streak = 0
@@ -676,6 +695,8 @@ class HeyNoteDaemon:
                 self._pause_capture = None
             if effective != STATE_IDLE:
                 self._clear_wake_probe()
+                if self._idle_preroll is not None:
+                    self._idle_preroll.clear()
             if effective == STATE_SPEAKING:
                 self._speaking_started_at = time.monotonic()
                 self._barge_speech_streak = 0
@@ -830,9 +851,11 @@ class HeyNoteDaemon:
 
     def _clear_wake_probe(self) -> None:
         self._wake_probe_chunks = None
+        self._wake_probe_pre_chunks = None
         self._wake_probe_checked = 0
         self._wake_probe_first_speech = False
         self._wake_probe_post_speech = 0
+        self._wake_probe_max_rms = 0.0
 
     def _process_listening_segment(
         self,
@@ -876,50 +899,44 @@ class HeyNoteDaemon:
         return ("dispatch", cleaned, stt_ms, combined)
 
     def _step_wake_probe(self, chunk: np.ndarray) -> str:
-        """Probe 200-400ms after KWS trigger to detect one-breath continuation."""
+        """Probe 200-400ms after KWS trigger using fast VAD to detect one-breath continuation."""
         if self._wake_probe_chunks is None:
             return "play_cue"
         self._wake_probe_chunks.append(chunk)
         self._wake_probe_checked += 1
         rms = float(np.sqrt(np.mean(chunk * chunk)))
-        is_speech = rms >= self.settings.barge_in_min_rms and self.barge_vad.is_speech_chunk(chunk)
+        self._wake_probe_max_rms = max(self._wake_probe_max_rms, rms)
+        probe_vad = self.wake_probe_vad if self.wake_probe_vad is not None else self.barge_vad
+        is_speech = rms >= 0.003 and probe_vad.is_speech_chunk(chunk)
         checked = self._wake_probe_checked
 
-        if checked == 1:
-            self._wake_probe_first_speech = is_speech
-            return "probing"
-        if checked == 2:
-            if is_speech:
-                self._wake_probe_post_speech = 1
-                return "probing"
-            if not self._wake_probe_first_speech:
-                self._clear_wake_probe()
-                self._begin_cue_turn("wake", "listen")
-                return "play_cue"
-            return "probing"
-        if checked == 3:
-            if is_speech:
-                self._wake_probe_post_speech += 1
-                if self._wake_probe_post_speech >= 2:
-                    preroll = list(self._wake_probe_chunks)
-                    self._clear_wake_probe()
-                    print("[Wake] 检测到一口气连说，跳过提示音直接收音", flush=True)
-                    self._start_listening(followup=False, preroll=preroll)
-                    return "one_breath"
-                return "probing"
+        if checked >= 2 and is_speech:
+            self._wake_probe_post_speech += 1
+
+        if checked >= 2 and self._wake_probe_post_speech >= 1:
+            preroll = list(self._wake_probe_pre_chunks or []) + list(self._wake_probe_chunks)
+            elapsed_ms = checked * 100
+            peak_rms = self._wake_probe_max_rms
             self._clear_wake_probe()
+            print(
+                f"[Wake:Probe] 检测到一口气连说 ({elapsed_ms}ms, rms={peak_rms:.3f})，跳过提示音直接收音",
+                flush=True,
+            )
+            self._start_listening(followup=False, preroll=preroll, from_one_breath=True)
+            return "one_breath"
+
+        if checked >= 4:
+            elapsed_ms = checked * 100
+            peak_rms = self._wake_probe_max_rms
+            self._clear_wake_probe()
+            print(
+                f"[Wake:Probe] 未检测到连说 ({elapsed_ms}ms, rms={peak_rms:.3f})，播报唤醒提示音",
+                flush=True,
+            )
             self._begin_cue_turn("wake", "listen")
             return "play_cue"
 
-        if is_speech:
-            preroll = list(self._wake_probe_chunks)
-            self._clear_wake_probe()
-            print("[Wake] 检测到一口气连说，跳过提示音直接收音", flush=True)
-            self._start_listening(followup=False, preroll=preroll)
-            return "one_breath"
-        self._clear_wake_probe()
-        self._begin_cue_turn("wake", "listen")
-        return "play_cue"
+        return "probing"
 
     def _start_listening(
         self,
@@ -927,12 +944,14 @@ class HeyNoteDaemon:
         preroll: list[np.ndarray] | None = None,
         *,
         expected_turn: int | None = None,
+        from_one_breath: bool = False,
     ) -> None:
         turn_id = self._next_turn_id(expected_turn)
         if turn_id is None:
             return
         self.performance.begin("followup" if followup else "listen", turn_id)
         self._clear_held_listen()
+        self._listening_from_one_breath = from_one_breath
         self._force_finish_capture.clear()
         self.followup_mode = followup
         self.wake.reset()
@@ -1013,6 +1032,7 @@ class HeyNoteDaemon:
             return
         self.performance.begin("dictate", turn_id)
         self._clear_held_listen()
+        self._listening_from_one_breath = False
         self._force_finish_capture.clear()
         self.followup_mode = False
         self.wake.reset()
@@ -1037,6 +1057,7 @@ class HeyNoteDaemon:
             return
         self.performance.begin("note", turn_id)
         self._clear_held_listen()
+        self._listening_from_one_breath = False
         self._force_finish_capture.clear()
         self.followup_mode = False
         self.wake.reset()
@@ -1069,6 +1090,7 @@ class HeyNoteDaemon:
         target_mode = self._pending_listen_mode
         self._pending_listen_mode = "listen"
         self._clear_held_listen()
+        self._listening_from_one_breath = False
         prev_state = self._get_state()
         print(f"[Interrupt] {reason} -> 立即打断播报")
         interrupted_capture = self.performance.interrupt()
@@ -3131,6 +3153,9 @@ class HeyNoteDaemon:
         self.muted = muted
         self._clear_held_listen()
         self._clear_wake_probe()
+        self._listening_from_one_breath = False
+        if self._idle_preroll is not None:
+            self._idle_preroll.clear()
         if muted:
             self.performance.finish("cancelled", self._turn_id)
             self._next_turn_id()
@@ -3374,6 +3399,9 @@ class HeyNoteDaemon:
             return False
         self._clear_held_listen()
         self._clear_wake_probe()
+        self._listening_from_one_breath = False
+        if self._idle_preroll is not None:
+            self._idle_preroll.clear()
         for comp in (self.wake, self.vad, self.dictate_vad, self.barge_vad, self.idle_vad):
             try:
                 comp.reset()
@@ -3526,21 +3554,33 @@ class HeyNoteDaemon:
                         consecutive_loop_errors = 0
                         continue
                     if state == STATE_IDLE:
+                        if self._idle_preroll is None:
+                            self._idle_preroll = deque(maxlen=12)
                         if self._wake_probe_chunks is not None:
                             self._step_wake_probe(chunk)
                         else:
+                            self._idle_preroll.append(chunk)
                             hit = self.wake.accept_chunk(chunk)
                             if hit:
                                 print(f"[Wake] 检测到唤醒词: {hit}")
                                 self.idle_vad.reset()
                                 self._warmup_connections()
                                 if self.settings.one_breath_wake_enabled:
-                                    self.barge_vad.reset()
+                                    probe_vad = (
+                                        self.wake_probe_vad
+                                        if self.wake_probe_vad is not None
+                                        else self.barge_vad
+                                    )
+                                    probe_vad.reset()
+                                    self._wake_probe_pre_chunks = list(self._idle_preroll)
+                                    self._idle_preroll.clear()
                                     self._wake_probe_chunks = []
                                     self._wake_probe_checked = 0
                                     self._wake_probe_first_speech = False
                                     self._wake_probe_post_speech = 0
+                                    self._wake_probe_max_rms = 0.0
                                 else:
+                                    self._idle_preroll.clear()
                                     self._begin_cue_turn("wake", "listen")
                             elif self.settings.enable_bilingual_wake_fallback and not self._idle_wake_busy:
                                 w_status, w_seg = self.idle_vad.accept_chunk(chunk, initial_timeout=999999.0)
@@ -3618,6 +3658,7 @@ class HeyNoteDaemon:
                                     flush=True,
                                 )
                             elif action == "dispatch":
+                                self._listening_from_one_breath = False
                                 turn_id = self._begin_thinking_turn("vad_return")
                                 self.worker_thread = threading.Thread(
                                     target=self._handle_text_utterance,
@@ -3626,6 +3667,7 @@ class HeyNoteDaemon:
                                 )
                                 self.worker_thread.start()
                             elif action == "fallback_audio" and merged is not None:
+                                self._listening_from_one_breath = False
                                 turn_id = self._begin_thinking_turn("vad_return")
                                 self.worker_thread = threading.Thread(
                                     target=self._handle_utterance,
@@ -3634,12 +3676,18 @@ class HeyNoteDaemon:
                                 )
                                 self.worker_thread.start()
                             else:
-                                perf.empty_input()
-                                print(f"[STT {stt_ms}ms] (空内容，回到待机)")
-                                self.wake.reset()
-                                self.idle_vad.reset()
-                                self._set_state(STATE_IDLE)
+                                if self._listening_from_one_breath:
+                                    self._listening_from_one_breath = False
+                                    print("[Wake:Probe] 连说未包含后续指令，补播唤醒提示音", flush=True)
+                                    self._begin_cue_turn("wake", "listen")
+                                else:
+                                    perf.empty_input()
+                                    print(f"[STT {stt_ms}ms] (空内容，回到待机)")
+                                    self.wake.reset()
+                                    self.idle_vad.reset()
+                                    self._set_state(STATE_IDLE)
                         elif status == "timeout":
+                            self._listening_from_one_breath = False
                             if self._held_listen_audio:
                                 held_text = self._held_listen_text
                                 held_ms = self._held_listen_stt_ms
