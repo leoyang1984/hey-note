@@ -52,13 +52,15 @@ class WalkieRemoteAudioIO(BaseAudioIO):
 
     aec_enabled = False
     _TX_CHUNK_BYTES = 4096  # 128ms @ 16kHz mono int16
-    _TX_PACE_SEC = 0.016    # ~256 KB/s (~8x realtime) without flooding ESP32 lwIP
+    _TX_PACE_SEC = 0.032    # ~128 KB/s (~4x realtime) to avoid flooding ESP32 lwIP
 
     def __init__(self, gateway: "DeviceGateway", ws: Any) -> None:
         self._gateway = gateway
         self._ws = ws
         self._done_event = threading.Event()
         self._playback_until = 0.0
+        self._stream_start_mono = 0.0
+        self._total_sent_bytes = 0
         self._stopped = False
         self._active = False
         self._tx_buf = bytearray()
@@ -76,7 +78,10 @@ class WalkieRemoteAudioIO(BaseAudioIO):
     def begin_tts_playback(self) -> None:
         with self._lock:
             self._done_event.clear()
-            self._playback_until = time.monotonic()
+            now = time.monotonic()
+            self._playback_until = now
+            self._stream_start_mono = now
+            self._total_sent_bytes = 0
             self._stopped = False
             self._active = True
             self._tx_buf.clear()
@@ -104,6 +109,7 @@ class WalkieRemoteAudioIO(BaseAudioIO):
             with self._lock:
                 if self._stopped:
                     return
+                self._total_sent_bytes += len(frame)
                 self._playback_until = max(time.monotonic(), self._playback_until) + len(frame) / 32000
                 self._gateway.send_binary_to(self._ws, frame, pace_sec=self._TX_PACE_SEC)
 
@@ -123,9 +129,11 @@ class WalkieRemoteAudioIO(BaseAudioIO):
                     tail = bytes(self._tx_buf[:even_len])
                 self._tx_buf.clear()
             if tail:
+                self._total_sent_bytes += len(tail)
                 self._gateway.send_binary_to(self._ws, tail, pace_sec=0.0)
             self._gateway.send_json_to(self._ws, {"type": "audio.out.end"})
-            deadline = max(time.monotonic(), self._playback_until) + len(tail) / 32000 + 2.0
+            expected_end = self._stream_start_mono + self._total_sent_bytes / 32000.0
+            deadline = max(time.monotonic(), self._playback_until + len(tail) / 32000.0, expected_end) + 8.0
         while time.monotonic() < deadline:
             if cancel_event.is_set():
                 self.stop_tts_playback()
