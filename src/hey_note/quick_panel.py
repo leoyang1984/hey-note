@@ -37,9 +37,11 @@ from AppKit import (
     NSVisualEffectMaterialPopover,
     NSVisualEffectStateActive,
     NSVisualEffectView,
+    NSViewWidthSizable,
     NSWindowCollectionBehaviorCanJoinAllSpaces,
     NSWindowCollectionBehaviorFullScreenAuxiliary,
     NSWindowStyleMaskBorderless,
+    NSWindowStyleMaskResizable,
 )
 from PyObjCTools import AppHelper
 
@@ -74,7 +76,10 @@ def _make_rounded_mask_image(radius: float = PANEL_CORNER_RADIUS) -> NSImage:
     img.setResizingMode_(NSImageResizingModeStretch)
     return img
 
-PANEL_WIDTH = 640.0
+PANEL_WIDTH = 680.0
+MIN_PANEL_WIDTH = 480.0
+MAX_PANEL_WIDTH = 1280.0
+MAX_PANEL_HEIGHT = 960.0
 COMPACT_HEIGHT = 118.0
 EXPANDED_MAX_HEIGHT = 540.0
 PAD = 14.0
@@ -244,6 +249,9 @@ class QuickPanelDelegate(NSObject):
     def onCancelTool_(self, sender) -> None:
         self.controller.respond_confirmation(False)
 
+    def windowDidResize_(self, notification) -> None:
+        self.controller.on_window_resized()
+
 
 class QuickTextPanelController:
     """Manages a native floating QuickPanel with context chips, streaming text, and focus restore."""
@@ -272,6 +280,9 @@ class QuickTextPanelController:
         self._active_request_id = 0
         self._grab_seq = 0
         self._status_text = ""
+        self._panel_width = PANEL_WIDTH
+        self._user_expanded_height: float | None = None
+        self._programmatic_resize = False
 
         self._delegate = QuickPanelDelegate.alloc().initWithController_(self)
         self._panel: QuickPanelWindow | None = None
@@ -299,14 +310,18 @@ class QuickTextPanelController:
     def _build_ui(self) -> None:
         if self._panel is not None:
             return
-        style = NSWindowStyleMaskBorderless
+        style = NSWindowStyleMaskBorderless | NSWindowStyleMaskResizable
         panel = QuickPanelWindow.alloc().initWithContentRect_styleMask_backing_defer_(
-            NSMakeRect(0, 0, PANEL_WIDTH, COMPACT_HEIGHT),
+            NSMakeRect(0, 0, self._panel_width, COMPACT_HEIGHT),
             style,
             NSBackingStoreBuffered,
             False,
         )
         panel._controller = self
+        panel.setDelegate_(self._delegate)
+        panel.setMinSize_((MIN_PANEL_WIDTH, COMPACT_HEIGHT))
+        panel.setMaxSize_((MAX_PANEL_WIDTH, MAX_PANEL_HEIGHT))
+        panel.setMovableByWindowBackground_(True)
         panel.setLevel_(NSFloatingWindowLevel)
         panel.setOpaque_(False)
         panel.setBackgroundColor_(NSColor.clearColor())
@@ -317,7 +332,7 @@ class QuickTextPanelController:
             | NSWindowCollectionBehaviorFullScreenAuxiliary
         )
 
-        effect = NSVisualEffectView.alloc().initWithFrame_(NSMakeRect(0, 0, PANEL_WIDTH, COMPACT_HEIGHT))
+        effect = NSVisualEffectView.alloc().initWithFrame_(NSMakeRect(0, 0, self._panel_width, COMPACT_HEIGHT))
         effect.setMaterial_(NSVisualEffectMaterialPopover)
         effect.setBlendingMode_(NSVisualEffectBlendingModeBehindWindow)
         effect.setState_(NSVisualEffectStateActive)
@@ -359,14 +374,21 @@ class QuickTextPanelController:
         self._status_label = self._make_label("", 11.5, NSColor.secondaryLabelColor(), effect)
 
         # Expandable scrollable output view
-        scroll = NSScrollView.alloc().initWithFrame_(NSMakeRect(PAD, 42, PANEL_WIDTH - PAD * 2, 220))
+        scroll = NSScrollView.alloc().initWithFrame_(NSMakeRect(PAD, 42, self._panel_width - PAD * 2, 220))
         scroll.setHasVerticalScroller_(True)
         scroll.setDrawsBackground_(False)
         scroll.setBorderType_(0)
-        tv = NSTextView.alloc().initWithFrame_(NSMakeRect(0, 0, PANEL_WIDTH - PAD * 2 - 12, 220))
+        tv = NSTextView.alloc().initWithFrame_(NSMakeRect(0, 0, self._panel_width - PAD * 2 - 12, 220))
         tv.setEditable_(False)
         tv.setSelectable_(True)
         tv.setDrawsBackground_(False)
+        tv.setHorizontallyResizable_(False)
+        tv.setVerticallyResizable_(True)
+        tv.setAutoresizingMask_(NSViewWidthSizable)
+        container = tv.textContainer()
+        if container is not None:
+            container.setWidthTracksTextView_(True)
+            container.setContainerSize_((self._panel_width - PAD * 2 - 12, 1e7))
         tv.setFont_(NSFont.systemFontOfSize_(13.0))
         tv.setTextColor_(NSColor.labelColor())
         tv.setTextContainerInset_((4.0, 4.0))
@@ -432,27 +454,50 @@ class QuickTextPanelController:
             or self._pending_confirm_tool
         )
 
+    def on_window_resized(self) -> None:
+        if self._programmatic_resize or self._panel is None:
+            return
+        frame = self._panel.frame()
+        self._panel_width = max(MIN_PANEL_WIDTH, min(MAX_PANEL_WIDTH, float(frame.size.width)))
+        if self._should_expand():
+            self._user_expanded_height = max(200.0, min(MAX_PANEL_HEIGHT, float(frame.size.height)))
+        self._layout(from_user_resize=True)
+        self._panel.invalidateShadow()
+
     def _compute_height(self) -> float:
         if not self._should_expand():
             return COMPACT_HEIGHT
+        if self._user_expanded_height is not None:
+            return max(200.0, min(MAX_PANEL_HEIGHT, self._user_expanded_height))
         base = 152.0
         if self._pending_confirm_tool:
             base += 34.0
         rendered_len = sum(len(t) for _r, t in self._transcript_entries) + len(self._current_reply_buf)
-        extra_lines = max(3, min(18, rendered_len // 52 + 2))
-        return min(EXPANDED_MAX_HEIGHT, max(220.0, base + extra_lines * 18.0))
+        chars_per_line = max(36, int((self._panel_width - PAD * 2 - 20) / 12.0))
+        extra_lines = max(3, min(20, rendered_len // chars_per_line + 2))
+        return min(EXPANDED_MAX_HEIGHT, max(220.0, base + extra_lines * 19.0))
 
-    def _layout(self) -> None:
+    def _layout(self, from_user_resize: bool = False) -> None:
         if self._panel is None or self._effect_view is None:
             return
-        height = self._compute_height()
         frame = self._panel.frame()
-        if abs(frame.size.height - height) > 1.0:
-            # Keep top edge anchored when expanding/collapsing.
-            new_y = frame.origin.y + frame.size.height - height
-            self._panel.setFrame_display_(NSMakeRect(frame.origin.x, new_y, PANEL_WIDTH, height), True)
-            self._panel.invalidateShadow()
-        self._effect_view.setFrame_(NSMakeRect(0, 0, PANEL_WIDTH, height))
+        if from_user_resize:
+            w = max(MIN_PANEL_WIDTH, float(frame.size.width))
+            height = max(COMPACT_HEIGHT, float(frame.size.height))
+            self._panel_width = w
+        else:
+            w = self._panel_width
+            height = self._compute_height()
+            if abs(frame.size.height - height) > 1.0 or abs(frame.size.width - w) > 1.0:
+                # Keep top edge anchored when programmatically expanding/collapsing.
+                new_y = frame.origin.y + frame.size.height - height
+                self._programmatic_resize = True
+                try:
+                    self._panel.setFrame_display_(NSMakeRect(frame.origin.x, new_y, w, height), True)
+                finally:
+                    self._programmatic_resize = False
+                self._panel.invalidateShadow()
+        self._effect_view.setFrame_(NSMakeRect(0, 0, w, height))
 
         top_y = height - 34.0
         # Top context strip
@@ -469,10 +514,11 @@ class QuickTextPanelController:
         url = self._context.active_url()
         if url:
             dom = _short_domain(url)
-            self._page_chip_btn.setTitle_(f"网页: {dom[:18]} ×")
-            self._page_chip_btn.setFrame_(NSMakeRect(x, top_y, 196, 22))
+            max_page_w = max(120.0, min(260.0, w - x - 120.0))
+            self._page_chip_btn.setTitle_(f"网页: {dom[:24]} ×")
+            self._page_chip_btn.setFrame_(NSMakeRect(x, top_y, max_page_w, 22))
             self._page_chip_btn.setHidden_(False)
-            x += 202
+            x += max_page_w + 6
         else:
             self._page_chip_btn.setHidden_(True)
 
@@ -484,27 +530,27 @@ class QuickTextPanelController:
                 "timeout": "读网址超时",
             }
             self._err_label.setStringValue_(err_labels.get(self._context.context_error, self._context.context_error))
-            self._err_label.setFrame_(NSMakeRect(x, top_y + 2, 220, 18))
+            self._err_label.setFrame_(NSMakeRect(x, top_y + 2, max(120.0, w - x - 116.0), 18))
             self._err_label.setHidden_(False)
         else:
             self._err_label.setHidden_(True)
 
-        self._recapture_btn.setFrame_(NSMakeRect(PANEL_WIDTH - PAD - 34, top_y, 34, 22))
-        self._grab_sel_btn.setFrame_(NSMakeRect(PANEL_WIDTH - PAD - 102, top_y, 64, 22))
+        self._recapture_btn.setFrame_(NSMakeRect(w - PAD - 34, top_y, 34, 22))
+        self._grab_sel_btn.setFrame_(NSMakeRect(w - PAD - 102, top_y, 64, 22))
         self._grab_sel_btn.setHidden_(bool(sel))
 
         # Input row
         input_y = top_y - 42.0
         self._send_btn.setTitle_("停止" if self._is_generating else "发送")
         self._voice_btn.setTitle_("停麦" if self._is_listening_voice else "语音")
-        self._send_btn.setFrame_(NSMakeRect(PANEL_WIDTH - PAD - 58, input_y + 2, 58, 28))
-        self._voice_btn.setFrame_(NSMakeRect(PANEL_WIDTH - PAD - 122, input_y + 2, 58, 28))
-        self._input_field.setFrame_(NSMakeRect(PAD, input_y, PANEL_WIDTH - PAD * 2 - 132, 32))
+        self._send_btn.setFrame_(NSMakeRect(w - PAD - 58, input_y + 2, 58, 28))
+        self._voice_btn.setFrame_(NSMakeRect(w - PAD - 122, input_y + 2, 58, 28))
+        self._input_field.setFrame_(NSMakeRect(PAD, input_y, max(180.0, w - PAD * 2 - 132), 32))
 
         # Status line
         status_y = input_y - 24.0
         self._status_label.setStringValue_(self._status_text)
-        self._status_label.setFrame_(NSMakeRect(PAD, status_y, PANEL_WIDTH - PAD * 2, 18))
+        self._status_label.setFrame_(NSMakeRect(PAD, status_y, w - PAD * 2, 18))
         self._status_label.setHidden_(not bool(self._status_text))
 
         expanded = self._should_expand()
@@ -518,9 +564,9 @@ class QuickTextPanelController:
             confirm_h = 34.0
             confirm_y = 42.0
             self._confirm_label.setStringValue_(self._pending_confirm_msg)
-            self._confirm_label.setFrame_(NSMakeRect(PAD, confirm_y + 4, PANEL_WIDTH - PAD * 2 - 150, 20))
-            self._confirm_yes_btn.setFrame_(NSMakeRect(PANEL_WIDTH - PAD - 142, confirm_y + 2, 76, 24))
-            self._confirm_no_btn.setFrame_(NSMakeRect(PANEL_WIDTH - PAD - 60, confirm_y + 2, 60, 24))
+            self._confirm_label.setFrame_(NSMakeRect(PAD, confirm_y + 4, max(140.0, w - PAD * 2 - 150), 20))
+            self._confirm_yes_btn.setFrame_(NSMakeRect(w - PAD - 142, confirm_y + 2, 76, 24))
+            self._confirm_no_btn.setFrame_(NSMakeRect(w - PAD - 60, confirm_y + 2, 60, 24))
             self._confirm_label.setHidden_(False)
             self._confirm_yes_btn.setHidden_(False)
             self._confirm_no_btn.setHidden_(False)
@@ -536,12 +582,20 @@ class QuickTextPanelController:
             self._speak_btn.setTitle_("停播" if self._is_speaking else "朗读")
             self._speak_btn.setFrame_(NSMakeRect(PAD + 132, footer_y, 56, 24))
             self._new_btn.setFrame_(NSMakeRect(PAD + 194, footer_y, 64, 24))
-            self._footer_label.setFrame_(NSMakeRect(PAD + 266, footer_y + 3, PANEL_WIDTH - PAD * 2 - 266, 18))
+            self._footer_label.setFrame_(NSMakeRect(PAD + 266, footer_y + 3, max(100.0, w - PAD * 2 - 266), 18))
 
+            scroll_w = w - PAD * 2
             scroll_bottom = 42.0 + confirm_h
             scroll_top = (status_y - 6.0) if self._status_text else (input_y - 8.0)
             scroll_h = max(48.0, scroll_top - scroll_bottom)
-            self._scroll_view.setFrame_(NSMakeRect(PAD, scroll_bottom, PANEL_WIDTH - PAD * 2, scroll_h))
+            self._scroll_view.setFrame_(NSMakeRect(PAD, scroll_bottom, scroll_w, scroll_h))
+            if self._output_view is not None:
+                inner_w = max(200.0, scroll_w - 14.0)
+                tv_h = max(scroll_h, float(self._output_view.frame().size.height))
+                self._output_view.setFrameSize_((inner_w, tv_h))
+                container = self._output_view.textContainer()
+                if container is not None:
+                    container.setContainerSize_((inner_w, 1e7))
 
     def _render_output(self) -> None:
         if self._output_view is None:
@@ -566,10 +620,16 @@ class QuickTextPanelController:
         if scr is None:
             return
         vf = scr.visibleFrame()
-        h = self._compute_height()
-        x = vf.origin.x + (vf.size.width - PANEL_WIDTH) / 2.0
-        y = vf.origin.y + vf.size.height * 0.78 - h
-        self._panel.setFrame_display_(NSMakeRect(x, y, PANEL_WIDTH, h), False)
+        w = min(self._panel_width, float(vf.size.width) - 40.0)
+        h = min(self._compute_height(), float(vf.size.height) - 60.0)
+        self._panel_width = max(MIN_PANEL_WIDTH, w)
+        x = vf.origin.x + (vf.size.width - self._panel_width) / 2.0
+        y = max(vf.origin.y + 20.0, vf.origin.y + vf.size.height * 0.78 - h)
+        self._programmatic_resize = True
+        try:
+            self._panel.setFrame_display_(NSMakeRect(x, y, self._panel_width, h), False)
+        finally:
+            self._programmatic_resize = False
 
     def toggle_panel(self) -> None:
         if self.is_visible:
@@ -913,6 +973,7 @@ class QuickTextPanelController:
         self._status_text = ""
         self._last_active_ts = 0.0
         self._last_input_was_voice = False
+        self._user_expanded_height = None
         if notify_daemon:
             daemon = self._get_daemon()
             if daemon is not None:

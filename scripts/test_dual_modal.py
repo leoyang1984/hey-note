@@ -781,6 +781,25 @@ class Phase5W2kTests(unittest.TestCase):
         l_attrs, _ = attr.attributesAtIndex_effectiveRange_(l_idx, None)
         self.assertIn(NSLinkAttributeName, l_attrs)
 
+    def test_quick_panel_preserves_user_resize_dimensions(self) -> None:
+        from hey_note.quick_panel import COMPACT_HEIGHT, QuickTextPanelController
+
+        ctrl = QuickTextPanelController(get_daemon=lambda: None)
+        ctrl._build_ui()
+        ctrl._transcript_entries.append(("assistant", "hello"))
+        ctrl._user_expanded_height = 620.0
+        ctrl._panel_width = 860.0
+        # Must preserve user height during streaming instead of snapping back to 220/540.
+        self.assertEqual(ctrl._compute_height(), 620.0)
+        ctrl._layout()
+        self.assertAlmostEqual(ctrl._panel.frame().size.width, 860.0, delta=1.0)
+        self.assertAlmostEqual(ctrl._panel.frame().size.height, 620.0, delta=1.0)
+        # New session collapses height to compact while keeping user-preferred width.
+        ctrl.new_session(notify_daemon=False)
+        self.assertIsNone(ctrl._user_expanded_height)
+        self.assertEqual(ctrl._compute_height(), COMPACT_HEIGHT)
+        self.assertEqual(ctrl._panel_width, 860.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
