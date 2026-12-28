@@ -12,6 +12,7 @@ from typing import Any
 from .config import PROJECT_ROOT
 from .mcp_client import StdioMCPClient
 from .tools import ToolRegistry, ToolSpec
+from .web_tools import detect_proxy_env, shape_awr_tool_result
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_]+")
 _PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -96,9 +97,11 @@ def load_extensions_into_registry(
             if risk not in _VALID_RISKS:
                 risk = "confirm"
             try:
-                timeout_sec = max(1.0, min(30.0, float(item.get("timeout_seconds", 10))))
+                timeout_sec = max(1.0, min(60.0, float(item.get("timeout_seconds", 10))))
             except (TypeError, ValueError):
                 timeout_sec = 10.0
+            raw_env = item.get("env")
+            tool_env = {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, dict) else None
             description = str(item.get("description", f"自定义工具 {name}")).strip()
             cap_summary = str(item.get("capability_summary", description)).strip()
             params = item.get("parameters")
@@ -108,6 +111,7 @@ def load_extensions_into_registry(
             def _make_handler(
                 cmd_tpl: list[str],
                 t_sec: float,
+                extra_env: dict[str, str] | None,
             ):
                 def _run(args: dict[str, Any]) -> dict[str, Any]:
                     try:
@@ -115,6 +119,10 @@ def load_extensions_into_registry(
                     except ValueError as exc:
                         return {"ok": False, "error": str(exc)}
                     try:
+                        import os
+                        merged_env = os.environ.copy()
+                        if extra_env:
+                            merged_env.update(extra_env)
                         proc = subprocess.run(
                             argv,
                             capture_output=True,
@@ -122,10 +130,11 @@ def load_extensions_into_registry(
                             encoding="utf-8",
                             errors="replace",
                             timeout=t_sec,
+                            env=merged_env,
                             shell=False,
                             check=False,
                         )
-                        stdout = (proc.stdout or "").strip()[:2000]
+                        stdout = (proc.stdout or "").strip()[:4000]
                         stderr = (proc.stderr or "").strip()[:500]
                         return {
                             "ok": proc.returncode == 0,
@@ -145,7 +154,7 @@ def load_extensions_into_registry(
                     name=name,
                     description=description,
                     parameters=params,
-                    handler=_make_handler(list(command), timeout_sec),
+                    handler=_make_handler(list(command), timeout_sec, tool_env),
                     capability_summary=cap_summary,
                     risk_level=risk,
                 )
@@ -163,7 +172,19 @@ def load_extensions_into_registry(
             if not isinstance(command, list) or not command:
                 report.errors.append(f"invalid_mcp_command:{srv_name}")
                 continue
-            env = srv.get("env") if isinstance(srv.get("env"), dict) else None
+            env: dict[str, str] = {}
+            if srv.get("inherit_system_proxy") is True:
+                env.update(detect_proxy_env())
+            if isinstance(srv.get("env"), dict):
+                env.update({str(k): str(v) for k, v in srv["env"].items()})
+            try:
+                srv_timeout = max(5.0, min(60.0, float(srv.get("timeout_seconds", 30.0))))
+            except (TypeError, ValueError):
+                srv_timeout = 30.0
+            try:
+                max_out_chars = max(2000, min(64000, int(srv.get("max_output_chars", 16000))))
+            except (TypeError, ValueError):
+                max_out_chars = 16000
             allow_raw = srv.get("allow_tools") or []
             allow_set = {str(x).strip() for x in allow_raw if isinstance(x, str) and x.strip()}
             ro_raw = srv.get("read_only_tools") or []
@@ -172,7 +193,13 @@ def load_extensions_into_registry(
             if default_risk not in _VALID_RISKS:
                 default_risk = "confirm"
 
-            client = StdioMCPClient(srv_name, list(command), env=env)
+            client = StdioMCPClient(
+                srv_name,
+                list(command),
+                env=env or None,
+                timeout=srv_timeout,
+                max_output_chars=max_out_chars,
+            )
             try:
                 client.start()
                 remote_tools = client.list_tools()
@@ -197,10 +224,13 @@ def load_extensions_into_registry(
                 if not isinstance(schema, dict):
                     schema = {"type": "object", "properties": {}}
 
-                def _make_mcp_handler(mcp_c: StdioMCPClient, tool_n: str):
+                def _make_mcp_handler(mcp_c: StdioMCPClient, tool_n: str, srv_n: str):
                     def _call(args: dict[str, Any]) -> dict[str, Any]:
                         try:
-                            return mcp_c.call_tool(tool_n, args)
+                            raw_res = mcp_c.call_tool(tool_n, args)
+                            if srv_n == "awr":
+                                return shape_awr_tool_result(tool_n, raw_res)
+                            return raw_res
                         except Exception as exc:
                             return {"ok": False, "error": str(exc)}
 
@@ -211,7 +241,7 @@ def load_extensions_into_registry(
                         name=reg_name,
                         description=desc,
                         parameters=schema,
-                        handler=_make_mcp_handler(client, orig_name),
+                        handler=_make_mcp_handler(client, orig_name, srv_name),
                         capability_summary=f"MCP({srv_name})：{desc[:60]}",
                         risk_level=risk,
                     )

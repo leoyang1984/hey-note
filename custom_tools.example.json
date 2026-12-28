@@ -16,9 +16,23 @@
   ],
   "mcp_servers": [
     {
+      "name": "awr",
+      "enabled": false,
+      "command": ["node", "/path/to/agent-web-reader/awr/dist/interfaces/cli/index.js", "mcp"],
+      "inherit_system_proxy": true,
+      "timeout_seconds": 30,
+      "max_output_chars": 16000,
+      "env": {},
+      "allow_tools": ["read_url", "read_urls", "extract_html"],
+      "read_only_tools": ["read_url", "read_urls", "extract_html"],
+      "default_risk_level": "read"
+    },
+    {
       "name": "example_server",
       "enabled": false,
       "command": ["python3", "path/to/your_mcp_server.py"],
+      "timeout_seconds": 20,
+      "max_output_chars": 12000,
       "env": {},
       "allow_tools": [],
       "read_only_tools": [],

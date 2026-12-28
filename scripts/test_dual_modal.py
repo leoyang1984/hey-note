@@ -447,5 +447,97 @@ class Phase3QuickPanelTests(unittest.TestCase):
         daemon.cues.play.assert_not_called()
 
 
+class Phase4AwrMcpTests(unittest.TestCase):
+    def test_mcp_stderr_flood_does_not_deadlock(self) -> None:
+        from hey_note.mcp_client import StdioMCPClient
+
+        server_code = (
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    req = json.loads(line)\n"
+            "    if req.get('method') == 'initialize':\n"
+            "        sys.stderr.write('X' * 120000 + '\\n')\n"
+            "        sys.stderr.flush()\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'2024-11-05','capabilities':{}}}), flush=True)\n"
+            "    elif req.get('method') == 'tools/list':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'tools':[{'name':'ping','inputSchema':{'type':'object'}}]}}), flush=True)\n"
+            "    elif req.get('method') == 'tools/call':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'content':[{'type':'text','text':'pong'}]}}), flush=True)\n"
+        )
+        client = StdioMCPClient("stderr_test", [sys.executable, "-c", server_code], timeout=5.0)
+        try:
+            client.start()
+            tools = client.list_tools()
+            self.assertEqual([t["name"] for t in tools], ["ping"])
+            res = client.call_tool("ping", {})
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["content"], "pong")
+        finally:
+            client.close()
+
+    def test_real_awr_mcp_discovery_extract_and_ssrf_block(self) -> None:
+        from hey_note.extensions import load_extensions_into_registry
+        from hey_note.web_tools import resolve_awr_cli, resolve_node_binary
+
+        node_bin = resolve_node_binary()
+        awr_cli = resolve_awr_cli(project_root=PROJECT_ROOT)
+        self.assertTrue(node_bin, "Node binary not found")
+        self.assertIsNotNone(awr_cli, "AWR CLI not found")
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "custom_tools.json"
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "mcp_servers": [
+                            {
+                                "name": "awr",
+                                "enabled": True,
+                                "command": [node_bin, str(awr_cli), "mcp"],
+                                "inherit_system_proxy": False,
+                                "timeout_seconds": 25,
+                                "max_output_chars": 16000,
+                                "allow_tools": ["read_url", "read_urls", "extract_html"],
+                                "read_only_tools": ["read_url", "read_urls", "extract_html"],
+                                "default_risk_level": "read",
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            reg = ToolRegistry()
+            report = load_extensions_into_registry(reg, config_path=cfg, project_root=Path(td))
+            try:
+                self.assertEqual(report.errors, [])
+                for name in ("mcp_awr_read_url", "mcp_awr_read_urls", "mcp_awr_extract_html"):
+                    spec = reg.get(name)
+                    self.assertIsNotNone(spec)
+                    self.assertEqual(spec.risk_level, "read")
+
+                sample_html = (
+                    "<html><head><title>AWR Test Article</title></head><body><article>"
+                    "<h1>Understanding Local-First Agents</h1>"
+                    "<p>Local-first personal agents keep voice, context capture, and web extraction fast and private on macOS. "
+                    "By decoupling input and output modes, text queries avoid unnecessary TTS calls and reduce latency.</p>"
+                    "<p>Structured extraction with a tiny GBDT model avoids sending raw HTML boilerplate to an LLM.</p>"
+                    "</article></body></html>"
+                )
+                ext = reg.execute(
+                    "mcp_awr_extract_html",
+                    {"html": sample_html, "url": "https://example.com/local-first"},
+                )
+                self.assertTrue(ext["ok"], f"extract_html failed: {ext}")
+                self.assertTrue(ext["untrusted_content"])
+                self.assertIn("Local-first", ext["content"]["body"])
+
+                blocked = reg.execute("mcp_awr_read_url", {"url": "http://127.0.0.1/"})
+                self.assertFalse(blocked["ok"])
+                self.assertEqual(blocked.get("error_code"), "SECURITY_BLOCKED")
+            finally:
+                for c in report.mcp_clients:
+                    c.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
