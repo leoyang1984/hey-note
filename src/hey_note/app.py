@@ -71,6 +71,7 @@ from .stt import SenseVoiceSTT
 from .tools import build_core_registry
 from .home_assistant import HomeLight, light_status
 from .tts import DoubaoStreamingTTS
+from .turn_pause import PauseCandidate, PauseCapture
 from .turn_playback import PlaybackGate, TurnPlayback, run_turn_tool, tool_turn_cancelled
 from .voice_cues import VOICE_CUES, VoiceCuePlayer
 from .wake_vad import UtteranceCollector, WakeWordDetector
@@ -98,6 +99,8 @@ _STATE_LABELS = {
 
 
 class HeyNoteDaemon:
+    _pause_capture: PauseCapture | None = None
+
     def __init__(
         self,
         settings: Settings,
@@ -530,6 +533,8 @@ class HeyNoteDaemon:
             else:
                 self.state = new_state
             effective = self.state
+            if self._pause_capture is not None and self._pause_capture.mode != effective:
+                self._pause_capture = None
             if effective == STATE_SPEAKING:
                 self._speaking_started_at = time.monotonic()
                 self._barge_speech_streak = 0
@@ -541,6 +546,7 @@ class HeyNoteDaemon:
             return self.state
 
     def _advance_turn_locked(self) -> int:
+        self._pause_capture = None
         self._playback_gate.cancel(self._turn_cancel)
         self._turn_id += 1
         self._turn_cancel = threading.Event()
@@ -561,6 +567,7 @@ class HeyNoteDaemon:
 
     def _cancel_current_turn(self) -> None:
         with self.state_lock:
+            self._pause_capture = None
             self._playback_gate.cancel(self._turn_cancel)
 
     def _is_turn_active(self, turn_id: int) -> bool:
@@ -575,6 +582,8 @@ class HeyNoteDaemon:
             else:
                 self.state = new_state
             effective = self.state
+            if self._pause_capture is not None and self._pause_capture.mode != effective:
+                self._pause_capture = None
             if effective == STATE_SPEAKING:
                 self._speaking_started_at = time.monotonic()
                 self._barge_speech_streak = 0
@@ -627,6 +636,7 @@ class HeyNoteDaemon:
         self._prewarm_bidi_ws()
 
     def _drain_audio_queue(self) -> None:
+        self._discard_pause_capture()
         if self.audio_io is not None:
             self.audio_io.drain_mic_queue()
 
@@ -669,6 +679,57 @@ class HeyNoteDaemon:
                 self._drain_audio_queue()
                 self._start_listening(followup=True, expected_turn=turn_id)
 
+    def _attach_audio_observers(self) -> None:
+        self.audio_io.performance = self.performance
+        if self.settings.pause_shadow_enabled:
+            self.audio_io.track_mic_spans(_BARGE_PREROLL_CHUNKS)
+
+    def _discard_pause_capture(self) -> None:
+        if self._pause_capture is not None:
+            with self.state_lock:
+                self._pause_capture = None
+
+    def _start_pause_capture(self, turn_id: int, mode: str) -> None:
+        if self.settings.pause_shadow_enabled:
+            with self.state_lock:
+                if turn_id == self._turn_id and not self._turn_cancel.is_set():
+                    try:
+                        self._pause_capture = PauseCapture(turn_id, mode, self.settings.sample_rate)
+                    except Exception:
+                        self._pause_capture = None
+
+    def current_pause_candidate(self) -> PauseCandidate | None:
+        """Read the current advisory snapshot; consumers must recheck identity after work."""
+        with self.state_lock:
+            capture = self._pause_capture
+            if (
+                capture is not None and self.state == capture.mode and not self.muted
+                and not self._force_finish_capture.is_set()
+            ):
+                return capture.candidate
+            return None
+
+    def _accept_capture_audio(
+        self, chunk: np.ndarray, vad: UtteranceCollector, timeout: float,
+        mode: str, *, preroll_turn: int | None = None,
+    ) -> tuple[str, np.ndarray | None]:
+        capture = self._pause_capture
+        status, audio = vad.accept_chunk(chunk, initial_timeout=timeout)
+        if capture is not None:
+            with self.state_lock:
+                if self._pause_capture is capture and capture.mode == mode and (
+                    self.state == mode if preroll_turn is None else capture.turn == preroll_turn
+                ):
+                    if status != "listening":
+                        self._pause_capture = None
+                    else:
+                        try:
+                            capture.observe(chunk, self.audio_io.mic_span(chunk), vad.saw_speech)
+                        except Exception:
+                            # Ignore the observer for this turn; leave authoritative audio intact.
+                            self._pause_capture = None
+        return status, audio
+
     def _start_listening(
         self,
         followup: bool = False,
@@ -686,9 +747,13 @@ class HeyNoteDaemon:
         self.vad.reset()
         self.barge_vad.reset()
         self._barge_speech_streak = 0
+        self._start_pause_capture(turn_id, STATE_LISTENING)
         if preroll:
             for chunk in preroll:
-                self.vad.accept_chunk(chunk, initial_timeout=self.settings.initial_listen_timeout)
+                self._accept_capture_audio(
+                    chunk, self.vad, self.settings.initial_listen_timeout,
+                    STATE_LISTENING, preroll_turn=turn_id,
+                )
         self.performance.event("mic_ready")
         if not self._set_state_for_turn(
             turn_id,
@@ -761,9 +826,12 @@ class HeyNoteDaemon:
         self.dictate_vad.reset()
         self.barge_vad.reset()
         self._barge_speech_streak = 0
+        self._start_pause_capture(turn_id, STATE_DICTATING)
         if preroll:
             for chunk in preroll:
-                self.dictate_vad.accept_chunk(chunk, initial_timeout=10.0)
+                self._accept_capture_audio(
+                    chunk, self.dictate_vad, 10.0, STATE_DICTATING, preroll_turn=turn_id,
+                )
         self.performance.event("mic_ready")
         if not self._set_state_for_turn(turn_id, STATE_DICTATING):
             return
@@ -781,9 +849,12 @@ class HeyNoteDaemon:
         self.dictate_vad.reset()
         self.barge_vad.reset()
         self._barge_speech_streak = 0
+        self._start_pause_capture(turn_id, STATE_NOTE_CAPTURING)
         if preroll:
             for chunk in preroll:
-                self.dictate_vad.accept_chunk(chunk, initial_timeout=10.0)
+                self._accept_capture_audio(
+                    chunk, self.dictate_vad, 10.0, STATE_NOTE_CAPTURING, preroll_turn=turn_id,
+                )
         self.performance.event("mic_ready")
         if not self._set_state_for_turn(turn_id, STATE_NOTE_CAPTURING):
             return
@@ -1665,6 +1736,7 @@ class HeyNoteDaemon:
 
     def reload_extensions(self) -> tuple[int, int, int]:
         """Hot-reload commands.yaml, custom_tools.json, MCP servers, and memory.md without restarting HeyNote.app."""
+        self._discard_pause_capture()
         self._close_mcp_clients()
         self.command_table = load_command_table(
             configured_path=self.settings.commands_path,
@@ -2316,6 +2388,7 @@ class HeyNoteDaemon:
             return
         if self._get_state() in (STATE_SPEAKING, STATE_THINKING):
             self._trigger_barge_in("切换音色", start_listen=False)
+        self._discard_pause_capture()
         self.current_voice = cleaned
         if self.tts is not None:
             self.tts.set_voice(cleaned)
@@ -2490,7 +2563,7 @@ class HeyNoteDaemon:
 
     def run(self, enable_stdin: bool = True) -> None:
         self.audio_io = create_audio_io(self.settings)
-        self.audio_io.performance = self.performance
+        self._attach_audio_observers()
 
         print("=" * 56)
         print('Hey Note 已启动（说 "你好露西" 或按 ⌥ Space 唤醒；⌥ D 语音输入）')
@@ -2591,7 +2664,7 @@ class HeyNoteDaemon:
                             except Exception:
                                 pass
                             self.audio_io = create_audio_io(self.settings)
-                            self.audio_io.performance = self.performance
+                            self._attach_audio_observers()
                             self.wake.reset()
                             self.vad.reset()
                             self.dictate_vad.reset()
@@ -2623,6 +2696,7 @@ class HeyNoteDaemon:
                                 ).start()
                     elif state == STATE_LISTENING:
                         if self._force_finish_capture.is_set():
+                            self._discard_pause_capture()
                             self._force_finish_capture.clear()
                             utterance = self.vad.flush()
                             if utterance is not None and utterance.size >= 1600:
@@ -2648,7 +2722,7 @@ class HeyNoteDaemon:
                             if self.followup_mode
                             else self.settings.initial_listen_timeout
                         )
-                        status, utterance = self.vad.accept_chunk(chunk, initial_timeout=timeout)
+                        status, utterance = self._accept_capture_audio(chunk, self.vad, timeout, state)
                         if status == "utterance" and utterance is not None:
                             turn_id = self._begin_thinking_turn("vad_return")
                             self.worker_thread = threading.Thread(
@@ -2667,6 +2741,7 @@ class HeyNoteDaemon:
                             self._set_state(STATE_IDLE)
                     elif state == STATE_DICTATING:
                         if self._force_finish_capture.is_set():
+                            self._discard_pause_capture()
                             self._force_finish_capture.clear()
                             utterance = self.dictate_vad.flush()
                             if utterance is not None and utterance.size >= 1600:
@@ -2687,9 +2762,7 @@ class HeyNoteDaemon:
                                 self._set_state(STATE_IDLE)
                             consecutive_loop_errors = 0
                             continue
-                        status, utterance = self.dictate_vad.accept_chunk(
-                            chunk, initial_timeout=10.0
-                        )
+                        status, utterance = self._accept_capture_audio(chunk, self.dictate_vad, 10.0, state)
                         if status == "utterance" and utterance is not None:
                             turn_id = self._begin_thinking_turn("vad_return")
                             self.worker_thread = threading.Thread(
@@ -2709,6 +2782,7 @@ class HeyNoteDaemon:
                             self._set_state(STATE_IDLE)
                     elif state == STATE_NOTE_CAPTURING:
                         if self._force_finish_capture.is_set():
+                            self._discard_pause_capture()
                             self._force_finish_capture.clear()
                             utterance = self.dictate_vad.flush()
                             if utterance is not None and utterance.size >= 1600:
@@ -2729,9 +2803,7 @@ class HeyNoteDaemon:
                                 self._set_state(STATE_IDLE)
                             consecutive_loop_errors = 0
                             continue
-                        status, utterance = self.dictate_vad.accept_chunk(
-                            chunk, initial_timeout=10.0
-                        )
+                        status, utterance = self._accept_capture_audio(chunk, self.dictate_vad, 10.0, state)
                         if status == "utterance" and utterance is not None:
                             turn_id = self._begin_thinking_turn("vad_return")
                             self.worker_thread = threading.Thread(

@@ -12,10 +12,15 @@ import sys
 import threading
 import time
 
+from collections import deque
+from dataclasses import dataclass
+import weakref
+
 import numpy as np
 import sounddevice as sd
 
 from .config import PROJECT_ROOT, Settings
+from .turn_pause import MicSpan
 
 _FRAME_HEADER = struct.Struct("<BI")
 _PKT_READY = ord("R")
@@ -50,22 +55,43 @@ def find_audio_bridge_binary(project_root: Path = PROJECT_ROOT) -> Path | None:
     return None
 
 
+@dataclass(frozen=True, slots=True)
+class _PositionedMic:
+    item: object  # PCM or the existing performance stamp
+    span: MicSpan
+
+
 class BaseAudioIO(ABC):
     aec_enabled: bool = False
     performance = None
     _streams = itertools.count(1)
+    _mic_spans = None
+
+    def track_mic_spans(self, recent_chunks: int) -> None:
+        self._mic_spans = deque(maxlen=recent_chunks)
+
+    def mic_span(self, chunk: np.ndarray) -> MicSpan | None:
+        if self._mic_spans is not None:
+            for ref, span in reversed(self._mic_spans):
+                if ref() is chunk:
+                    return span
+        return None
 
     def _put_mic(self, samples: np.ndarray) -> None:
         monitor = self.performance
         item = samples
         if monitor is not None and monitor.enabled:
             item = monitor.stamp(samples, self._stream_version, self._sample_position)
+        if self._mic_spans is not None:
+            item = _PositionedMic(item, MicSpan(self._stream_version, self._sample_position))
         self._sample_position += len(samples)
         try:
             self._mic_queue.put_nowait(item)
         except queue.Full:
             try:
                 old = self._mic_queue.get_nowait()
+                if isinstance(old, _PositionedMic):
+                    old = old.item
                 if isinstance(old, tuple):
                     monitor.received(old, dropped=True)
                 self._mic_queue.put_nowait(item)
@@ -74,6 +100,11 @@ class BaseAudioIO(ABC):
 
     def _get_mic(self, timeout):
         item = self._mic_queue.get(timeout=timeout)
+        if isinstance(item, _PositionedMic):
+            contents = item.item
+            chunk = self.performance.received(contents) if isinstance(contents, tuple) else contents
+            self._mic_spans.append((weakref.ref(chunk), item.span))
+            return chunk
         return self.performance.received(item) if isinstance(item, tuple) else item
 
     @abstractmethod

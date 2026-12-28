@@ -147,6 +147,7 @@ class Settings:
     tts_sample_rate: int = 24000
     vad_threshold: float = 0.55
     vad_min_silence_sec: float = 0.60
+    pause_shadow_enabled: bool = False
     enable_hardware_aec: bool = True
     enable_bilingual_wake_fallback: bool = True
     barge_in_vad_threshold: float = 0.65
@@ -247,6 +248,7 @@ class Settings:
             light_entity_id=os.environ.get("HA_LIGHT_ENTITY_ID", "").strip(),
             vad_threshold=_env_float("VAD_THRESHOLD", 0.55),
             vad_min_silence_sec=_env_float("VAD_MIN_SILENCE_SEC", 0.60),
+            pause_shadow_enabled=_env_bool("HEY_NOTE_PAUSE_SHADOW", False),
             enable_hardware_aec=_env_bool("ENABLE_HARDWARE_AEC", True),
             enable_bilingual_wake_fallback=_env_bool("ENABLE_BILINGUAL_WAKE_FALLBACK", True),
             barge_in_vad_threshold=_env_float("BARGE_IN_VAD_THRESHOLD", 0.65),

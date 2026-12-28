@@ -165,6 +165,12 @@ class UtteranceCollector:
 
             return "listening", None
 
+    @property
+    def saw_speech(self) -> bool:
+        """Whether the current collection has seen speech, without feeding Silero."""
+        with self._lock:
+            return self._saw_speech
+
     def is_speech_chunk(self, samples: np.ndarray) -> bool:
         """Feed chunk into Silero VAD and return True if speech is currently active."""
         audio = np.asarray(samples, dtype=np.float32).reshape(-1)
