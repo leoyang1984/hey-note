@@ -533,6 +533,25 @@ class ConversationEngine:
                                 outcome.interrupted = interrupted
                                 _remember_reply(outcome.spoken_text, interrupted=interrupted)
                                 break
+                    if tc.name == "archive_webpage":
+                        fp = str(res.get("file_path") or res.get("filename") or "")
+                        act = str(res.get("action") or "created")
+                        if act in ("skipped_duplicate", "skipped_existing"):
+                            msg = f"该网页已在知识库中（已去重跳过）：`{fp}`"
+                        elif act == "updated":
+                            msg = f"已更新归档网页：`{fp}`"
+                        else:
+                            msg = f"已收藏完整网页到知识库：`{fp}`"
+                        if is_text_mode:
+                            spoken, interrupted = _deliver_stream(iter([msg]))
+                            outcome.spoken_text = spoken or msg
+                            outcome.interrupted = interrupted
+                            _remember_reply(outcome.spoken_text, interrupted=interrupted)
+                            break
+                        if play_cue_fn is not None:
+                            play_cue_fn("note_saved")
+                        _remember_reply(msg.replace("`", ""))
+                        break
                     if tc.name == "save_note":
                         if is_text_mode:
                             saved_path = str(res.get("path") or res.get("file") or "")

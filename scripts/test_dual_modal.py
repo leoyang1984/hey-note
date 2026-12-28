@@ -539,5 +539,138 @@ class Phase4AwrMcpTests(unittest.TestCase):
                     c.close()
 
 
+class Phase5W2kTests(unittest.TestCase):
+    def test_w2k_missing_dir_and_unmounted_volume_fail_fast(self) -> None:
+        from hey_note.web_tools import run_w2k_collect
+
+        r_empty = run_w2k_collect("https://example.com", output_dir="")
+        self.assertFalse(r_empty["ok"])
+        self.assertEqual(r_empty["error_code"], "W2K_OUTPUT_DIR_NOT_CONFIGURED")
+
+        fake_vol = "/" + "Volumes" + "/NonExistentTestVolume/Clippings"
+        r_unmounted = run_w2k_collect("https://example.com", output_dir=fake_vol)
+        self.assertFalse(r_unmounted["ok"])
+        self.assertEqual(r_unmounted["error_code"], "VOLUME_NOT_MOUNTED")
+
+        r_invalid = run_w2k_collect("ftp://example.com/a", output_dir="/tmp")
+        self.assertFalse(r_invalid["ok"])
+        self.assertEqual(r_invalid["error_code"], "INVALID_URL")
+
+    def test_w2k_json_parser_actions_and_errors(self) -> None:
+        from hey_note.web_tools import parse_w2k_collect_output
+
+        created = parse_w2k_collect_output(
+            0,
+            json.dumps(
+                {
+                    "status": "ok",
+                    "action": "created",
+                    "filePath": "/tmp/vault/My Article.md",
+                    "filename": "My Article.md",
+                    "title": "My Article",
+                    "url": "https://example.com/post",
+                }
+            ),
+            "",
+            "https://example.com/post",
+        )
+        self.assertTrue(created["ok"])
+        self.assertEqual(created["wikilink"], "[[My Article]]")
+        self.assertFalse(created["deduplicated"])
+
+        dedup = parse_w2k_collect_output(
+            0,
+            json.dumps(
+                {
+                    "status": "ok",
+                    "action": "skipped_duplicate",
+                    "filePath": "/tmp/vault/My Article.md",
+                    "filename": "My Article.md",
+                }
+            ),
+            "",
+            "https://example.com/post",
+        )
+        self.assertTrue(dedup["ok"])
+        self.assertTrue(dedup["deduplicated"])
+
+        err = parse_w2k_collect_output(
+            1,
+            json.dumps(
+                {
+                    "status": "error",
+                    "error": {"code": "ACCESS_DENIED", "message": "Login required", "recovery_hint": "Copy text"},
+                }
+            ),
+            "",
+            "https://x.com/i/status/1",
+        )
+        self.assertFalse(err["ok"])
+        self.assertEqual(err["error_code"], "ACCESS_DENIED")
+
+    def test_real_w2k_cli_blocks_local_ssrf_and_links_with_save_note(self) -> None:
+        from hey_note.app import HeyNoteDaemon
+        from hey_note.config import Settings
+        from hey_note.polish import VocabularyStore
+        from hey_note.obsidian_note import LastNoteTracker
+        from hey_note.web_tools import run_w2k_collect
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Real W2K CLI failure path (SSRF blocked) against temp dir
+            res_err = run_w2k_collect(
+                "http://127.0.0.1/",
+                output_dir=td,
+                project_root=PROJECT_ROOT,
+            )
+            self.assertFalse(res_err["ok"])
+            self.assertEqual(res_err["error_code"], "SECURITY_BLOCKED")
+
+            # 2) Scenario 4: archive_webpage -> save_note automatic wikilink + real path feedback
+            inbox = Path(td) / "inbox.md"
+            daemon = HeyNoteDaemon.__new__(HeyNoteDaemon)
+            daemon.settings = Settings(
+                obsidian_inbox_path=str(inbox),
+                obsidian_note_format="bullet",
+                w2k_output_dir=td,
+            )
+            daemon.vocab = VocabularyStore(None)
+            daemon.last_note = LastNoteTracker()
+            daemon._last_selection = None
+            daemon._last_selection_ts = 0.0
+            daemon._last_archived_web = None
+            daemon._last_archived_web_ts = 0.0
+            daemon._emit_activity = lambda _m: None
+            daemon._emit_toast = lambda _m: None
+            daemon._notify_walkie_result = lambda *_a, **_kw: None
+
+            fake_archive = {
+                "ok": True,
+                "action": "created",
+                "file_path": str(Path(td) / "Deep Dive.md"),
+                "filename": "Deep Dive.md",
+                "wikilink": "[[Deep Dive]]",
+                "title": "Deep Dive",
+                "url": "https://example.com/deep",
+                "deduplicated": False,
+            }
+            with patch("hey_note.app.run_w2k_collect", return_value=fake_archive):
+                a_res = daemon._tool_archive_webpage(url="https://example.com/deep")
+            self.assertTrue(a_res["ok"])
+
+            from hey_note.app import _turn_audio_ctx
+            _turn_audio_ctx.silent = True
+            try:
+                n_res = daemon._tool_save_note_rich(
+                    {"content": "这篇文章强调了双模态解耦", "include_selection_source": True}
+                )
+            finally:
+                _turn_audio_ctx.silent = False
+            self.assertTrue(n_res["ok"])
+            self.assertEqual(n_res["path"], str(inbox))
+            saved_md = inbox.read_text(encoding="utf-8")
+            self.assertIn("[[Deep Dive]]", saved_md)
+            self.assertIn("https://example.com/deep", saved_md)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

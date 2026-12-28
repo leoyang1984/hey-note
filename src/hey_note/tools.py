@@ -125,6 +125,7 @@ def build_core_registry(
     manage_reminder_fn: Callable[[str, str, float | None, str, bool], dict[str, Any]] | None = None,
     save_note_rich_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     modify_last_note_fn: Callable[[str, str, list[str]], dict[str, Any]] | None = None,
+    archive_webpage_fn: Callable[[str, list[str], str, bool], dict[str, Any]] | None = None,
     allowed_apps: Iterable[str] | None = None,
     light_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> ToolRegistry:
@@ -613,6 +614,50 @@ def build_core_registry(
             risk_level="write",
         )
     )
+
+    if archive_webpage_fn is not None:
+        reg.register(
+            ToolSpec(
+                name="archive_webpage",
+                description=(
+                    "使用 Web2Knowledge（W2K）收藏/归档完整网页原文到知识库剪藏目录"
+                    "（含标准 YAML Frontmatter、URL/哈希去重与索引；不覆盖用户已有修改）。"
+                    "区别于 save_note（个人速记、翻译、理解分析追加到每日收件箱）。"
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "url": {
+                            "type": "string",
+                            "description": "要归档的 http/https 网址；若留空则尝试使用当前活动网页上下文。",
+                        },
+                        "tags": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "可选标签列表（仅用户明确要求时填写）。",
+                        },
+                        "output_dir": {
+                            "type": "string",
+                            "description": "可选归档目录覆盖，默认使用配置的 W2K_OUTPUT_DIR。",
+                        },
+                        "update": {
+                            "type": "boolean",
+                            "description": "若内容变化是否覆盖更新已有文件，默认 false（保护已有编辑）。",
+                        },
+                    },
+                },
+                handler=lambda args: archive_webpage_fn(
+                    str(args.get("url", "")).strip(),
+                    [str(t).strip() for t in (args.get("tags") or []) if str(t).strip()]
+                    if isinstance(args.get("tags"), list)
+                    else [],
+                    str(args.get("output_dir", "")).strip(),
+                    bool(args.get("update", False)),
+                ),
+                capability_summary="用 W2K 将完整网页归档到 Obsidian 剪藏目录（去重、Frontmatter、索引）",
+                risk_level="write",
+            )
+        )
 
     if light_fn is not None:
         from .home_assistant import ACTIONS, LIGHT_EFFECTS

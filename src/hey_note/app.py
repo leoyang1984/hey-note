@@ -70,6 +70,7 @@ from .router import (
 from .sounds import play_done, play_ready_tone, play_sleep, play_wake
 from .stt import SenseVoiceSTT
 from .tools import build_core_registry
+from .web_tools import run_w2k_collect
 from .home_assistant import HomeLight, light_status
 from .interaction import (
     ContextSnapshot,
@@ -1182,6 +1183,62 @@ class HeyNoteDaemon:
             return None
         return self._last_selection
 
+    def _get_fresh_archived_web(self, max_age_sec: float = 300.0) -> dict[str, str] | None:
+        if self._last_archived_web is None:
+            return None
+        if (time.monotonic() - self._last_archived_web_ts) > max_age_sec:
+            return None
+        return self._last_archived_web
+
+    def _tool_archive_webpage(
+        self,
+        url: str = "",
+        tags: list[str] | None = None,
+        output_dir: str = "",
+        update: bool = False,
+    ) -> dict[str, object]:
+        target_url = (url or "").strip()
+        if not target_url:
+            panel_ctx = getattr(_turn_audio_ctx, "panel_context", None)
+            if panel_ctx is not None and panel_ctx.active_url():
+                target_url = panel_ctx.active_url()
+        if not target_url:
+            return {"ok": False, "error_code": "MISSING_URL", "error": "未提供网址且当前无活动网页上下文。"}
+        target_dir = (output_dir or "").strip() or self.settings.w2k_output_dir
+        res = run_w2k_collect(
+            url=target_url,
+            output_dir=target_dir,
+            tags=tags,
+            update=update,
+            w2k_cli_path=self.settings.w2k_cli_path,
+            proxy_url=self.settings.web_proxy_url,
+            project_root=self.settings.project_root,
+        )
+        if res.get("ok"):
+            self._last_archived_web = {
+                "url": str(res.get("url", target_url)),
+                "title": str(res.get("title", "")),
+                "filename": str(res.get("filename", "")),
+                "file_path": str(res.get("file_path", "")),
+                "wikilink": str(res.get("wikilink", "")),
+                "action": str(res.get("action", "")),
+            }
+            self._last_archived_web_ts = time.monotonic()
+            print(
+                f"[Tool:archive_webpage] {res.get('action')} -> {res.get('file_path')}",
+                flush=True,
+            )
+            self._emit_activity(f"已归档网页：{res.get('filename')}")
+            self._emit_toast("已归档到剪藏目录" if not res.get("deduplicated") else "网页已存在（已去重）")
+            if not _is_silent_turn():
+                play_done()
+        else:
+            print(f"[Tool:archive_webpage] 失败: {res.get('error_code')} {res.get('error')}", flush=True)
+            self._emit_activity(f"归档失败：{res.get('error_code', 'error')}")
+            if not _is_silent_turn():
+                play_sleep()
+        return res
+
     def _tool_save_note_rich(self, args: dict[str, object]) -> dict[str, object]:
         raw_content = str(args.get("content", "")).strip()
         raw_quote = str(args.get("quote", "")).strip()
@@ -1195,6 +1252,14 @@ class HeyNoteDaemon:
         tags = [str(t).strip() for t in raw_tags] if isinstance(raw_tags, list) else []
 
         cleaned_content = self.vocab.apply_local_replacements(strip_note_command_tail(raw_content)) if raw_content else ""
+        # If the user just archived a webpage in the same session, link it automatically via wikilink.
+        archived = self._get_fresh_archived_web()
+        if archived is not None and (include_sel_src or (source_url and source_url == archived.get("url"))):
+            wl = archived.get("wikilink", "")
+            if wl and wl not in cleaned_content:
+                cleaned_content = f"{cleaned_content}\n\n关联原文：{wl}".strip()
+            source_title = source_title or archived.get("title", "")
+            source_url = source_url or archived.get("url", "")
         if use_last_sel:
             sel = self._get_fresh_selection()
             if sel is None or not sel.get("text"):
@@ -1847,6 +1912,7 @@ class HeyNoteDaemon:
             manage_reminder_fn=self._tool_manage_reminder,
             save_note_rich_fn=self._tool_save_note_rich,
             modify_last_note_fn=self._tool_modify_last_note,
+            archive_webpage_fn=self._tool_archive_webpage,
             allowed_apps=tuple(self.command_table.apps.keys()),
         )
 
