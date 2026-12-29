@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -29,6 +30,15 @@ _STOP_SOURCE_WORDS = frozenset(
 
 _CONTROL_TARGET_WORDS = frozenset(
     {"退出", "退下", "休眠", "取消", "停止", "闭嘴", "待机", "撤回", "发送"}
+)
+
+_ASCII_STOP_WORDS = frozenset(
+    {
+        "in", "on", "to", "or", "at", "by", "of", "is", "it", "an", "as", "be",
+        "do", "go", "if", "me", "my", "no", "ok", "so", "up", "us", "we",
+        "the", "and", "for", "are", "but", "not", "you", "all", "can", "was",
+        "one", "out", "has", "get", "set", "new", "old", "now", "how", "why",
+    }
 )
 
 CHAT_APPS: tuple[str, ...] = (
@@ -116,7 +126,9 @@ _BUILTIN_VOCABULARY: tuple[tuple[str, tuple[str, ...]], ...] = (
 class VocabularyEntry:
     term: str
     sounds_like: tuple[str, ...] = ()
+    word_aliases: tuple[str, ...] = ()
     exact_aliases: tuple[str, ...] = ()
+    hint_aliases: tuple[str, ...] = ()
 
 
 def _compact_vocab_text(text: str) -> str:
@@ -139,7 +151,23 @@ class VocabularyStore:
         self.entries: tuple[VocabularyEntry, ...] = ()
         self._exact_map: dict[str, str] = {}
         self._local_patterns: tuple[tuple[re.Pattern[str], str], ...] = ()
+        self._word_patterns: tuple[tuple[re.Pattern[str], str], ...] = ()
+        self._reload_listeners: list[Callable[[], None]] = []
         self._load_locked(self._configured_path)
+
+    def add_reload_listener(self, cb: Callable[[], None]) -> None:
+        with self._lock:
+            if cb not in self._reload_listeners:
+                self._reload_listeners.append(cb)
+
+    def _notify_reload_listeners(self) -> None:
+        with self._lock:
+            listeners = list(self._reload_listeners)
+        for cb in listeners:
+            try:
+                cb()
+            except Exception:
+                pass
 
     def _resolve_file(self, vocabulary_path: Path | None) -> Path | None:
         candidates: list[Path] = []
@@ -172,21 +200,31 @@ class VocabularyStore:
     def _rebuild_indices_locked(self, entries: tuple[VocabularyEntry, ...]) -> None:
         self.entries = entries
         exact_map: dict[str, str] = {}
-        pairs: list[tuple[re.Pattern[str], str, int]] = []
+        cjk_pairs: list[tuple[re.Pattern[str], str, int]] = []
+        word_pairs: list[tuple[re.Pattern[str], str, int]] = []
         for entry in entries:
             for alias in entry.exact_aliases:
                 key = _compact_vocab_text(alias)
                 if len(key) >= 2 and key not in _STOP_SOURCE_WORDS:
                     exact_map[key] = entry.term
+            for alias in entry.word_aliases:
+                cleaned = _clean_vocab_token(alias)
+                low = cleaned.lower()
+                if len(low) < 2 or not cleaned.isascii() or low in _ASCII_STOP_WORDS:
+                    continue
+                pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(cleaned)}(?![A-Za-z0-9])", re.IGNORECASE)
+                word_pairs.append((pattern, entry.term, len(cleaned)))
             for alias in entry.sounds_like:
                 cleaned = _clean_vocab_token(alias)
                 if len(cleaned) < 2 or cleaned.isascii() or cleaned in _STOP_SOURCE_WORDS:
                     continue
                 pattern = re.compile(re.escape(cleaned), re.IGNORECASE)
-                pairs.append((pattern, entry.term, len(cleaned)))
-        pairs.sort(key=lambda item: item[2], reverse=True)
+                cjk_pairs.append((pattern, entry.term, len(cleaned)))
+        cjk_pairs.sort(key=lambda item: item[2], reverse=True)
+        word_pairs.sort(key=lambda item: item[2], reverse=True)
         self._exact_map = exact_map
-        self._local_patterns = tuple((pat, term) for pat, term, _ in pairs)
+        self._local_patterns = tuple((pat, term) for pat, term, _ in cjk_pairs)
+        self._word_patterns = tuple((pat, term) for pat, term, _ in word_pairs)
 
     def _load_locked(self, vocabulary_path: Path | None) -> None:
         resolved = self._resolve_file(vocabulary_path)
@@ -202,23 +240,16 @@ class VocabularyStore:
                         term = str(item.get("term", "")).strip()
                         if not term:
                             continue
-                        raw_sounds = item.get("sounds_like") or []
-                        sounds = tuple(
-                            str(s).strip()
-                            for s in raw_sounds
-                            if isinstance(s, str) and s.strip()
-                        )
-                        raw_exact = item.get("exact_aliases") or []
-                        exacts = tuple(
-                            str(s).strip()
-                            for s in raw_exact
-                            if isinstance(s, str) and s.strip()
-                        )
+                        def _str_tuple(key: str) -> tuple[str, ...]:
+                            raw = item.get(key) or []
+                            return tuple(str(s).strip() for s in raw if isinstance(s, str) and s.strip())
                         loaded.append(
                             VocabularyEntry(
                                 term=term,
-                                sounds_like=sounds,
-                                exact_aliases=exacts,
+                                sounds_like=_str_tuple("sounds_like"),
+                                word_aliases=_str_tuple("word_aliases"),
+                                exact_aliases=_str_tuple("exact_aliases"),
+                                hint_aliases=_str_tuple("hint_aliases"),
                             )
                         )
                     self.source_path = resolved
@@ -246,14 +277,28 @@ class VocabularyStore:
         )
 
     def reload_if_changed(self) -> bool:
-        """Reload vocabulary from disk if the underlying file changed (cross-process sync)."""
+        """Reload vocabulary from disk if changed, notifying listeners so no caller swallows updates."""
+        changed = False
         with self._lock:
             resolved = self._resolve_file(self._configured_path)
             sig = self._stat_sig(resolved)
-            if resolved == self.source_path and sig == self._file_sig:
-                return False
-            self._load_locked(self._configured_path)
-            return True
+            if resolved != self.source_path or sig != self._file_sig:
+                self._load_locked(self._configured_path)
+                changed = True
+        if changed:
+            self._notify_reload_listeners()
+        return changed
+
+    def apply_exact_only(self, text: str) -> str:
+        """Apply only exact whole-utterance aliases (safe for dictation/note cancel checks)."""
+        if not text:
+            return text
+        self.reload_if_changed()
+        with self._lock:
+            compact = _compact_vocab_text(text)
+            if compact and compact in self._exact_map:
+                return self._exact_map[compact]
+            return text
 
     def apply_local_replacements(self, text: str) -> str:
         if not text:
@@ -266,6 +311,8 @@ class VocabularyStore:
             result = text
             for pattern, term in self._local_patterns:
                 result = pattern.sub(term, result)
+            for pattern, term in self._word_patterns:
+                result = pattern.sub(term, result)
             return result
 
     def has_alias(self, wrong: str, right: str = "") -> bool:
@@ -275,13 +322,13 @@ class VocabularyStore:
             for entry in self.entries:
                 if rk and _compact_vocab_text(entry.term) != rk:
                     continue
-                for alias in (*entry.sounds_like, *entry.exact_aliases):
+                for alias in (*entry.sounds_like, *entry.word_aliases, *entry.exact_aliases, *entry.hint_aliases):
                     if _compact_vocab_text(alias) == wk:
                         return True
         return False
 
     def validate_alias(self, wrong: str, right: str, mode: str = "auto") -> tuple[bool, str, str]:
-        """Validate a proposed alias against 4 anti-poisoning guardrails.
+        """Validate a proposed alias against anti-poisoning guardrails.
 
         Returns (ok, resolved_mode_or_error, human_reason).
         """
@@ -303,24 +350,24 @@ class VocabularyStore:
         if req_mode == "auto":
             if r in _CONTROL_TARGET_WORDS:
                 resolved_mode = "exact"
-            elif w.isascii():
-                resolved_mode = "exact" if len(wk) <= 4 else "hint"
+            elif w.isascii() and wk in _ASCII_STOP_WORDS:
+                resolved_mode = "hint"
             else:
                 resolved_mode = "substring"
         else:
             resolved_mode = req_mode
 
-        if resolved_mode == "substring" and w.isascii() and len(wk) <= 4:
+        if resolved_mode == "substring" and w.isascii() and wk in _ASCII_STOP_WORDS:
             return (
                 False,
-                "ascii_short_substring",
-                f"短英文词“{w}”不支持子串盲替（易误伤），请改用 exact（整句精确）或 hint（提示词）。",
+                "ascii_stop_word",
+                f"常见英文词“{w}”易误伤正常句子，请改用 exact（整句精确）或 hint（仅提示大脑）。",
             )
 
         with self._lock:
             for entry in self.entries:
                 if _compact_vocab_text(entry.term) == wk:
-                    for alias in (*entry.sounds_like, *entry.exact_aliases):
+                    for alias in (*entry.sounds_like, *entry.word_aliases, *entry.exact_aliases, *entry.hint_aliases):
                         if _compact_vocab_text(alias) == rk:
                             return False, "cycle_detected", f"已存在反向规则“{r} → {w}”，为避免环路已拦截。"
         return True, resolved_mode, ""
@@ -340,6 +387,14 @@ class VocabularyStore:
         self._load_locked(self._configured_path if self._configured_path is not None else target)
         return target
 
+    @staticmethod
+    def _field_for_alias(wrong: str, resolved_mode: str) -> str:
+        if resolved_mode == "exact":
+            return "exact_aliases"
+        if resolved_mode == "hint":
+            return "hint_aliases"
+        return "word_aliases" if wrong.isascii() else "sounds_like"
+
     def add_alias(self, wrong: str, right: str, mode: str = "auto") -> dict[str, Any]:
         w = _clean_vocab_token(wrong)
         r = _clean_vocab_token(right)
@@ -347,8 +402,9 @@ class VocabularyStore:
         if not ok:
             return {"ok": False, "error": resolved_or_err, "message": reason}
         resolved_mode = resolved_or_err
-        field_name = "exact_aliases" if resolved_mode == "exact" else "sounds_like"
+        field_name = self._field_for_alias(w, resolved_mode)
 
+        changed = False
         with self._lock:
             self.reload_if_changed()
             doc = json.loads(json.dumps(self._raw_doc))
@@ -368,10 +424,24 @@ class VocabularyStore:
             if target_item is None:
                 target_item = {"term": r}
                 raw_entries.append(target_item)
+            # Remove from other alias lists under same term when mode changed
+            for other in ("sounds_like", "word_aliases", "exact_aliases", "hint_aliases"):
+                if other == field_name:
+                    continue
+                vals = target_item.get(other)
+                if isinstance(vals, list):
+                    kept = [x for x in vals if _compact_vocab_text(str(x)) != wk]
+                    if len(kept) != len(vals):
+                        changed = True
+                        if kept:
+                            target_item[other] = kept
+                        else:
+                            target_item.pop(other, None)
             existing = target_item.get(field_name)
             if not isinstance(existing, list):
                 existing = []
-            if any(_compact_vocab_text(str(x)) == wk for x in existing):
+            already = any(_compact_vocab_text(str(x)) == wk for x in existing)
+            if already and not changed:
                 return {
                     "ok": True,
                     "already_exists": True,
@@ -381,10 +451,12 @@ class VocabularyStore:
                     "field": field_name,
                     "path": str(self._target_write_path()),
                 }
-            existing.append(w)
+            if not already:
+                existing.append(w)
             target_item[field_name] = existing
             doc["entries"] = raw_entries
             saved_path = self._save_doc_locked(doc)
+        self._notify_reload_listeners()
 
         return {
             "ok": True,
@@ -416,7 +488,7 @@ class VocabularyStore:
                     continue
                 if rk and _compact_vocab_text(str(item.get("term", ""))) != rk:
                     continue
-                for fname in ("sounds_like", "exact_aliases"):
+                for fname in ("sounds_like", "word_aliases", "exact_aliases", "hint_aliases"):
                     vals = item.get(fname)
                     if isinstance(vals, list):
                         new_vals = [x for x in vals if _compact_vocab_text(str(x)) != wk]
@@ -429,6 +501,7 @@ class VocabularyStore:
             if removed == 0:
                 return {"ok": False, "error": "not_found", "message": f"未找到关于“{w}”的规则。"}
             saved_path = self._save_doc_locked(doc)
+        self._notify_reload_listeners()
         return {"ok": True, "removed": removed, "wrong": w, "right": r, "path": str(saved_path)}
 
     def list_custom_rules(self) -> list[dict[str, str]]:
@@ -438,10 +511,28 @@ class VocabularyStore:
             for entry in self.entries:
                 for alias in entry.exact_aliases:
                     rules.append({"wrong": alias, "right": entry.term, "mode": "exact"})
+                for alias in entry.word_aliases:
+                    rules.append({"wrong": alias, "right": entry.term, "mode": "word"})
+                for alias in entry.hint_aliases:
+                    rules.append({"wrong": alias, "right": entry.term, "mode": "hint"})
                 for alias in entry.sounds_like:
                     mode = "hint" if alias.isascii() else "substring"
                     rules.append({"wrong": alias, "right": entry.term, "mode": mode})
         return rules
+
+    def list_all_entries(self) -> list[dict[str, Any]]:
+        self.reload_if_changed()
+        out: list[dict[str, Any]] = []
+        with self._lock:
+            for entry in self.entries:
+                out.append({
+                    "term": entry.term,
+                    "sounds_like": list(entry.sounds_like),
+                    "word_aliases": list(entry.word_aliases),
+                    "exact_aliases": list(entry.exact_aliases),
+                    "hint_aliases": list(entry.hint_aliases),
+                })
+        return out
 
     def domain_vocabulary_str(self) -> str:
         with self._lock:
@@ -451,7 +542,7 @@ class VocabularyStore:
         hints: list[str] = []
         with self._lock:
             for entry in self.entries:
-                all_aliases = (*entry.sounds_like, *entry.exact_aliases)
+                all_aliases = (*entry.sounds_like, *entry.word_aliases, *entry.exact_aliases, *entry.hint_aliases)
                 if all_aliases:
                     hints.append(f"{'/'.join(all_aliases)}→{entry.term}")
         return "；".join(hints)
@@ -589,7 +680,7 @@ class DictationPolisher:
 
         if not enabled or self.brain is None or content_len < self.min_chars:
             out = re.sub(r"[。.]$", "", local_text) if scene == "chat" else local_text
-            return out, {"scene": scene, "used_llm": False, "ms": 0}
+            return out, {"scene": scene, "used_llm": False, "ms": 0, "local_text": local_text}
 
         t0 = time.perf_counter()
         prompt = build_polish_system_prompt(scene, self.vocab)
@@ -599,8 +690,8 @@ class DictationPolisher:
             if polished:
                 if local_text.isascii() and polished.endswith("。"):
                     polished = polished[:-1]
-                return polished, {"scene": scene, "used_llm": True, "ms": elapsed_ms}
-            return local_text, {"scene": scene, "used_llm": True, "ms": elapsed_ms}
+                return polished, {"scene": scene, "used_llm": True, "ms": elapsed_ms, "local_text": local_text}
+            return local_text, {"scene": scene, "used_llm": True, "ms": elapsed_ms, "local_text": local_text}
         except Exception:
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
             return local_text, {
@@ -608,4 +699,5 @@ class DictationPolisher:
                 "used_llm": False,
                 "ms": elapsed_ms,
                 "fallback": True,
+                "local_text": local_text,
             }

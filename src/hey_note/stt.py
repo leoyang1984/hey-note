@@ -235,7 +235,7 @@ class TinyASRSTT:
         self.lang = lang_clean
         self.beam = max(0, int(beam))
         self._context_title = (context_title or "").strip().encode("utf-8") or None
-        self._base_context_words = context_words
+        self._static_context_words = ""
         merged_desc = _merge_context_words(DEFAULT_TINYASR_CONTEXT_WORDS, context_words)
         self._context_desc = merged_desc.encode("utf-8") if merged_desc else None
         self._context_score = float(context_score)
@@ -243,7 +243,7 @@ class TinyASRSTT:
     def update_context_words(self, extra_words: str) -> None:
         merged = _merge_context_words(
             DEFAULT_TINYASR_CONTEXT_WORDS,
-            self._base_context_words,
+            self._static_context_words,
             extra_words,
         )
         encoded = merged.encode("utf-8") if merged else None
@@ -343,6 +343,7 @@ def create_stt(
                 context_score=settings.tinyasr_context_score,
                 beam=settings.tinyasr_beam,
             )
+            engine._static_context_words = str(getattr(settings, "tinyasr_context_words", "") or "")
             print(
                 f"[Init] TinyASR 本地识别引擎已就绪 "
                 f"(v{engine.api_version}, langs={list(engine.langs)}, threads={num_threads})"

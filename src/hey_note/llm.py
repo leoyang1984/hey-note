@@ -31,6 +31,7 @@ def build_system_prompt(
     domain_vocab: str = "",
     capabilities_text: str = "",
     personal_memory: str = "",
+    vocab_hints: str = "",
 ) -> str:
     prompt = _BASE_SYSTEM_PROMPT
     mem = personal_memory.strip()
@@ -40,8 +41,14 @@ def build_system_prompt(
     if caps:
         prompt += f"\n\n【当前已注册工具与真实能力边界】\n{caps}"
     cleaned_vocab = domain_vocab.strip()
-    if cleaned_vocab:
-        prompt += f"\n\n【常见专有名词参考（结合语义纠错，勿生硬乱套）】\n{cleaned_vocab}。"
+    cleaned_hints = vocab_hints.strip()
+    if cleaned_vocab or cleaned_hints:
+        section = "\n\n【常见专有名词参考（结合语义纠错，勿生硬乱套）】"
+        if cleaned_vocab:
+            section += f"\n{cleaned_vocab}。"
+        if cleaned_hints:
+            section += f"\n常见近音/误识别映射参考：{cleaned_hints}。"
+        prompt += section
     return prompt
 
 
@@ -188,6 +195,7 @@ class DeepSeekBrain:
         tools_schema: list[dict[str, Any]] | None = None,
         capabilities_text: str = "",
         personal_memory: str = "",
+        vocab_hints: str = "",
     ) -> None:
         self._api_key = api_key
         self._model = model
@@ -201,6 +209,7 @@ class DeepSeekBrain:
             domain_vocab,
             capabilities_text,
             personal_memory=personal_memory,
+            vocab_hints=vocab_hints,
         )
         self._history: list[dict[str, Any]] = []
         self._history_lock = threading.RLock()
@@ -287,13 +296,15 @@ class DeepSeekBrain:
         capabilities_text: str,
         domain_vocab: str = "",
         personal_memory: str = "",
+        vocab_hints: str = "",
     ) -> None:
-        """Hot-reload tool schemas, dynamic capability boundaries, and personal memory."""
+        """Hot-reload tool schemas, dynamic capability boundaries, personal memory, and vocab hints."""
         self._tools_schema = list(tools_schema)
         self._system_prompt = build_system_prompt(
             domain_vocab,
             capabilities_text,
             personal_memory=personal_memory,
+            vocab_hints=vocab_hints,
         )
 
     def _trim_history(self) -> None:

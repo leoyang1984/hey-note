@@ -101,8 +101,20 @@ STATE_PANEL_LISTENING = "PANEL_LISTENING"
 STATE_THINKING = "THINKING"
 
 _TEACH_VOCAB_RE = re.compile(
-    r"(?:以后|记住|帮我记|词表|把).{0,14}(?:听到|听成|听错|当作|当成|就是|纠正|改成|映射)"
+    r"(?:以后|记住|帮我记|词表|规则|把).{0,18}(?:听到|听成|听错|当作|当成|就是|其实是|纠正|改成|映射|删掉|删除|移除|去掉)"
+    r"|(?:单独)?(?:听到|听成|听错).{1,14}(?:当作|当成|就是|其实是|改成)"
+    r"|(?:词表|纠错规则).{0,12}(?:看|查|列表|哪些|删|移|建议|采纳|忽略|在不在)"
+    r"|(?:删掉|删除|移除|去掉|查看|看看).{0,10}(?:词表|纠错规则)"
 )
+
+
+def _is_vocab_meta_utterance(text: str) -> bool:
+    s = (text or "").strip()
+    if not s:
+        return False
+    if re.match(r"^/vocab\b", s, re.IGNORECASE):
+        return True
+    return bool(_TEACH_VOCAB_RE.search(s))
 STATE_SPEAKING = "SPEAKING"
 STATE_MUTED = "MUTED"
 _BARGE_PREROLL_CHUNKS = 12  # 1.2 s at 100 ms per AEC frame
@@ -262,6 +274,7 @@ class HeyNoteDaemon:
             min_speech_duration=0.06,
         )
         self.vocab = VocabularyStore(settings.vocabulary_path)
+        self.vocab.add_reload_listener(self._sync_vocab_hot_reload)
         self.vocab_learner = VocabCandidateStore(settings.project_root / "vocab_candidates.json")
         vocab_terms = " ".join(e.term for e in self.vocab.entries if e.term)
         self.stt: SenseVoiceSTT | TinyASRSTT = create_stt(
@@ -314,6 +327,7 @@ class HeyNoteDaemon:
                 base_url=settings.deepseek_base_url,
                 disable_thinking=settings.deepseek_disable_thinking,
                 domain_vocab=self.vocab.domain_vocabulary_str(),
+                vocab_hints=self.vocab.sounds_like_hints_str(),
                 tools_schema=self.registry.openai_schemas(),
                 capabilities_text=self.registry.describe_capabilities(),
                 personal_memory=self.personal_memory,
@@ -373,6 +387,7 @@ class HeyNoteDaemon:
                 base_url=settings.deepseek_base_url,
                 disable_thinking=settings.deepseek_disable_thinking,
                 domain_vocab=self.vocab.domain_vocabulary_str(),
+                vocab_hints=self.vocab.sounds_like_hints_str(),
                 tools_schema=self.registry.openai_schemas(),
                 capabilities_text=self.registry.describe_capabilities(),
                 personal_memory=self.personal_memory,
@@ -1281,7 +1296,8 @@ class HeyNoteDaemon:
             )
         if meta.get("used_llm") and final_body and final_body != body.strip():
             try:
-                added = self.vocab_learner.record_polish_diff(body, final_body, vocab=self.vocab)
+                base_src = str(meta.get("local_text") or body)
+                added = self.vocab_learner.record_polish_diff(base_src, final_body, vocab=self.vocab)
                 if added:
                     print(f"[VocabLearn] 新增 {added} 条候选词对")
             except Exception:
@@ -1714,11 +1730,17 @@ class HeyNoteDaemon:
         )
         if needs_llm_polish and not _is_silent_turn():
             self._emit_state(STATE_THINKING, "正在润色文本…")
-        final_body, _meta = self.polisher.polish(
+        final_body, meta = self.polisher.polish(
             text,
             app_name=app_name,
             enabled=self.dictation_polish_enabled,
         )
+        if meta.get("used_llm") and final_body and final_body != text.strip():
+            try:
+                base_src = str(meta.get("local_text") or text)
+                self.vocab_learner.record_polish_diff(base_src, final_body, vocab=self.vocab)
+            except Exception:
+                pass
         if tool_turn_cancelled():
             return {"ok": False, "error": "turn_cancelled"}
         ok, reason = perf.action(
@@ -2045,6 +2067,12 @@ class HeyNoteDaemon:
                     f"[NotePolish | llm={meta.get('used_llm')} | {meta.get('ms')}ms] "
                     f"{raw_text!r} -> {final_text!r}"
                 )
+            if meta.get("used_llm") and final_text and final_text != stripped.strip():
+                try:
+                    base_src = str(meta.get("local_text") or stripped)
+                    self.vocab_learner.record_polish_diff(base_src, final_text, vocab=self.vocab)
+                except Exception:
+                    pass
             path, bullet, is_custom = perf.action(
                 append_quick_note,
                 final_text,
@@ -2101,7 +2129,8 @@ class HeyNoteDaemon:
                 self._set_state_for_turn(turn_id, STATE_IDLE)
                 return
             print(f"[Note | {stt_ms}ms] {cleaned}")
-            intent = match_intent(cleaned, self.settings.app_aliases)
+            route_text = self.vocab.apply_exact_only(cleaned) if hasattr(self, "vocab") else cleaned
+            intent = match_intent(route_text if isinstance(route_text, str) else cleaned, self.settings.app_aliases)
             if intent.kind == "sleep":
                 print("[Note] 已取消速记")
                 self._emit_activity("已取消语音速记")
@@ -2137,7 +2166,8 @@ class HeyNoteDaemon:
                 return
 
             print(f"[Dictate | {stt_ms}ms] {cleaned}")
-            intent = match_intent(cleaned, self.settings.app_aliases)
+            route_text = self.vocab.apply_exact_only(cleaned) if hasattr(self, "vocab") else cleaned
+            intent = match_intent(route_text if isinstance(route_text, str) else cleaned, self.settings.app_aliases)
             if intent.kind == "sleep":
                 print("[Dictate] 已取消输入")
                 self._emit_activity("已取消语音输入")
@@ -2188,6 +2218,7 @@ class HeyNoteDaemon:
             except Exception:
                 pass
         domain_vocab = self.vocab.domain_vocabulary_str()
+        vocab_hints = self.vocab.sounds_like_hints_str()
         for brain in (getattr(self, "brain", None), getattr(self, "panel_brain", None)):
             if brain is not None and hasattr(self, "registry"):
                 try:
@@ -2196,14 +2227,49 @@ class HeyNoteDaemon:
                         capabilities_text=self.registry.describe_capabilities(),
                         domain_vocab=domain_vocab,
                         personal_memory=self.personal_memory,
+                        vocab_hints=vocab_hints,
                     )
                 except Exception:
                     pass
 
+    def _handle_vocab_slash_command(self, raw: str) -> tuple[bool, str]:
+        m = re.match(r"^/vocab(?:\s+(.*))?$", (raw or "").strip(), re.IGNORECASE)
+        if not m:
+            return False, ""
+        body = (m.group(1) or "").strip()
+        if not body or body.lower() == "list":
+            entries = self.vocab.list_all_entries()
+            rules = self.vocab.list_custom_rules()
+            lines = [f"当前词表共 {len(entries)} 个专词、{len(rules)} 条纠错规则："]
+            for r in rules[:40]:
+                lines.append(f"- `{r['wrong']}` → `{r['right']}` ({r['mode']})")
+            return True, "\n".join(lines)
+        m_del = re.match(r"^(?:del|rm|remove)\s+(.+)$", body, re.IGNORECASE)
+        if m_del:
+            res = self.vocab.remove_alias(m_del.group(1).strip())
+            if res.get("ok"):
+                return True, f"已移除规则：`{res['wrong']}`。"
+            return True, f"未移除：{res.get('message', res.get('error', ''))}"
+        if "=" in body:
+            wrong, right_part = body.split("=", 1)
+            mode = "auto"
+            if ":" in right_part:
+                right, mode_raw = right_part.rsplit(":", 1)
+                if mode_raw.strip().lower() in ("auto", "exact", "substring", "hint"):
+                    mode = mode_raw.strip().lower()
+                else:
+                    right = right_part
+            else:
+                right = right_part
+            res = self.vocab.add_alias(wrong.strip(), right.strip(), mode=mode)
+            if res.get("ok"):
+                return True, f"已记住：`{res['wrong']}` → `{res['right']}`（模式：`{res['mode']}`，立即生效）。"
+            return True, f"添加失败：{res.get('message', res.get('error', ''))}"
+        return True, "用法：`/vocab 错词=正词`（可选 `:exact` / `:substring` / `:hint`）、`/vocab del 错词` 或 `/vocab list`。"
+
     def _tool_learn_vocabulary_alias(self, wrong: str, right: str, mode: str = "auto") -> dict:
         res = self.vocab.add_alias(wrong, right, mode=mode)
         if res.get("ok"):
-            self._sync_vocab_hot_reload()
             print(
                 f"[Vocab] 已记住规则: {res['wrong']} -> {res['right']} (mode={res['mode']})",
                 flush=True,
@@ -2214,12 +2280,12 @@ class HeyNoteDaemon:
     def _tool_manage_vocabulary(self, action: str, wrong: str = "", right: str = "", index: int = 0) -> dict:
         act = (action or "").strip().lower()
         if act == "list":
+            entries = self.vocab.list_all_entries()
             rules = self.vocab.list_custom_rules()
-            return {"ok": True, "count": len(rules), "rules": rules[:30]}
+            return {"ok": True, "entry_count": len(entries), "rule_count": len(rules), "rules": rules, "terms": [e["term"] for e in entries]}
         if act == "remove":
             res = self.vocab.remove_alias(wrong, right)
             if res.get("ok"):
-                self._sync_vocab_hot_reload()
                 print(f"[Vocab] 已移除规则: {wrong} (removed={res.get('removed')})", flush=True)
             return res
         if act == "review_candidates":
@@ -2237,7 +2303,6 @@ class HeyNoteDaemon:
             if act == "accept_candidate":
                 res = self.vocab_learner.accept(w, r, self.vocab)
                 if res.get("ok"):
-                    self._sync_vocab_hot_reload()
                     print(f"[VocabLearn] 已采纳候选: {w} -> {r}", flush=True)
                 return res
             res = self.vocab_learner.reject(w, r)
@@ -2285,6 +2350,7 @@ class HeyNoteDaemon:
                 capabilities_text=new_registry.describe_capabilities(),
                 domain_vocab=self.vocab.domain_vocabulary_str(),
                 personal_memory=self.personal_memory,
+                vocab_hints=self.vocab.sounds_like_hints_str(),
             )
         if self.panel_brain is not None:
             self.panel_brain.update_tools(
@@ -2292,6 +2358,7 @@ class HeyNoteDaemon:
                 capabilities_text=new_registry.describe_capabilities(),
                 domain_vocab=self.vocab.domain_vocabulary_str(),
                 personal_memory=self.personal_memory,
+                vocab_hints=self.vocab.sounds_like_hints_str(),
             )
         custom_n = len(report.loaded_custom)
         mcp_n = len(report.loaded_mcp)
@@ -2455,13 +2522,12 @@ class HeyNoteDaemon:
             return
         try:
             print(f"[User | {stt_ms}ms] {cleaned}")
+            is_vocab_meta = _is_vocab_meta_utterance(cleaned)
             vocab_obj = getattr(self, "vocab", None)
             if vocab_obj is not None:
                 try:
-                    if vocab_obj.reload_if_changed() is True:
-                        self._sync_vocab_hot_reload()
-                        print("[Vocab] 检测到 vocabulary.json 变更，已热重载", flush=True)
-                    if not _TEACH_VOCAB_RE.search(cleaned):
+                    vocab_obj.reload_if_changed()
+                    if not is_vocab_meta:
                         normalized = vocab_obj.apply_local_replacements(cleaned)
                         if isinstance(normalized, str) and normalized != cleaned:
                             print(f"[Vocab] {cleaned!r} -> {normalized!r}", flush=True)
@@ -2473,7 +2539,7 @@ class HeyNoteDaemon:
 
             perf.mark("route_start")
             pending_confirm = self.agent is not None and self.agent.has_pending_confirmation()
-            if not pending_confirm:
+            if not pending_confirm and not is_vocab_meta:
                 intent = match_intent(cleaned, command_table=self.command_table,
                                       light_enabled=self.light is not None)
                 if cancel.is_set():
@@ -2948,6 +3014,20 @@ class HeyNoteDaemon:
         context_snapshot: ContextSnapshot | None,
     ) -> tuple[bool, str]:
         """Execute deterministic zero-LLM local intents in text mode with ZERO TTS/cues."""
+        handled_slash, slash_reply = self._handle_vocab_slash_command(cleaned)
+        if handled_slash:
+            return True, slash_reply
+        if _is_vocab_meta_utterance(cleaned):
+            return False, ""
+        vocab_obj = getattr(self, "vocab", None)
+        if vocab_obj is not None:
+            try:
+                vocab_obj.reload_if_changed()
+                norm = vocab_obj.apply_local_replacements(cleaned)
+                if isinstance(norm, str) and norm != cleaned:
+                    cleaned = norm
+            except Exception:
+                pass
         if context_snapshot is not None and context_snapshot.has_any_context():
             # Let the planner handle page/selection-aware requests properly.
             return False, ""
@@ -3292,6 +3372,13 @@ class HeyNoteDaemon:
                     on_status("正在识别语音…")
                 text, _stt_ms = self.stt.transcribe(audio, self.settings.sample_rate)
                 cleaned = strip_wake_prefix(text).strip()
+                if cleaned and not _is_vocab_meta_utterance(cleaned) and hasattr(self, "vocab"):
+                    try:
+                        norm = self.vocab.apply_local_replacements(cleaned)
+                        if isinstance(norm, str) and norm:
+                            cleaned = norm
+                    except Exception:
+                        pass
                 if cleaned and on_transcript is not None:
                     on_transcript(cleaned)
                 elif on_status is not None:
