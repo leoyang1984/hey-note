@@ -9,9 +9,11 @@ import itertools
 import json
 import queue
 import re
+import struct
 import threading
 import time
 import traceback
+from pathlib import Path
 
 import httpx
 import numpy as np
@@ -304,6 +306,8 @@ class HeyNoteDaemon:
         self._active_due_reminder: Reminder | None = None
         self._active_due_expires_at: float = 0.0
         self._force_finish_capture = threading.Event()
+        self._offline_synced_today: int = 0
+        self._offline_synced_date: str = time.strftime("%Y-%m-%d")
         self.device_gateway: DeviceGateway | None = None
         self._remote_audio_by_turn: dict[int, BaseAudioIO] = {}
 
@@ -539,6 +543,162 @@ class HeyNoteDaemon:
 
         self.worker_thread = threading.Thread(target=_launch, daemon=True)
         self.worker_thread.start()
+
+    def _bump_offline_synced(self) -> int:
+        today = time.strftime("%Y-%m-%d")
+        if self._offline_synced_date != today:
+            self._offline_synced_date = today
+            self._offline_synced_today = 0
+        self._offline_synced_today += 1
+        return self._offline_synced_today
+
+    @staticmethod
+    def _load_pcm16_wav_mono(wav_path: Path) -> tuple[np.ndarray, int]:
+        """Load 16-bit PCM mono WAV safely, recovering truncated data_size==0 headers."""
+        raw = wav_path.read_bytes()
+        if len(raw) < 44 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+            raise ValueError("Invalid RIFF/WAVE header")
+        offset = 12
+        sample_rate = 16000
+        channels = 1
+        bits_per_sample = 16
+        data_bytes = b""
+        while offset + 8 <= len(raw):
+            chunk_id = raw[offset : offset + 4]
+            chunk_size = struct.unpack_from("<I", raw, offset + 4)[0]
+            offset += 8
+            if chunk_id == b"fmt " and chunk_size >= 16 and offset + 16 <= len(raw):
+                _audio_fmt, channels, sample_rate, _br, _ba, bits_per_sample = struct.unpack_from(
+                    "<HHIIHH", raw, offset
+                )
+            elif chunk_id == b"data":
+                if chunk_size == 0 or offset + chunk_size > len(raw):
+                    data_bytes = raw[offset:]
+                else:
+                    data_bytes = raw[offset : offset + chunk_size]
+                break
+            offset += chunk_size
+            if chunk_size & 1:
+                offset += 1
+        if bits_per_sample != 16:
+            raise ValueError(f"Unsupported bit depth: {bits_per_sample}")
+        if not data_bytes:
+            return np.zeros(0, dtype=np.float32), sample_rate
+        even = len(data_bytes) & ~1
+        samples = np.frombuffer(data_bytes[:even], dtype=np.int16)
+        if channels > 1:
+            samples = samples[::channels]
+        return samples.astype(np.float32) / 32768.0, int(sample_rate or 16000)
+
+    def handle_offline_recording(
+        self, meta: dict[str, object], wav_path: Path
+    ) -> dict[str, object]:
+        """Transcribe an offline PaperColor WAV recording and archive into Obsidian daily note."""
+        audio_np, sample_rate = self._load_pcm16_wav_mono(wav_path)
+        if audio_np.size == 0:
+            return {"ok": False, "error": "empty_audio"}
+        duration_sec = audio_np.size / float(sample_rate)
+        chunk_samples = max(sample_rate, 28 * sample_rate)
+        parts: list[str] = []
+        total_stt_ms = 0
+        for start in range(0, audio_np.size, chunk_samples):
+            seg = audio_np[start : start + chunk_samples]
+            if seg.size < sample_rate // 4:
+                continue
+            seg_text, seg_ms = self.stt.transcribe(seg, sample_rate)
+            total_stt_ms += int(seg_ms or 0)
+            cleaned = (seg_text or "").strip()
+            if cleaned:
+                vocab = getattr(self, "vocab", None)
+                if vocab is not None:
+                    replaced = vocab.apply_local_replacements(cleaned)
+                    if isinstance(replaced, str):
+                        cleaned = replaced
+                parts.append(cleaned)
+        transcript = " ".join(parts).strip()
+        if not transcript:
+            return {"ok": True, "summary": "empty_transcript", "duration_sec": round(duration_sec, 1)}
+
+        raw_marks = meta.get("marks") if isinstance(meta.get("marks"), list) else []
+        mark_tags: list[str] = []
+        for m in raw_marks:
+            try:
+                sec = max(0, int(m))
+                mark_tags.append(f"[重点 @ {sec // 60:02d}:{sec % 60:02d}]")
+            except (TypeError, ValueError):
+                continue
+
+        polished = transcript
+        if self.brain is not None:
+            try:
+                prompt = (
+                    "你是个人语音笔记整理助手。请把用户的离线录音转写稿整理成简洁清晰的中文 Markdown 笔记："
+                    "保留原意和关键数字/人名/待办，去掉口语重复与语气词，不要编造内容。"
+                    "如果内容较短（<60字），只输出精简后的正文；较长则先用1句话总结，再用项目符号列出要点。"
+                )
+                out = self.brain.polish_text(transcript, system_prompt=prompt, timeout=12.0)
+                if out and out.strip():
+                    polished = out.strip()
+            except Exception as exc:
+                print(f"[PaperColor] 离线录音润色失败，回退原文: {exc}", flush=True)
+
+        rec_at = str(meta.get("recorded_at") or "").strip()
+        header = f"**PaperColor 离线录音**（{rec_at or '时间未知'} · {int(round(duration_sec))}s）"
+        if mark_tags:
+            header += " " + " ".join(mark_tags)
+        note_content = f"{header}\n{polished}"
+
+        note_path, _entry, _created = append_quick_note(
+            note_content,
+            configured_path=self.settings.obsidian_inbox_path,
+            note_format=self.settings.obsidian_note_format,
+        )
+        synced = self._bump_offline_synced()
+        print(
+            f"[PaperColor] 离线录音已归档: {note_path} ({duration_sec:.1f}s, stt={total_stt_ms}ms, synced_today={synced})",
+            flush=True,
+        )
+        self._emit_activity(f"已归档离线录音 ({int(round(duration_sec))}s)")
+        return {
+            "ok": True,
+            "summary": polished[:48],
+            "note_path": str(note_path),
+            "duration_sec": round(duration_sec, 1),
+            "synced_today": synced,
+        }
+
+    def get_papercolor_digest(self, slot: str = "") -> dict[str, object]:
+        """Return compact 3-line daily digest for the PaperColor Bauhaus e-ink card."""
+        today = time.strftime("%Y-%m-%d")
+        if self._offline_synced_date != today:
+            self._offline_synced_date = today
+            self._offline_synced_today = 0
+        lines: list[str] = []
+        note_count = 0
+        try:
+            _p, content, exists = read_today_notes(
+                configured_path=self.settings.obsidian_inbox_path,
+                max_chars=4000,
+            )
+            if exists and content:
+                entries = [ln.strip() for ln in content.splitlines() if ln.strip().startswith("- ") or ln.strip().startswith("## ")]
+                note_count = len(entries)
+        except Exception:
+            note_count = 0
+        active_rem = len(self.reminders.list_active()) if hasattr(self, "reminders") else 0
+        lines.append(f"今日已归档笔记 {note_count} 条")
+        if active_rem > 0:
+            lines.append(f"进行中提醒 {active_rem} 项")
+        else:
+            lines.append("当前无待办提醒")
+        lines.append(f"离线转写 {self._offline_synced_today} 段 · 在线待命")
+        return {
+            "slot": slot,
+            "lines": lines[:3],
+            "synced_today": note_count,
+            "offline_synced": self._offline_synced_today,
+            "reminder_count": active_rem,
+        }
 
     def get_walkie_snapshot(self) -> dict[str, object]:
         state = self._get_state()
@@ -3744,6 +3904,9 @@ class HeyNoteDaemon:
                     get_snapshot=self.get_walkie_snapshot,
                     on_action=self.handle_walkie_action,
                     on_audio=self.handle_walkie_audio,
+                    on_offline_recording=self.handle_offline_recording,
+                    get_digest=self.get_papercolor_digest,
+                    status_file=self.settings.project_root / ".walkie_devices.json",
                 )
                 self.device_gateway.start()
             except Exception as exc:

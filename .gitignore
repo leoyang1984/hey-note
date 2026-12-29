@@ -21,5 +21,6 @@ memory.md
 commands.yaml
 reminders.json
 .walkie_token
+.walkie_devices.json
 hardware/cores3-walkie/.pio/
 hardware/cores3-walkie/include/device_config.h

@@ -11,9 +11,11 @@ import os
 from pathlib import Path
 import re
 import secrets
+import tempfile
 import threading
 import time
 from typing import Any
+import zlib
 
 import numpy as np
 
@@ -25,6 +27,7 @@ DISCOVER_REPLY_PREFIX = "HEYNOTE_WALKIE_BRIDGE_V1"
 PROTOCOL_VERSION = "0.2.0"
 _HELLO_TIMEOUT_SEC = 5.0
 _MAX_AUDIO_UPLOAD_BYTES = 1_120_000  # ~35s @ 16kHz mono int16
+_MAX_OFFLINE_UPLOAD_BYTES = 64 * 1024 * 1024  # 64 MB (~35 min @ 16kHz mono int16)
 _LABEL_SAFE_RE = re.compile(r"[^A-Z0-9 \-\.]")
 
 
@@ -262,6 +265,13 @@ def build_state_snapshot(
     }
 
 
+def _infer_device_kind(device_id: str, raw_kind: object = None) -> str:
+    kind = str(raw_kind or "").strip().lower()
+    if kind in ("papercolor", "watch"):
+        return kind
+    return "papercolor" if "papercolor" in (device_id or "").lower() else "watch"
+
+
 class _DiscoveryProtocol(asyncio.DatagramProtocol):
     def __init__(self, ws_port_getter: Callable[[], int]) -> None:
         self._ws_port_getter = ws_port_getter
@@ -296,6 +306,9 @@ class DeviceGateway:
         get_snapshot: Callable[[], dict[str, object]],
         on_action: Callable[[str, dict[str, object]], None],
         on_audio: Callable[[np.ndarray, str, BaseAudioIO], None] | None = None,
+        on_offline_recording: Callable[[dict[str, object], Path], dict[str, object]] | None = None,
+        get_digest: Callable[[str], dict[str, object]] | None = None,
+        status_file: Path | None = None,
         bind_host: str = "0.0.0.0",
     ) -> None:
         self.udp_port = udp_port
@@ -304,6 +317,9 @@ class DeviceGateway:
         self._get_snapshot = get_snapshot
         self._on_action = on_action
         self._on_audio = on_audio
+        self._on_offline_recording = on_offline_recording
+        self._get_digest = get_digest
+        self._status_file = Path(status_file) if status_file is not None else None
         self.bind_host = bind_host
 
         self._thread: threading.Thread | None = None
@@ -314,7 +330,9 @@ class DeviceGateway:
         self._send_queues: dict[Any, asyncio.Queue[tuple[str | bytes, float] | None]] = {}
         self._writer_tasks: dict[Any, asyncio.Task[Any]] = {}
         self._device_sockets: dict[str, Any] = {}
+        self._device_info: dict[str, dict[str, Any]] = {}
         self._clients_lock = threading.Lock()
+        self._status_write_lock = threading.Lock()
         self._ready_event = threading.Event()
         self._start_error: Exception | None = None
         self._bound_udp_port: int = udp_port
@@ -486,7 +504,38 @@ class DeviceGateway:
         except RuntimeError:
             pass
 
+    def _write_devices_snapshot(self, running: bool = True) -> None:
+        if self._status_file is None:
+            return
+        with self._clients_lock:
+            devices = (
+                sorted(
+                    (dict(info) for info in self._device_info.values()),
+                    key=lambda d: (str(d.get("kind") or ""), str(d.get("device_id") or "")),
+                )
+                if running
+                else []
+            )
+        payload = {
+            "updated_at": round(time.time(), 2),
+            "running": bool(running),
+            "ws_port": self._bound_ws_port,
+            "udp_port": self._bound_udp_port,
+            "devices": devices,
+        }
+        tmp = self._status_file.with_suffix(self._status_file.suffix + ".tmp")
+        with self._status_write_lock:
+            try:
+                tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(tmp, self._status_file)
+            except OSError:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
     def _detach_client(self, ws: Any, device_id: str | None = None) -> tuple[WalkieRemoteAudioIO | None, asyncio.Queue[tuple[str | bytes, float] | None] | None, asyncio.Task[Any] | None]:
+        removed_info = False
         with self._clients_lock:
             self._clients.discard(ws)
             rio = self._remote_ios.pop(ws, None)
@@ -494,6 +543,9 @@ class DeviceGateway:
             task = self._writer_tasks.pop(ws, None)
             if device_id is not None and self._device_sockets.get(device_id) is ws:
                 self._device_sockets.pop(device_id, None)
+                removed_info = self._device_info.pop(device_id, None) is not None
+        if removed_info:
+            self._write_devices_snapshot(running=True)
         if rio is not None:
             rio.mark_playback_done()
         return rio, q, task
@@ -622,6 +674,7 @@ class DeviceGateway:
                 flush=True,
             )
             self._ready_event.set()
+            self._write_devices_snapshot(running=True)
             await stop_ev.wait()
         except Exception as exc:
             self._start_error = exc
@@ -643,6 +696,8 @@ class DeviceGateway:
                 self._send_queues.clear()
                 self._writer_tasks.clear()
                 self._device_sockets.clear()
+                self._device_info.clear()
+            self._write_devices_snapshot(running=False)
             for q in queues:
                 q.put_nowait(None)
             for task in tasks:
@@ -661,12 +716,16 @@ class DeviceGateway:
                 await ws_server.wait_closed()
 
     async def _tick_loop(self, stop_ev: asyncio.Event) -> None:
+        last_flush = time.monotonic()
         while not stop_ev.is_set():
             try:
                 await asyncio.wait_for(stop_ev.wait(), timeout=1.0)
                 return
             except asyncio.TimeoutError:
                 pass
+            if time.monotonic() - last_flush >= 5.0:
+                last_flush = time.monotonic()
+                self._write_devices_snapshot(running=True)
             if self.connected_count == 0:
                 continue
             try:
@@ -709,9 +768,13 @@ class DeviceGateway:
 
             authed = True
             device_id = str(hello.get("device_id") or "cores3")
+            device_kind = _infer_device_kind(device_id, hello.get("kind"))
+            device_ip = str(remote[0]) if isinstance(remote, (tuple, list)) and remote else str(remote or "")
+            conn_now = round(time.time(), 2)
             remote_io = WalkieRemoteAudioIO(self, ws)
             recording_intent: str | None = None
             audio_buf = bytearray()
+            offline_upload: dict[str, Any] | None = None
 
             old_ws = None
             old_q = None
@@ -733,6 +796,18 @@ class DeviceGateway:
                 self._send_queues[ws] = send_q
                 self._writer_tasks[ws] = writer_task
                 self._device_sockets[device_id] = ws
+                self._device_info[device_id] = {
+                    "device_id": device_id,
+                    "kind": device_kind,
+                    "ip": device_ip,
+                    "battery": None,
+                    "charging": None,
+                    "rssi": None,
+                    "connected_at": conn_now,
+                    "last_seen": conn_now,
+                    "offline_synced_today": 0,
+                }
+            self._write_devices_snapshot(running=True)
             if old_ws is not None:
                 print(f"[Walkie] 驱逐同设备旧连接: {device_id}", flush=True)
                 asyncio.create_task(self._close_replaced_socket(old_ws, old_q, old_task))
@@ -759,6 +834,15 @@ class DeviceGateway:
 
             async for raw in ws:
                 if isinstance(raw, bytes):
+                    if offline_upload is not None:
+                        fh = offline_upload["fh"]
+                        if offline_upload["bytes"] + len(raw) <= _MAX_OFFLINE_UPLOAD_BYTES:
+                            fh.write(raw)
+                            offline_upload["bytes"] += len(raw)
+                            offline_upload["crc"] = zlib.crc32(raw, offline_upload["crc"])
+                        else:
+                            offline_upload["overflow"] = True
+                        continue
                     if recording_intent is not None and len(audio_buf) < _MAX_AUDIO_UPLOAD_BYTES:
                         remaining = _MAX_AUDIO_UPLOAD_BYTES - len(audio_buf)
                         audio_buf.extend(raw[:remaining])
@@ -769,13 +853,22 @@ class DeviceGateway:
                     continue
                 msg_type = msg.get("type")
                 if msg_type == "device.ping":
+                    ping_now = round(time.time(), 2)
                     self.last_device_telemetry = {
                         "device_id": device_id,
                         "battery": msg.get("battery"),
                         "rssi": msg.get("rssi"),
                         "charging": msg.get("charging"),
-                        "updated_at": time.time(),
+                        "updated_at": ping_now,
                     }
+                    with self._clients_lock:
+                        info = self._device_info.get(device_id)
+                        if info is not None:
+                            info["battery"] = msg.get("battery")
+                            info["rssi"] = msg.get("rssi")
+                            info["charging"] = msg.get("charging")
+                            info["last_seen"] = ping_now
+                    self._write_devices_snapshot(running=True)
                     self._enqueue_on_loop(
                         ws,
                         json.dumps(
@@ -832,6 +925,153 @@ class DeviceGateway:
                         ).start()
                 elif msg_type == "device.audio.done":
                     remote_io.mark_playback_done()
+                elif msg_type == "digest.request":
+                    slot = str(msg.get("slot") or "").strip()
+                    digest_payload: dict[str, object] = {
+                        "type": "bridge.digest",
+                        "slot": slot,
+                        "lines": [],
+                        "synced_today": 0,
+                        "epoch": int(time.time()),
+                        "tz_offset": local_tz_offset_sec(),
+                    }
+                    if self._get_digest is not None:
+                        try:
+                            got = self._get_digest(slot)
+                            if isinstance(got, dict):
+                                digest_payload.update(got)
+                                digest_payload["type"] = "bridge.digest"
+                                digest_payload.setdefault("epoch", int(time.time()))
+                                digest_payload.setdefault("tz_offset", local_tz_offset_sec())
+                        except Exception as exc:
+                            print(f"[Walkie] 生成摘要失败: {exc}", flush=True)
+                    self._enqueue_on_loop(ws, json.dumps(digest_payload, ensure_ascii=False), 0.0)
+                elif msg_type == "offline.upload.start":
+                    if offline_upload is not None:
+                        try:
+                            offline_upload["fh"].close()
+                        except Exception:
+                            pass
+                        Path(offline_upload["path"]).unlink(missing_ok=True)
+                        offline_upload = None
+                    rec_id = str(msg.get("id") or "").strip() or f"rec-{int(time.time())}"
+                    expected_size = int(msg.get("size") or 0)
+                    expected_crc_raw = msg.get("crc32")
+                    expected_crc = int(expected_crc_raw) & 0xFFFFFFFF if expected_crc_raw is not None else None
+                    tmp = tempfile.NamedTemporaryFile(prefix="heynote_off_", suffix=".wav", delete=False)
+                    offline_upload = {
+                        "id": rec_id,
+                        "path": tmp.name,
+                        "fh": tmp,
+                        "bytes": 0,
+                        "crc": 0,
+                        "expected_size": expected_size,
+                        "expected_crc": expected_crc,
+                        "overflow": False,
+                        "meta": dict(msg),
+                    }
+                    print(
+                        f"[Walkie] 离线录音开始上传: id={rec_id}, expected_size={expected_size}",
+                        flush=True,
+                    )
+                    self._enqueue_on_loop(
+                        ws,
+                        json.dumps({"type": "offline.upload.ready", "id": rec_id}, ensure_ascii=False),
+                        0.0,
+                    )
+                elif msg_type == "offline.upload.cancel":
+                    if offline_upload is not None:
+                        try:
+                            offline_upload["fh"].close()
+                        except Exception:
+                            pass
+                        Path(offline_upload["path"]).unlink(missing_ok=True)
+                        offline_upload = None
+                elif msg_type == "offline.upload.end":
+                    if offline_upload is None:
+                        self._enqueue_on_loop(
+                            ws,
+                            json.dumps(
+                                {
+                                    "type": "offline.upload.ack",
+                                    "id": str(msg.get("id") or ""),
+                                    "ok": False,
+                                    "error": "no_active_upload",
+                                },
+                                ensure_ascii=False,
+                            ),
+                            0.0,
+                        )
+                        continue
+                    up = offline_upload
+                    offline_upload = None
+                    try:
+                        up["fh"].flush()
+                        up["fh"].close()
+                    except Exception:
+                        pass
+                    wav_path = Path(up["path"])
+                    rec_id = up["id"]
+                    got_size = int(up["bytes"])
+                    got_crc = int(up["crc"]) & 0xFFFFFFFF
+                    exp_size = int(msg.get("size") if msg.get("size") is not None else up["expected_size"])
+                    exp_crc_raw = msg.get("crc32") if msg.get("crc32") is not None else up["expected_crc"]
+                    exp_crc = int(exp_crc_raw) & 0xFFFFFFFF if exp_crc_raw is not None else None
+                    if up["overflow"]:
+                        wav_path.unlink(missing_ok=True)
+                        self._enqueue_on_loop(
+                            ws,
+                            json.dumps(
+                                {"type": "offline.upload.ack", "id": rec_id, "ok": False, "error": "too_large"},
+                                ensure_ascii=False,
+                            ),
+                            0.0,
+                        )
+                        continue
+                    if got_size < 44 or (exp_size > 0 and got_size != exp_size):
+                        wav_path.unlink(missing_ok=True)
+                        self._enqueue_on_loop(
+                            ws,
+                            json.dumps(
+                                {
+                                    "type": "offline.upload.ack",
+                                    "id": rec_id,
+                                    "ok": False,
+                                    "error": f"size_mismatch:{got_size}!={exp_size}",
+                                },
+                                ensure_ascii=False,
+                            ),
+                            0.0,
+                        )
+                        continue
+                    if exp_crc is not None and got_crc != exp_crc:
+                        wav_path.unlink(missing_ok=True)
+                        self._enqueue_on_loop(
+                            ws,
+                            json.dumps(
+                                {
+                                    "type": "offline.upload.ack",
+                                    "id": rec_id,
+                                    "ok": False,
+                                    "error": f"crc_mismatch:0x{got_crc:08X}!=0x{exp_crc:08X}",
+                                },
+                                ensure_ascii=False,
+                            ),
+                            0.0,
+                        )
+                        continue
+                    meta = dict(up["meta"])
+                    for k, v in msg.items():
+                        if k != "type":
+                            meta[k] = v
+                    meta["id"] = rec_id
+                    meta["verified_size"] = got_size
+                    meta["verified_crc32"] = got_crc
+                    threading.Thread(
+                        target=self._safe_dispatch_offline,
+                        args=(ws, meta, wav_path, device_id),
+                        daemon=True,
+                    ).start()
         except asyncio.TimeoutError:
             try:
                 await ws.close(code=1008, reason="Hello timeout")
@@ -845,6 +1085,13 @@ class DeviceGateway:
         except Exception as exc:
             disconnect_reason = type(exc).__name__
         finally:
+            if offline_upload is not None:
+                try:
+                    offline_upload["fh"].close()
+                except Exception:
+                    pass
+                Path(offline_upload["path"]).unlink(missing_ok=True)
+                offline_upload = None
             if authed:
                 _rio, _q, _task = self._detach_client(ws, device_id)
                 if send_q is not None:
@@ -875,3 +1122,46 @@ class DeviceGateway:
                 self._on_audio(audio, intent, remote_io)
         except Exception as exc:
             print(f"[Walkie] 处理机身音频失败 ({intent}): {exc}", flush=True)
+
+    def _safe_dispatch_offline(
+        self, ws: Any, meta: dict[str, object], wav_path: Path, device_id: str = ""
+    ) -> None:
+        rec_id = str(meta.get("id") or "")
+        ack: dict[str, object] = {"type": "offline.upload.ack", "id": rec_id, "ok": False}
+        try:
+            if self._on_offline_recording is None:
+                ack["error"] = "offline_handler_disabled"
+            else:
+                res = self._on_offline_recording(meta, wav_path)
+                if isinstance(res, dict):
+                    ack.update(res)
+                    ack["type"] = "offline.upload.ack"
+                    ack["id"] = rec_id
+                else:
+                    ack["ok"] = True
+        except Exception as exc:
+            print(f"[Walkie] 处理离线录音失败 ({rec_id}): {exc}", flush=True)
+            ack["ok"] = False
+            ack["error"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            try:
+                wav_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if ack.get("ok") and device_id:
+            with self._clients_lock:
+                info = self._device_info.get(device_id)
+                if info is not None:
+                    synced_val = ack.get("offline_synced")
+                    if synced_val is None:
+                        synced_val = ack.get("synced_today")
+                    if synced_val is not None:
+                        try:
+                            info["offline_synced_today"] = int(synced_val)
+                        except (TypeError, ValueError):
+                            info["offline_synced_today"] = int(info.get("offline_synced_today") or 0) + 1
+                    else:
+                        info["offline_synced_today"] = int(info.get("offline_synced_today") or 0) + 1
+                    info["last_seen"] = round(time.time(), 2)
+            self._write_devices_snapshot(running=True)
+        self.send_json_to(ws, ack)
