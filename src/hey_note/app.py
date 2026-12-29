@@ -3524,7 +3524,8 @@ class HeyNoteDaemon:
         print(f"  本地提示语音: {self.cues.cached_count()}/{len(VOICE_CUES)} 条已缓存")
         ext_n = len(self._ext_report.loaded_custom)
         mcp_n = len(self._ext_report.loaded_mcp)
-        wake_mode = "多变体 KWS + 双语 SenseVoice 兜底" if self.settings.enable_bilingual_wake_fallback else "多变体 KWS"
+        stt_label = "TinyASR" if isinstance(getattr(self, "stt", None), TinyASRSTT) else "SenseVoice"
+        wake_mode = f"多变体 KWS + {stt_label} 兜底" if self.settings.enable_bilingual_wake_fallback else "多变体 KWS"
         print(f"  唤醒模式: {wake_mode}")
         print(f"  自主规划工具: {len(self.registry.names())} 个已注册（扩展: {ext_n}, MCP: {mcp_n}）")
         cmd_src = self.command_table.source_path.name if self.command_table.source_path else "默认"
