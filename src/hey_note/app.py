@@ -72,6 +72,7 @@ from .router import (
 from .sounds import play_done, play_ready_tone, play_sleep, play_wake
 from .stt import SenseVoiceSTT, TinyASRSTT, create_stt
 from .tools import build_core_registry
+from .vocab_learner import VocabCandidateStore
 from .web_tools import run_w2k_collect
 from .home_assistant import HomeLight, light_status
 from .interaction import (
@@ -98,6 +99,10 @@ STATE_DICTATING = "DICTATING"
 STATE_NOTE_CAPTURING = "NOTE_CAPTURING"
 STATE_PANEL_LISTENING = "PANEL_LISTENING"
 STATE_THINKING = "THINKING"
+
+_TEACH_VOCAB_RE = re.compile(
+    r"(?:以后|记住|帮我记|词表|把).{0,14}(?:听到|听成|听错|当作|当成|就是|纠正|改成|映射)"
+)
 STATE_SPEAKING = "SPEAKING"
 STATE_MUTED = "MUTED"
 _BARGE_PREROLL_CHUNKS = 12  # 1.2 s at 100 ms per AEC frame
@@ -257,6 +262,7 @@ class HeyNoteDaemon:
             min_speech_duration=0.06,
         )
         self.vocab = VocabularyStore(settings.vocabulary_path)
+        self.vocab_learner = VocabCandidateStore(settings.project_root / "vocab_candidates.json")
         vocab_terms = " ".join(e.term for e in self.vocab.entries if e.term)
         self.stt: SenseVoiceSTT | TinyASRSTT = create_stt(
             settings,
@@ -1273,6 +1279,13 @@ class HeyNoteDaemon:
                 f"[Polish | app={app_name or 'unknown'} | scene={meta.get('scene')} | "
                 f"llm={meta.get('used_llm')} | {meta.get('ms')}ms] {body!r} -> {final_body!r}"
             )
+        if meta.get("used_llm") and final_body and final_body != body.strip():
+            try:
+                added = self.vocab_learner.record_polish_diff(body, final_body, vocab=self.vocab)
+                if added:
+                    print(f"[VocabLearn] 新增 {added} 条候选词对")
+            except Exception:
+                pass
         ok, reason = perf.action(
             paste_text_and_maybe_send,
             final_body,
@@ -2161,8 +2174,76 @@ class HeyNoteDaemon:
             save_note_rich_fn=self._tool_save_note_rich,
             modify_last_note_fn=self._tool_modify_last_note,
             archive_webpage_fn=self._tool_archive_webpage,
+            learn_vocab_fn=self._tool_learn_vocabulary_alias,
+            manage_vocab_fn=self._tool_manage_vocabulary,
             allowed_apps=tuple(self.command_table.apps.keys()),
         )
+
+    def _sync_vocab_hot_reload(self) -> None:
+        vocab_terms = " ".join(e.term for e in self.vocab.entries if e.term)
+        stt_obj = getattr(self, "stt", None)
+        if stt_obj is not None and hasattr(stt_obj, "update_context_words"):
+            try:
+                stt_obj.update_context_words(vocab_terms)
+            except Exception:
+                pass
+        domain_vocab = self.vocab.domain_vocabulary_str()
+        for brain in (getattr(self, "brain", None), getattr(self, "panel_brain", None)):
+            if brain is not None and hasattr(self, "registry"):
+                try:
+                    brain.update_tools(
+                        tools_schema=self.registry.openai_schemas(),
+                        capabilities_text=self.registry.describe_capabilities(),
+                        domain_vocab=domain_vocab,
+                        personal_memory=self.personal_memory,
+                    )
+                except Exception:
+                    pass
+
+    def _tool_learn_vocabulary_alias(self, wrong: str, right: str, mode: str = "auto") -> dict:
+        res = self.vocab.add_alias(wrong, right, mode=mode)
+        if res.get("ok"):
+            self._sync_vocab_hot_reload()
+            print(
+                f"[Vocab] 已记住规则: {res['wrong']} -> {res['right']} (mode={res['mode']})",
+                flush=True,
+            )
+            self._emit_activity(f"已记住：{res['wrong']} → {res['right']}")
+        return res
+
+    def _tool_manage_vocabulary(self, action: str, wrong: str = "", right: str = "", index: int = 0) -> dict:
+        act = (action or "").strip().lower()
+        if act == "list":
+            rules = self.vocab.list_custom_rules()
+            return {"ok": True, "count": len(rules), "rules": rules[:30]}
+        if act == "remove":
+            res = self.vocab.remove_alias(wrong, right)
+            if res.get("ok"):
+                self._sync_vocab_hot_reload()
+                print(f"[Vocab] 已移除规则: {wrong} (removed={res.get('removed')})", flush=True)
+            return res
+        if act == "review_candidates":
+            pending = self.vocab_learner.list_pending(min_count=2)
+            return {"ok": True, "count": len(pending), "candidates": pending[:15]}
+        if act in ("accept_candidate", "reject_candidate"):
+            w, r = wrong, right
+            if (not w or not r) and index >= 1:
+                pending = self.vocab_learner.list_pending(min_count=2)
+                if 1 <= index <= len(pending):
+                    w = str(pending[index - 1].get("wrong", ""))
+                    r = str(pending[index - 1].get("right", ""))
+            if not w or not r:
+                return {"ok": False, "error": "missing_candidate", "message": "请提供候选序号或 wrong/right 词对。"}
+            if act == "accept_candidate":
+                res = self.vocab_learner.accept(w, r, self.vocab)
+                if res.get("ok"):
+                    self._sync_vocab_hot_reload()
+                    print(f"[VocabLearn] 已采纳候选: {w} -> {r}", flush=True)
+                return res
+            res = self.vocab_learner.reject(w, r)
+            print(f"[VocabLearn] 已忽略候选: {w} -> {r}", flush=True)
+            return res
+        return {"ok": False, "error": f"unknown_action:{act}"}
 
     def _close_mcp_clients(self) -> None:
         for client in self._ext_report.mcp_clients:
@@ -2374,6 +2455,19 @@ class HeyNoteDaemon:
             return
         try:
             print(f"[User | {stt_ms}ms] {cleaned}")
+            vocab_obj = getattr(self, "vocab", None)
+            if vocab_obj is not None:
+                try:
+                    if vocab_obj.reload_if_changed() is True:
+                        self._sync_vocab_hot_reload()
+                        print("[Vocab] 检测到 vocabulary.json 变更，已热重载", flush=True)
+                    if not _TEACH_VOCAB_RE.search(cleaned):
+                        normalized = vocab_obj.apply_local_replacements(cleaned)
+                        if isinstance(normalized, str) and normalized != cleaned:
+                            print(f"[Vocab] {cleaned!r} -> {normalized!r}", flush=True)
+                            cleaned = normalized
+                except Exception:
+                    pass
             self._emit_activity(f"问：{cleaned[:22]}{'…' if len(cleaned) > 22 else ''}")
             self._emit_state(STATE_THINKING, f"问：{cleaned}")
 

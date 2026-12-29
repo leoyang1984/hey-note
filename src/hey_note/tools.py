@@ -126,6 +126,8 @@ def build_core_registry(
     save_note_rich_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     modify_last_note_fn: Callable[[str, str, list[str]], dict[str, Any]] | None = None,
     archive_webpage_fn: Callable[[str, list[str], str, bool], dict[str, Any]] | None = None,
+    learn_vocab_fn: Callable[[str, str, str], dict[str, Any]] | None = None,
+    manage_vocab_fn: Callable[[str, str, str, int], dict[str, Any]] | None = None,
     allowed_apps: Iterable[str] | None = None,
     light_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> ToolRegistry:
@@ -651,6 +653,72 @@ def build_core_registry(
                     bool(args.get("update", False)),
                 ),
                 capability_summary="用 W2K 将完整网页归档到 Obsidian 剪藏目录（去重、Frontmatter、索引）",
+                risk_level="write",
+            )
+        )
+
+    if learn_vocab_fn is not None:
+        reg.register(
+            ToolSpec(
+                name="learn_vocabulary_alias",
+                description=(
+                    "当用户明确教露西语音纠错规则时调用，例如“以后听到 C点 就是 Obsidian”"
+                    "或“单独听到 最初 当作 退出”。会立即写入 vocabulary.json 并热生效。"
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "wrong": {"type": "string", "description": "容易听错的词或短句，例如 C点、最初。"},
+                        "right": {"type": "string", "description": "正确的目标词，例如 Obsidian、退出。"},
+                        "mode": {
+                            "type": "string",
+                            "enum": ["auto", "exact", "substring", "hint"],
+                            "description": "auto 自动选择（控制词与短英文用整句 exact，中文专词用 substring）。",
+                        },
+                    },
+                    "required": ["wrong", "right"],
+                    "additionalProperties": False,
+                },
+                handler=lambda args: learn_vocab_fn(
+                    str(args.get("wrong", "")).strip(),
+                    str(args.get("right", "")).strip(),
+                    str(args.get("mode", "auto")).strip() or "auto",
+                ),
+                capability_summary="记住用户口头教授的语音误识别纠错规则并即时热生效",
+                risk_level="write",
+            )
+        )
+
+    if manage_vocab_fn is not None:
+        reg.register(
+            ToolSpec(
+                name="manage_vocabulary",
+                description=(
+                    "查看或管理词表纠错规则与待审候选建议。"
+                    "action=list 查看现有规则；remove 移除规则；review_candidates 查看待审建议；"
+                    "accept_candidate/reject_candidate 按 wrong+right 或 1-based index 采纳或忽略候选。"
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["list", "remove", "review_candidates", "accept_candidate", "reject_candidate"],
+                        },
+                        "wrong": {"type": "string"},
+                        "right": {"type": "string"},
+                        "index": {"type": "integer", "description": "待审建议序号（从 1 开始）"},
+                    },
+                    "required": ["action"],
+                    "additionalProperties": False,
+                },
+                handler=lambda args: manage_vocab_fn(
+                    str(args.get("action", "")).strip(),
+                    str(args.get("wrong", "")).strip(),
+                    str(args.get("right", "")).strip(),
+                    int(args.get("index", 0) or 0),
+                ),
+                capability_summary="查询、删除自定义词表规则，或审阅采纳/忽略系统采集的词表建议",
                 risk_level="write",
             )
         )

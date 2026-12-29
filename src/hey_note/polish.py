@@ -6,9 +6,11 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
+import shutil
 import sys
+import threading
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .config import PROJECT_ROOT
 
@@ -16,6 +18,18 @@ if TYPE_CHECKING:
     from .llm import DeepSeekBrain
 
 _CONTENT_PUNCT_RE = re.compile(r"[\s，。！？、,.!?;；:：\"'“”‘’()（）\[\]【】]")
+
+_STOP_SOURCE_WORDS = frozenset(
+    {
+        "我", "你", "他", "她", "它", "的", "了", "是", "在", "有",
+        "和", "就", "不", "好", "嗯", "啊", "吧", "吗", "呢", "对",
+        "这", "那", "个", "来", "去", "说", "看", "做", "要", "会",
+    }
+)
+
+_CONTROL_TARGET_WORDS = frozenset(
+    {"退出", "退下", "休眠", "取消", "停止", "闭嘴", "待机", "撤回", "发送"}
+)
 
 CHAT_APPS: tuple[str, ...] = (
     "wechat",
@@ -102,32 +116,32 @@ _BUILTIN_VOCABULARY: tuple[tuple[str, tuple[str, ...]], ...] = (
 class VocabularyEntry:
     term: str
     sounds_like: tuple[str, ...] = ()
+    exact_aliases: tuple[str, ...] = ()
+
+
+def _compact_vocab_text(text: str) -> str:
+    return _CONTENT_PUNCT_RE.sub("", text or "").strip().lower()
+
+
+def _clean_vocab_token(text: str) -> str:
+    return re.sub(r"^[，。！？、,.!?;；:：\"'“”‘’\s]+|[，。！？、,.!?;；:：\"'“”‘’\s]+$", "", (text or "").strip())
 
 
 class VocabularyStore:
-    """Loads Hex v6-compatible vocabulary JSON and applies safe local normalizations."""
+    """Loads Hex v6-compatible vocabulary JSON with safe hot-reload and controlled updates."""
 
     def __init__(self, vocabulary_path: Path | None = None) -> None:
+        self._lock = threading.RLock()
+        self._configured_path = Path(vocabulary_path).expanduser() if vocabulary_path is not None else None
         self.source_path: Path | None = None
-        self.entries: tuple[VocabularyEntry, ...] = self._load(vocabulary_path)
-        # Precompute non-ASCII (CJK/mixed) alias replacements longest-first.
-        # Pure-ASCII aliases (e.g. "Scale" -> "skill") are intentionally NOT replaced
-        # blindly to avoid "词表抢词" over-triggering; they are passed to the LLM as hints.
-        pairs: list[tuple[re.Pattern[str], str, int]] = []
-        for entry in self.entries:
-            for alias in entry.sounds_like:
-                cleaned = alias.strip()
-                if not cleaned or cleaned.isascii():
-                    continue
-                pattern = re.compile(re.escape(cleaned), re.IGNORECASE)
-                pairs.append((pattern, entry.term, len(cleaned)))
-        pairs.sort(key=lambda item: item[2], reverse=True)
-        self._local_patterns: tuple[tuple[re.Pattern[str], str], ...] = tuple(
-            (pat, term) for pat, term, _ in pairs
-        )
+        self._file_sig: tuple[int, int] | None = None
+        self._raw_doc: dict[str, Any] = {"version": 6, "status": "vocabulary", "entries": []}
+        self.entries: tuple[VocabularyEntry, ...] = ()
+        self._exact_map: dict[str, str] = {}
+        self._local_patterns: tuple[tuple[re.Pattern[str], str], ...] = ()
+        self._load_locked(self._configured_path)
 
-    @staticmethod
-    def _resolve_file(vocabulary_path: Path | None) -> Path | None:
+    def _resolve_file(self, vocabulary_path: Path | None) -> Path | None:
         candidates: list[Path] = []
         if vocabulary_path is not None:
             candidates.append(vocabulary_path)
@@ -138,7 +152,43 @@ class VocabularyStore:
                 return path
         return None
 
-    def _load(self, vocabulary_path: Path | None) -> tuple[VocabularyEntry, ...]:
+    def _target_write_path(self) -> Path:
+        if self._configured_path is not None:
+            return self._configured_path
+        if self.source_path is not None and self.source_path.name != "vocabulary.example.json":
+            return self.source_path
+        return PROJECT_ROOT / "vocabulary.json"
+
+    @staticmethod
+    def _stat_sig(path: Path | None) -> tuple[int, int] | None:
+        if path is None or not path.is_file():
+            return None
+        try:
+            st = path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _rebuild_indices_locked(self, entries: tuple[VocabularyEntry, ...]) -> None:
+        self.entries = entries
+        exact_map: dict[str, str] = {}
+        pairs: list[tuple[re.Pattern[str], str, int]] = []
+        for entry in entries:
+            for alias in entry.exact_aliases:
+                key = _compact_vocab_text(alias)
+                if len(key) >= 2 and key not in _STOP_SOURCE_WORDS:
+                    exact_map[key] = entry.term
+            for alias in entry.sounds_like:
+                cleaned = _clean_vocab_token(alias)
+                if len(cleaned) < 2 or cleaned.isascii() or cleaned in _STOP_SOURCE_WORDS:
+                    continue
+                pattern = re.compile(re.escape(cleaned), re.IGNORECASE)
+                pairs.append((pattern, entry.term, len(cleaned)))
+        pairs.sort(key=lambda item: item[2], reverse=True)
+        self._exact_map = exact_map
+        self._local_patterns = tuple((pat, term) for pat, term, _ in pairs)
+
+    def _load_locked(self, vocabulary_path: Path | None) -> None:
         resolved = self._resolve_file(vocabulary_path)
         if resolved is not None:
             try:
@@ -158,32 +208,252 @@ class VocabularyStore:
                             for s in raw_sounds
                             if isinstance(s, str) and s.strip()
                         )
-                        loaded.append(VocabularyEntry(term=term, sounds_like=sounds))
-                    if loaded:
-                        self.source_path = resolved
-                        return tuple(loaded)
+                        raw_exact = item.get("exact_aliases") or []
+                        exacts = tuple(
+                            str(s).strip()
+                            for s in raw_exact
+                            if isinstance(s, str) and s.strip()
+                        )
+                        loaded.append(
+                            VocabularyEntry(
+                                term=term,
+                                sounds_like=sounds,
+                                exact_aliases=exacts,
+                            )
+                        )
+                    self.source_path = resolved
+                    self._file_sig = self._stat_sig(resolved)
+                    self._raw_doc = dict(data)
+                    self._rebuild_indices_locked(tuple(loaded))
+                    return
             except Exception:
                 pass
-        return tuple(
-            VocabularyEntry(term=term, sounds_like=sounds)
-            for term, sounds in _BUILTIN_VOCABULARY
+        self.source_path = None
+        self._file_sig = None
+        self._raw_doc = {
+            "version": 6,
+            "status": "vocabulary",
+            "entries": [
+                {"term": term, **({"sounds_like": list(sounds)} if sounds else {})}
+                for term, sounds in _BUILTIN_VOCABULARY
+            ],
+        }
+        self._rebuild_indices_locked(
+            tuple(
+                VocabularyEntry(term=term, sounds_like=sounds)
+                for term, sounds in _BUILTIN_VOCABULARY
+            )
         )
 
+    def reload_if_changed(self) -> bool:
+        """Reload vocabulary from disk if the underlying file changed (cross-process sync)."""
+        with self._lock:
+            resolved = self._resolve_file(self._configured_path)
+            sig = self._stat_sig(resolved)
+            if resolved == self.source_path and sig == self._file_sig:
+                return False
+            self._load_locked(self._configured_path)
+            return True
+
     def apply_local_replacements(self, text: str) -> str:
-        result = text
-        for pattern, term in self._local_patterns:
-            result = pattern.sub(term, result)
-        return result
+        if not text:
+            return text
+        self.reload_if_changed()
+        with self._lock:
+            compact = _compact_vocab_text(text)
+            if compact and compact in self._exact_map:
+                return self._exact_map[compact]
+            result = text
+            for pattern, term in self._local_patterns:
+                result = pattern.sub(term, result)
+            return result
+
+    def has_alias(self, wrong: str, right: str = "") -> bool:
+        wk = _compact_vocab_text(wrong)
+        rk = _compact_vocab_text(right)
+        with self._lock:
+            for entry in self.entries:
+                if rk and _compact_vocab_text(entry.term) != rk:
+                    continue
+                for alias in (*entry.sounds_like, *entry.exact_aliases):
+                    if _compact_vocab_text(alias) == wk:
+                        return True
+        return False
+
+    def validate_alias(self, wrong: str, right: str, mode: str = "auto") -> tuple[bool, str, str]:
+        """Validate a proposed alias against 4 anti-poisoning guardrails.
+
+        Returns (ok, resolved_mode_or_error, human_reason).
+        """
+        w = _clean_vocab_token(wrong)
+        r = _clean_vocab_token(right)
+        wk = _compact_vocab_text(w)
+        rk = _compact_vocab_text(r)
+        if not w or not r:
+            return False, "empty_token", "源词和目标词都不能为空。"
+        if wk == rk:
+            return False, "same_word", "源词和目标词相同，无需添加。"
+        if len(wk) < 2 or w in _STOP_SOURCE_WORDS:
+            return False, "unsafe_source", f"“{w}”过短或属于高频常用词，容易误伤正常句子，已拦截。"
+
+        req_mode = (mode or "auto").strip().lower()
+        if req_mode not in ("auto", "exact", "substring", "hint"):
+            req_mode = "auto"
+
+        if req_mode == "auto":
+            if r in _CONTROL_TARGET_WORDS:
+                resolved_mode = "exact"
+            elif w.isascii():
+                resolved_mode = "exact" if len(wk) <= 4 else "hint"
+            else:
+                resolved_mode = "substring"
+        else:
+            resolved_mode = req_mode
+
+        if resolved_mode == "substring" and w.isascii() and len(wk) <= 4:
+            return (
+                False,
+                "ascii_short_substring",
+                f"短英文词“{w}”不支持子串盲替（易误伤），请改用 exact（整句精确）或 hint（提示词）。",
+            )
+
+        with self._lock:
+            for entry in self.entries:
+                if _compact_vocab_text(entry.term) == wk:
+                    for alias in (*entry.sounds_like, *entry.exact_aliases):
+                        if _compact_vocab_text(alias) == rk:
+                            return False, "cycle_detected", f"已存在反向规则“{r} → {w}”，为避免环路已拦截。"
+        return True, resolved_mode, ""
+
+    def _save_doc_locked(self, doc: dict[str, Any]) -> Path:
+        target = self._target_write_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_file():
+            bak = target.with_name(f"{target.name}.bak")
+            try:
+                shutil.copy2(target, bak)
+            except OSError:
+                pass
+        tmp = target.with_name(f".{target.name}.tmp")
+        tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(target)
+        self._load_locked(self._configured_path if self._configured_path is not None else target)
+        return target
+
+    def add_alias(self, wrong: str, right: str, mode: str = "auto") -> dict[str, Any]:
+        w = _clean_vocab_token(wrong)
+        r = _clean_vocab_token(right)
+        ok, resolved_or_err, reason = self.validate_alias(w, r, mode=mode)
+        if not ok:
+            return {"ok": False, "error": resolved_or_err, "message": reason}
+        resolved_mode = resolved_or_err
+        field_name = "exact_aliases" if resolved_mode == "exact" else "sounds_like"
+
+        with self._lock:
+            self.reload_if_changed()
+            doc = json.loads(json.dumps(self._raw_doc))
+            raw_entries = doc.get("entries")
+            if not isinstance(raw_entries, list):
+                raw_entries = []
+            doc["version"] = int(doc.get("version") or 6)
+            doc["status"] = str(doc.get("status") or "vocabulary")
+
+            wk = _compact_vocab_text(w)
+            rk = _compact_vocab_text(r)
+            target_item: dict[str, Any] | None = None
+            for item in raw_entries:
+                if isinstance(item, dict) and _compact_vocab_text(str(item.get("term", ""))) == rk:
+                    target_item = item
+                    break
+            if target_item is None:
+                target_item = {"term": r}
+                raw_entries.append(target_item)
+            existing = target_item.get(field_name)
+            if not isinstance(existing, list):
+                existing = []
+            if any(_compact_vocab_text(str(x)) == wk for x in existing):
+                return {
+                    "ok": True,
+                    "already_exists": True,
+                    "wrong": w,
+                    "right": r,
+                    "mode": resolved_mode,
+                    "field": field_name,
+                    "path": str(self._target_write_path()),
+                }
+            existing.append(w)
+            target_item[field_name] = existing
+            doc["entries"] = raw_entries
+            saved_path = self._save_doc_locked(doc)
+
+        return {
+            "ok": True,
+            "already_exists": False,
+            "wrong": w,
+            "right": r,
+            "mode": resolved_mode,
+            "field": field_name,
+            "path": str(saved_path),
+        }
+
+    def remove_alias(self, wrong: str, right: str = "") -> dict[str, Any]:
+        w = _clean_vocab_token(wrong)
+        r = _clean_vocab_token(right)
+        wk = _compact_vocab_text(w)
+        rk = _compact_vocab_text(r)
+        if not wk:
+            return {"ok": False, "error": "empty_token", "message": "请提供要移除的源词。"}
+
+        with self._lock:
+            self.reload_if_changed()
+            doc = json.loads(json.dumps(self._raw_doc))
+            raw_entries = doc.get("entries")
+            if not isinstance(raw_entries, list):
+                return {"ok": False, "error": "not_found", "message": "词表为空。"}
+            removed = 0
+            for item in raw_entries:
+                if not isinstance(item, dict):
+                    continue
+                if rk and _compact_vocab_text(str(item.get("term", ""))) != rk:
+                    continue
+                for fname in ("sounds_like", "exact_aliases"):
+                    vals = item.get(fname)
+                    if isinstance(vals, list):
+                        new_vals = [x for x in vals if _compact_vocab_text(str(x)) != wk]
+                        if len(new_vals) != len(vals):
+                            removed += len(vals) - len(new_vals)
+                            if new_vals:
+                                item[fname] = new_vals
+                            else:
+                                item.pop(fname, None)
+            if removed == 0:
+                return {"ok": False, "error": "not_found", "message": f"未找到关于“{w}”的规则。"}
+            saved_path = self._save_doc_locked(doc)
+        return {"ok": True, "removed": removed, "wrong": w, "right": r, "path": str(saved_path)}
+
+    def list_custom_rules(self) -> list[dict[str, str]]:
+        self.reload_if_changed()
+        rules: list[dict[str, str]] = []
+        with self._lock:
+            for entry in self.entries:
+                for alias in entry.exact_aliases:
+                    rules.append({"wrong": alias, "right": entry.term, "mode": "exact"})
+                for alias in entry.sounds_like:
+                    mode = "hint" if alias.isascii() else "substring"
+                    rules.append({"wrong": alias, "right": entry.term, "mode": mode})
+        return rules
 
     def domain_vocabulary_str(self) -> str:
-        return ", ".join(entry.term for entry in self.entries)
+        with self._lock:
+            return ", ".join(entry.term for entry in self.entries)
 
     def sounds_like_hints_str(self) -> str:
         hints: list[str] = []
-        for entry in self.entries:
-            if entry.sounds_like:
-                aliases = "/".join(entry.sounds_like)
-                hints.append(f"{aliases}→{entry.term}")
+        with self._lock:
+            for entry in self.entries:
+                all_aliases = (*entry.sounds_like, *entry.exact_aliases)
+                if all_aliases:
+                    hints.append(f"{'/'.join(all_aliases)}→{entry.term}")
         return "；".join(hints)
 
 

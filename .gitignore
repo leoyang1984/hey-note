@@ -12,6 +12,8 @@ models/
 HeyNote.app/
 bin/
 vocabulary.json
+vocabulary.json.bak
+vocab_candidates.json
 custom_tools.json
 assets/voice_cache/
 assets/neutts_voices/

@@ -122,6 +122,9 @@ class SenseVoiceSTT:
     def close(self) -> None:
         return None
 
+    def update_context_words(self, extra_words: str) -> None:
+        return None
+
 
 class TinyASRSTT:
     """Optional local TinyASR offline full-context STT via ctypes (zero extra Python deps).
@@ -232,9 +235,20 @@ class TinyASRSTT:
         self.lang = lang_clean
         self.beam = max(0, int(beam))
         self._context_title = (context_title or "").strip().encode("utf-8") or None
+        self._base_context_words = context_words
         merged_desc = _merge_context_words(DEFAULT_TINYASR_CONTEXT_WORDS, context_words)
         self._context_desc = merged_desc.encode("utf-8") if merged_desc else None
         self._context_score = float(context_score)
+
+    def update_context_words(self, extra_words: str) -> None:
+        merged = _merge_context_words(
+            DEFAULT_TINYASR_CONTEXT_WORDS,
+            self._base_context_words,
+            extra_words,
+        )
+        encoded = merged.encode("utf-8") if merged else None
+        with self._lock:
+            self._context_desc = encoded
 
     def transcribe(self, samples: np.ndarray, sample_rate: int = 16000) -> tuple[str, int]:
         """Transcribe float32 mono samples. Returns (cleaned_text, elapsed_ms)."""
