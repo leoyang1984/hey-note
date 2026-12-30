@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-轻量化 macOS Apple Silicon 菜单栏全双工语音助手：本地中文「你好露西」唤醒、超快 `SenseVoice-small` 离线识别、零延迟本地快路由（打开应用 / 查时间 / 调音量 / 语音输入 / Obsidian 速记 / 撤回 / 休眠）、`DeepSeek deepseek-flash` 自主多步工具规划（支持按需深度思考与纯文本个人记忆），以及 `Doubao Seed-TTS 3.0` 双向 WebSocket 流式播报与本地缓存提示音。
+轻量化 macOS Apple Silicon 菜单栏全双工语音与文字双模态助手：本地中文「你好露西」唤醒、超快 `SenseVoice-small` 离线识别、零延迟本地快路由（打开应用 / 查时间 / 调音量 / 语音输入 / Obsidian 速记 / 提醒 / 撤回 / 休眠）、`DeepSeek deepseek-flash` 自主多步工具规划（支持按需深度思考、3 层自进化词表与纯文本个人记忆）、零 TTS 原生 **QuickPanel**（`⌥ K`），以及 `Doubao Seed-TTS 3.0` 双向 WebSocket 流式播报与 11 条本地缓存提示音。
 
 ## 架构总览
 
@@ -10,14 +10,15 @@
 
 > 交互版架构图（支持模块点击检视、键盘导航与 6 场景路径追踪）：直接打开 [`Docs/architecture.html`](Docs/architecture.html) 或通过 GitHub Pages 托管。完整架构契约与跨端接口定义见 [`Docs/ARCHITECTURE.md`](Docs/ARCHITECTURE.md)。
 
-- **本地唤醒（~3.3M）**：`sherpa-onnx` **WenetSpeech Zipformer KWS**（支持声调与三声变调 `ní hǎo`）监听「你好露西」，辅以二段本地 `SenseVoice` 中文唤醒兜底。
-- **四路独立 VAD（~0.6 MB）**：共用 `silero_vad.onnx` 按场景拆分——普通对话（`0.60 s`）、长听写/速记（`1.40 s`，最长 `45 s`）、免唤醒直接插话（`0.40 s`）与待机兜底（`0.45 s`）。
-- **本地离线 STT（M1 约 40–90 ms）**：`SenseVoice-small int8`（`sherpa-onnx`），支持中/英/日/韩/粤混说。
+- **双模态 QuickPanel（`⌥ K`，零 TTS 纯文字模式）**：原生轻量 `NSPanel` 独立会话窗口，支持拖边调尺寸、原生 Markdown 渲染、零剪贴板 Accessibility 划词与活动标签页上下文 Chip、`⌘M` 语音填入输入框、`Esc` 隐藏并恢复原焦点及按需朗读。
+- **本地唤醒与一口气连说（~3.3M）**：`sherpa-onnx` **WenetSpeech Zipformer KWS**（支持声调与三声变调 `ní hǎo`）监听「你好露西」，辅以二段本地 `SenseVoice` 中文唤醒兜底与快速连说探测 VAD（支持「你好露西 + 指令」直连收音）。
+- **四路独立 VAD 与保守语义判停（~0.6 MB）**：共用 `silero_vad.onnx` 按场景拆分——普通对话（`0.60 s`）、长听写/速记（`1.40 s`，最长 `45 s`）、免唤醒直接插话（`0.40 s`）与待机兜底（`0.45 s`），并在线上保守延长未说完的犹豫停顿。
+- **本地离线 STT 与 3 层自进化词表（M1 约 40–90 ms）**：`SenseVoice-small int8`（`sherpa-onnx`），支持中/英/日/韩/粤混说（可选自备 `TinyASR`），配合热重载 3 层 `vocabulary.json`（近音别名、Diff 学习器与语音教/删规则）。
 - **确定性快路由（`<1 ms`，0 API 费用）**：本地拦截打开应用（`Obsidian` / `ChatGPT` / `Antigravity`）、查时间/日期、音量控制（单次 `osascript`）、一句话/长句听写、Obsidian 速记、划词问答、安全休眠（`退出` / `退下`）与清空记忆；复合多步请求自动放行给云端规划器。
-- **自主大脑与个人记忆**：直连 `DeepSeek` 流式 API（`deepseek-flash`，默认关闭深度思考保速度）驱动声明式 `ToolRegistry`（15 个内置原子工具、最多 5 轮 ReAct、`read / write / confirm` 风险分级与 45s 语音确认闸门）。支持**按需深度思考**（`认真想想` / `深度思考`）、纯文本个人记忆（`memory.md`）与四场景听写润色（`chat` / `notes` / `code` / `general`，兼容 Hex v6 `vocabulary.json`）。
-- **硬件级 AEC 与免唤醒插话**：原生 Swift `AVAudioEngine`（`VoiceProcessingIO`）桥接进程（`HeyNoteAudioBridge`）统一接管收音与播报，外放 + USB 麦下支持免唤醒直插话（`0.8 s` Pre-roll）与 `3.5 s` 停流看门狗（异常时优雅回退 `sounddevice`）。
-- **流式语音输出**：`Doubao Seed-TTS 3.0` 双向 WebSocket（唤醒与追问窗提前预热，首块 6 字即播，`24 kHz` 单声道 `int16` PCM，异常回退 HTTP PCM → macOS `say`），外加 **10 条本地缓存提示音**（`<30 ms`，0 token）。
-- **原生 macOS 常驻壳**：PyObjC `NSStatusBar` 菜单栏应用（`HeyNote.app`，`LSUIElement=true`），含 7 态图标、非抢占焦点悬浮小胶囊、全局热键（`⌥ Space` / `⌥ D`）、登录自启 LaunchAgent（含 `Dock` 就绪等待、`8 s` 稳定延迟、3 次重试与 `1.5 s` 兜底启动）、无痕剪贴板注入与划词读取。
+- **自主大脑与个人记忆**：直连 `DeepSeek` 流式 API（`deepseek-flash`，默认关闭深度思考保速度）驱动声明式 `ToolRegistry`（默认 16 个内置原子工具、含可选集成最多 20 个、最多 5 轮 ReAct、`read / write / confirm` 风险分级与 45s 语音确认闸门）。支持**按需深度思考**（`认真想想` / `深度思考`）、纯文本个人记忆（`memory.md`）、四场景听写润色（`chat` / `notes` / `code` / `general`），以及 `untrusted_content` 会话级写工具确认护栏。
+- **硬件级 AEC 与免唤醒插话**：原生 Swift `AVAudioEngine`（`VoiceProcessingIO`）桥接进程（`HeyNoteAudioBridge`）统一接管收音与播报，外放 + USB 麦下支持免唤醒直插话（`1.2 s` Pre-roll）、播报打断保留 `[被打断]` 上下文、音频主循环异常退避自愈与 `3.5 s` 停流看门狗（异常时优雅回退 `sounddevice`）。
+- **流式语音输出与离线兜底**：`Doubao Seed-TTS 3.0` 双向 WebSocket（唤醒与追问窗提前预热，首块 6 字即播，`24 kHz` 单声道 `int16` PCM，异常回退 HTTP PCM → 可选本地 `NeuTTS` → macOS `say`），外加 **11 条本地缓存提示音**（`<30 ms`，0 token）与默认关闭的脱敏逐轮性能监测（[`Docs/PERFORMANCE.md`](Docs/PERFORMANCE.md)）。
+- **原生 macOS 常驻壳**：PyObjC `NSStatusBar` 菜单栏应用（`HeyNote.app`，`LSUIElement=true`），含 8 态图标、非抢占焦点悬浮小胶囊、全局热键（`⌥ Space` / `⌥ D` / `⌥ K`）、登录自启 LaunchAgent（含 `Dock` 就绪等待、`8 s` 稳定延迟、3 次重试与 `1.5 s` 兜底启动）、无痕剪贴板注入与划词读取（`AX` 零剪贴板 / `⌘C`）。
 
 ### 模型架构（什么模型处理什么）
 
@@ -25,15 +26,15 @@
 
 | 模型 / 组件 | 运行域与体积 | 负责处理什么 | 触发 / 降级策略 |
 | :--- | :--- | :--- | :--- |
-| **Apple VoiceProcessingIO** | 本地系统 DSP · `16k/24k` · `0` token | 硬件级全双工回声消除（扣除扬声器播报声，支持 `0.8 s` Pre-roll 免唤醒插话） | 全程常驻；不可用时回退 `SoundDeviceAudioIO` |
+| **Apple VoiceProcessingIO** | 本地系统 DSP · `16k/24k` · `0` token | 硬件级全双工回声消除（扣除扬声器播报声，支持 `1.2 s` Pre-roll 免唤醒插话） | 全程常驻；不可用时回退 `SoundDeviceAudioIO` |
 | **WenetSpeech 3.3M KWS** | 本地 `sherpa-onnx` · `36 MB` int8 · `0` token | 流式唤醒词（「你好露西」）与播报硬打断（另备 `19 MB` GigaSpeech 英文模型） | 待机与播报态常驻；二段 `idle_vad + SenseVoice` 兜底 |
 | **Silero VAD × 4** | 本地 ONNX · `632 KB` · `0` token | 语音活动检测与分场景静音判停（对话 / 听写 / 插话 / 待机兜底） | 按状态机当前状态自动切换 |
-| **SenseVoice-small int8** | 本地 `sherpa-onnx` · `229 MB` · `40–90 ms` · `0` token | 离线中/英/日/韩/粤混说 STT + 待机二段中文唤醒词复核 | VAD 捕获语音段后立即执行 |
-| **DeepSeek (`deepseek-flash`)** | 云端 SSE API · 首块 `0.6–1.5 s` | 开放问答、最多 5 轮 ReAct 工具规划（15 工具 + MCP）、按需深度思考 | 仅快路由未命中或复合多步任务触发 |
+| **SenseVoice-small int8** | 本地 `sherpa-onnx` · `229 MB` · `40–90 ms` · `0` token | 离线中/英/日/韩/粤混说 STT + 待机二段中文唤醒词复核（可选自备 `TinyASR`） | VAD 捕获语音段后立即执行 |
+| **DeepSeek (`deepseek-flash`)** | 云端 SSE API · 首块 `0.6–1.5 s` | 开放问答、最多 5 轮 ReAct 工具规划（默认 16、含可选最多 20 内置工具 + MCP）、按需深度思考 | 仅快路由未命中或复合多步任务触发 |
 | **DeepSeek（润色模式）** | 云端 API · `≥8` 字触发 | 4 场景去口癖润色（`chat` / `notes` / `code` / `general`），附 `vocabulary.json` 词表提示 | 少于 8 字跳过 LLM，仅做本地词表纠错 |
-| **Doubao Seed-TTS 3.0** | 云端 WS/HTTP · `24 kHz` int16 PCM | 自然中英混读流式语音合成，支持菜单栏热切音色 | 双向 WS → HTTP 原生 PCM → macOS `say` |
+| **Doubao Seed-TTS 3.0** | 云端 WS/HTTP · `24 kHz` int16 PCM | 自然中英混读流式语音合成，支持菜单栏热切音色 | 双向 WS → HTTP 原生 PCM → 可选本地 `NeuTTS` → macOS `say` |
 | **快路由规则 + 词表** | 确定性规则 · `<1 ms` · `0` token | 秒开 App/网址/目录、调音量、查时间、速记、听写、撤回、休眠 | 始终先于云端 LLM 执行 |
-| **本地提示音与降级链** | 预缓存 PCM · `<30 ms` / `115 ms` · `0` token | 10 条本地短语音反馈 + `115 ms` 合成开麦柔音 | 同步走 `audio_io` 播放，避免自触发 VAD |
+| **本地提示音与降级链** | 预缓存 PCM · `<30 ms` / `115 ms` · `0` token | 11 条本地短语音反馈 + `115 ms` 合成开麦柔音 | 同步走 `audio_io` 播放，避免自触发 VAD |
 
 **四路 Silero VAD 分流参数**（共用 `models/silero_vad.onnx`，`632 KB`）：
 
@@ -41,7 +42,7 @@
 | :--- | :---: | :---: | :--- | :--- |
 | `vad` | `0.55` | `0.60 s` | 默认 / `≤20 s` | 普通对话与 8 秒追问窗口 |
 | `dictate_vad` | `0.55` | `1.40 s` | 默认 / `≤45 s` | 语音听写（`⌥ D`）与 Obsidian 长速记 |
-| `barge_vad` | `0.65` | `0.40 s` | `≥0.20 s`（`RMS ≥0.012`） | 播报满 `0.35 s` 后的免唤醒插话（`0.8 s` Pre-roll） |
+| `barge_vad` | `0.65` | `0.40 s` | `≥0.20 s`（`RMS ≥0.012`） | 播报满 `0.35 s` 后的免唤醒插话（`1.2 s` Pre-roll） |
 | `idle_vad` | `0.50` | `0.45 s` | `≥0.20 s` / `≤3.5 s` | 待机二段中文唤醒兜底 |
 
 ## 仓库结构
@@ -62,25 +63,30 @@ hey-note/
 ├── README.zh-CN.md           # 中文首页说明
 ├── Docs/
 │   ├── ARCHITECTURE.md       # 唯一架构真源与跨端 OS 适配契约
+│   ├── PERFORMANCE.md        # 默认关闭的脱敏逐轮性能监测说明
 │   ├── architecture.html     # 零外部依赖交互式架构与模型视图（本地 / GitHub Pages）
 │   ├── assets/               # 系统与模型架构 SVG 图
-│   ├── ROADMAP.md            # v0.2 基线与后续演进路线
+│   ├── ROADMAP.md            # v0.3 基线与后续演进路线
 │   └── knowledge/            # 实战复盘文章与可复用 Agent 蓝图
+├── hardware/
+│   └── cores3-walkie/        # 可选 ESP32-S3 手持对讲机固件（PlatformIO）
 ├── scripts/
 │   ├── audio_bridge.swift    # 原生 Swift AVAudioEngine VoiceProcessingIO AEC 桥
+│   ├── authorize_light.py    # 可选 Home Assistant OAuth → Keychain 配对脚本
 │   ├── build_app.py          # 构建 ad-hoc 签名 HeyNote.app 与 HeyNoteAudioBridge
 │   ├── download_models.py    # 下载本地 Sherpa-ONNX 模型并生成唤醒词表
 │   ├── eval_user_agent.py    # 18 场景端到端评测套件
-│   ├── generate_voice_cues.py # 预生成 10 条本地提示音缓存
-│   ├── self_test.py          # 离线零成本自测（路由/工具/KWS/VAD/STT/AEC/提示音）
-│   └── test_tts.py           # Doubao Seed-TTS 3.0 冒烟测试
+│   ├── generate_voice_cues.py # 预生成 11 条本地提示音缓存
+│   ├── self_test.py          # 离线自测（本地资源齐备后加 --strict 跑全量）
+│   ├── test_*.py             # 专项离线单测（双模态、P0/P1、词表、TinyASR、NeuTTS、网关）
+│   └── replay_*.py           # 离线回放（打断/停顿/性能）
 └── src/hey_note/
     ├── agent.py / llm.py / tools.py / extensions.py / mcp_client.py
-    ├── app.py / menubar.py / hud.py / hotkeys.py / autostart.py
-    ├── audio_bridge.py / input_injector.py / device_gateway.py
-    ├── router.py / commands.py / reminders.py / obsidian_note.py
-    ├── wake_vad.py / stt.py / tts.py / voice_cues.py / sounds.py
-    └── config.py / memory.py / polish.py / system_tools.py
+    ├── app.py / interaction.py / turn_playback.py / turn_pause.py / semantic_pause.py
+    ├── quick_panel.py / markdown_render.py / menubar.py / hud.py / hotkeys.py / autostart.py
+    ├── audio_bridge.py / input_injector.py / wake_vad.py / stt.py / tts.py / voice_cues.py / sounds.py
+    ├── router.py / commands.py / reminders.py / obsidian_note.py / polish.py / vocab_learner.py
+    └── config.py / memory.py / system_tools.py / performance.py / device_gateway.py / home_assistant.py / web_tools.py
 ```
 
 ## 快速开始（macOS Apple Silicon）
@@ -105,8 +111,10 @@ hey-note/
 5. **运行验收测试**：
    ```zsh
    uv run python scripts/self_test.py
+   uv run python scripts/self_test.py --strict
    uv run python scripts/eval_user_agent.py
    ```
+   默认运行 `self_test.py` 会自动跳过尚未准备好的本地可选资源（`models/`、`assets/voice_cache/`、`HeyNoteAudioBridge`）；全部就绪后加 `--strict` 可跑严格全量验收。其余专项测试见 `scripts/test_*.py` 与 `scripts/replay_*.py`。
 6. **命令行运行或构建启动菜单栏应用**：
    ```zsh
    uv run hey-note
@@ -140,6 +148,7 @@ hey-note/
 | `清空记忆` | 重置滚动对话历史 |
 | `⌥ Space`（全局） | 唤醒/切换聆听、打断播报或取消监听 |
 | `⌥ D`（全局） | 立即进入当前输入框长句听写模式 |
+| `⌥ K`（全局，`PANEL_HOTKEY`） | 唤出/隐藏原生 QuickPanel 纯文字对话窗（零 TTS、上下文 Chip、`Esc` 恢复焦点、`⌘M` 语音输入、`⌘.` 取消、`⌘S` 存笔记、`⌘⇧C` 复制、`⌘N` 新会话、按需朗读） |
 
 菜单栏提供：**显示悬浮小胶囊**、**免唤醒直插话（硬件 AEC）**、**语音输入自动润色（DeepSeek）**、**开麦提示音**、**切换音色**、**待触发提醒列表**、**语音速记到 Obsidian**、**打开速记文件**、**编辑指令表（commands.yaml）**、**编辑个人记忆（memory.md）**、**重载配置（指令表 / 工具 / 记忆）**、**开机自动启动**。
 
@@ -149,13 +158,23 @@ hey-note/
 - 将 `custom_tools.example.json` 复制为 `custom_tools.json`（已忽略）：支持接入本地 CLI 工具（强制 `shell=False`）与纯标准库实现的 stdio JSON-RPC 2.0 MCP 服务器（强制 `allow_tools` 白名单，默认 `risk_level: "confirm"`）。
 - 所有 `confirm` 级工具执行前强制进入 45 秒语音确认闸门（`确认` / `取消`），修改配置后点击菜单栏「重载配置」即时生效。
 
+## 可选与实验性集成
+
+以下集成**默认全部关闭**，不影响核心 macOS 桌面语音与 QuickPanel 开箱使用：
+
+- **可插拔本地 STT（`TinyASR`）与本地 TTS（`NeuTTS Mini 1`）**：通过 `.env`（`STT_PROVIDER=tinyasr`、`TTS_PROVIDER=neutts`）按需启用。`TinyASR` 所需动态库与模型（`libtinyasr.dylib`、`.tzf`、`silero_vad.onnx`）需**用户自行准备，仓库不随附**（上游为 `GPL-3.0-or-later` 协议）；`NeuTTS` 模型权重与可选 `.mtv` 克隆音色同样由用户自备。
+- **Home Assistant 单灯控制**：可选本机 `127.0.0.1:8123` OAuth + macOS Keychain 集成（`HA_LIGHT_ENTITY_ID` + `scripts/authorize_light.py`），未配置时默认禁用。
+- **手持硬件网关（`hardware/cores3-walkie` 与 PaperColor 离线 WAV 同步）**：可选局域网 `UDP 4215` 发现 / `WS 8790` HMAC 鉴权网关（`device_gateway.py`），用于 ESP32-S3 对讲手持机与墨水屏离线录音上传/每日摘要。烧录前请将 `hardware/cores3-walkie/include/device_config.example.h` 复制为 `device_config.h`（已忽略）。
+- **网页阅读与归档（`AWR` MCP 与 `W2K` CLI）**：可选对接外部 `agent-web-reader` 工具（`AWR_CLI_PATH`、`W2K_CLI_PATH`、`W2K_OUTPUT_DIR`）。未配置或未安装时禁用；网页结果会自动标记 `untrusted_content: true` 并触发会话级写工具确认护栏。
+
 ## 文档与演进路线
 
 - [Docs/architecture.html](Docs/architecture.html) — 零外部依赖交互式系统架构与模型流水线视图（本地打开或 GitHub Pages 托管）。
 - [Docs/ARCHITECTURE.md](Docs/ARCHITECTURE.md) — 唯一架构真源、四级漏斗、七态状态机、跨端 OS 适配契约与 11 条实战不变量。
+- [Docs/PERFORMANCE.md](Docs/PERFORMANCE.md) — 默认关闭的脱敏逐轮性能监测说明。
 - [Docs/knowledge/building-hey-note.md](Docs/knowledge/building-hey-note.md) — 实战复盘文章（含 7 个真机踩坑与反转、模型分工思考及硬件演进）。
 - [Docs/knowledge/README.md](Docs/knowledge/README.md) — 知识库与可复用 Agent 蓝图导航。
-- [Docs/ROADMAP.md](Docs/ROADMAP.md) — `v0.2` 基线与后续演进计划。
+- [Docs/ROADMAP.md](Docs/ROADMAP.md) — `v0.3` 基线与后续演进计划。
 
 ## 协议与商业授权
 

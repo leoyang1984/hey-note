@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Lightweight macOS menu bar full-duplex voice assistant with local Chinese `"你好露西"` wake-word detection, ultra-fast `SenseVoice-small` STT, zero-latency local routing (apps, time, volume, dictation, Obsidian quick notes, instant sleep), `DeepSeek deepseek-flash` autonomous multi-step tool calling (with on-demand deep thinking & plain-text personal memory), and `Doubao Seed-TTS 3.0` Bidirectional WebSocket streaming playback with cached local voice cues.
+Lightweight macOS Apple Silicon menu bar full-duplex voice & QuickPanel assistant with local Chinese `"你好露西"` wake-word detection, ultra-fast `SenseVoice-small` STT, zero-latency local routing (apps, time, volume, dictation, Obsidian quick notes, reminders, instant sleep), `DeepSeek deepseek-flash` autonomous multi-step tool calling (with on-demand deep thinking, 3-layer evolving vocabulary & plain-text personal memory), a zero-TTS native **QuickPanel** (`⌥ K`), and `Doubao Seed-TTS 3.0` Bidirectional WebSocket streaming playback with 11 cached local voice cues.
 
 ## Architecture
 
@@ -10,14 +10,15 @@ Lightweight macOS menu bar full-duplex voice assistant with local Chinese `"你�
 
 > Interactive version (module inspector, keyboard navigation, and 6-scenario tracer): open [`Docs/architecture.html`](Docs/architecture.html) locally or host via GitHub Pages. Full architectural contract: [`Docs/ARCHITECTURE.md`](Docs/ARCHITECTURE.md).
 
-- **Wake word (local, ~3.3M)**: `sherpa-onnx` **WenetSpeech Zipformer KWS** (`3.3M`, tone-marked Chinese pinyin initials + finals, including Mandarin 3rd-tone sandhi `ní hǎo`) listening for `"你好露西"`, backed by Stage-2 local `SenseVoice` fallback.
-- **VAD (local, ~0.6 MB)**: 4 dedicated `silero_vad.onnx` pipelines for normal conversation (`0.60s`), long dictation/note capture (`1.4s`, up to `45s`), direct barge-in (`0.4s`), and idle wake fallback (`0.45s`).
-- **STT (local, ~40–90 ms on M1)**: `SenseVoice-small int8` via `sherpa-onnx` for Chinese/English mixed speech recognition.
+- **Dual-modal QuickPanel (`⌥ K`, zero-TTS text mode)**: Lightweight native `NSPanel` with isolated conversation session, drag-resizable borders, native Markdown rendering, zero-clipboard Accessibility selection & active-tab context chips, `⌘M` voice dictation into the input box, `Esc` hide with focus restore, and on-demand TTS reading.
+- **Wake word & one-breath command (local, ~3.3M)**: `sherpa-onnx` **WenetSpeech Zipformer KWS** (`3.3M`, tone-marked Chinese pinyin initials + finals, including Mandarin 3rd-tone sandhi `ní hǎo`) listening for `"你好露西"`, backed by Stage-2 local `SenseVoice` fallback and fast wake-probe VAD for one-breath `"你好露西 + command"` capture.
+- **VAD & conservative semantic pause hold (local, ~0.6 MB)**: Dedicated `silero_vad.onnx` pipelines for normal conversation (`0.60s`), long dictation/note capture (`1.4s`, up to `45s`), direct barge-in (`0.4s`), and idle wake fallback (`0.45s`), plus conservative online pause holding so brief mid-sentence hesitations are merged instead of cut off.
+- **STT & 3-layer evolving vocabulary (local, ~40–90 ms on M1)**: `SenseVoice-small int8` via `sherpa-onnx` for Chinese/English mixed speech recognition (plus optional BYO `TinyASR`), paired with a 3-layer hot-reloaded `vocabulary.json` (`sounds_like` aliases, diff learner, and voice teach/delete rules).
 - **Fast local router (`<1 ms`, 0 API cost)**: Deterministic routing for app launch (`Obsidian`, `ChatGPT`, `Antigravity`), current time/date, macOS volume/mute (single `osascript`), one-shot/mode dictation (`然后发出去`), Obsidian quick notes, selection Q&A detection, instant sleep (`退出` / `退下` with false-trigger guards), and memory reset; compound multi-step requests automatically route to the planner.
-- **Autonomous brain & personal memory**: Direct `DeepSeek` Chat Completions streaming API (`deepseek-flash`, thinking disabled by default for speed) driving a declarative `ToolRegistry` (15 built-in atomic tools, up to 5-round ReAct loop, dynamic capability boundaries, `read / write / confirm` risk gate with 45s voice confirmation). Supports **on-demand deep thinking** (`认真想想` / `深度思考`), local gitignored plain-text **personal memory** (`memory.md`), and `hex-config`-inspired 4-scene dictation polishing (`chat` / `notes` / `code` / `general`, Hex v6 `vocabulary.json`, ASCII CLI commands protected from trailing `。`).
-- **Hardware AEC & direct barge-in**: Native Swift `AVAudioEngine` (`VoiceProcessingIO`) bridge (`HeyNoteAudioBridge`) owns mic capture and TTS playback for true echo cancellation on external speakers + USB condenser mics, enabling wake-word-free barge-in with `0.8s` pre-roll and a `3.5s` stall watchdog (graceful `sounddevice` fallback).
-- **Voice output**: Direct `Doubao Seed-TTS 3.0` **Bidirectional WebSocket** (`wss://.../streaming-input`) pre-warmed on wake & follow-up with 6-char first-chunk flush (`24 kHz` mono `int16` PCM, fast `1.2s` fallback to warm HTTP PCM → macOS `say`), plus **10 locally cached Xiaohe 3.0 PCM voice cues** (`<30 ms`, `0` token cost).
-- **Native macOS shell**: PyObjC `NSStatusBar` menu bar app (`HeyNote.app`, `LSUIElement=true`) with 7 SF Symbol states, non-activating floating capsule HUD, global hotkeys (`⌥ Space` / `⌥ D`), LaunchAgent login autostart, modifier-release-safe full-pasteboard snapshot/restore injection (`Cmd+V` + optional `Return` / `⌘+Return`), and selection reading (`Cmd+C`).
+- **Autonomous brain & personal memory**: Direct `DeepSeek` Chat Completions streaming API (`deepseek-flash`, thinking disabled by default for speed) driving a declarative `ToolRegistry` (16 default built-in atomic tools, up to 20 with optional integrations, up to 5-round ReAct loop, dynamic capability boundaries, `read / write / confirm` risk gate with 45s voice confirmation). Supports **on-demand deep thinking** (`认真想想` / `深度思考`), local gitignored plain-text **personal memory** (`memory.md`), `hex-config`-inspired 4-scene dictation polishing (`chat` / `notes` / `code` / `general`, ASCII CLI commands protected from trailing `。`), and session-level `untrusted_content` write-tool confirmation guard.
+- **Hardware AEC & direct barge-in**: Native Swift `AVAudioEngine` (`VoiceProcessingIO`) bridge (`HeyNoteAudioBridge`) owns mic capture and TTS playback for true echo cancellation on external speakers + USB condenser mics, enabling wake-word-free barge-in with `1.2s` pre-roll, interrupted-turn `[被打断]` context preservation, audio-loop self-healing backoff, and a `3.5s` stall watchdog (graceful `sounddevice` fallback).
+- **Voice output & offline fallback**: Direct `Doubao Seed-TTS 3.0` **Bidirectional WebSocket** (`wss://.../streaming-input`) pre-warmed on wake & follow-up with 6-char first-chunk flush (`24 kHz` mono `int16` PCM, fast `1.2s` fallback to warm HTTP PCM → optional local `NeuTTS` → macOS `say`), **11 locally cached PCM voice cues** (`<30 ms`, `0` token cost), and opt-in redacted per-turn performance telemetry ([`Docs/PERFORMANCE.md`](Docs/PERFORMANCE.md)).
+- **Native macOS shell**: PyObjC `NSStatusBar` menu bar app (`HeyNote.app`, `LSUIElement=true`) with 8 SF Symbol states, non-activating floating capsule HUD, global hotkeys (`⌥ Space` / `⌥ D` / `⌥ K`), LaunchAgent login autostart, modifier-release-safe full-pasteboard snapshot/restore injection (`Cmd+V` + optional `Return` / `⌘+Return`), and selection reading (`AX` zero-clipboard / `Cmd+C`).
 
 ### Model Architecture (What Model Handles What)
 
@@ -25,15 +26,15 @@ Lightweight macOS menu bar full-duplex voice assistant with local Chinese `"你�
 
 | Model / Component | Runtime & Footprint | Handles | Trigger / Fallback |
 | :--- | :--- | :--- | :--- |
-| **Apple VoiceProcessingIO** | Local system DSP · `16k/24k` · `0` token | Hardware full-duplex AEC (cancels speaker output for wake-word-free barge-in with `0.8s` pre-roll) | Always on; falls back to `SoundDeviceAudioIO` |
+| **Apple VoiceProcessingIO** | Local system DSP · `16k/24k` · `0` token | Hardware full-duplex AEC (cancels speaker output for wake-word-free barge-in with `1.2s` pre-roll) | Always on; falls back to `SoundDeviceAudioIO` |
 | **WenetSpeech 3.3M KWS** | Local `sherpa-onnx` · `36 MB` int8 · `0` token | Streaming wake word (`"你好露西"`) & hard interrupt during playback (`19 MB` GigaSpeech EN also kept) | Idle & speaking; Stage-2 `idle_vad + SenseVoice` fallback |
 | **Silero VAD × 4** | Local ONNX · `632 KB` · `0` token | Speech activity detection & per-intent silence endpointing (chat / dictation / barge-in / idle fallback) | Switched automatically by state machine |
-| **SenseVoice-small int8** | Local `sherpa-onnx` · `229 MB` · `40–90 ms` · `0` token | Offline ZH/EN/JA/KO/YUE mixed STT + Stage-2 wake-phrase verification | Runs immediately after VAD captures a segment |
-| **DeepSeek (`deepseek-flash`)** | Cloud SSE API · `0.6–1.5s` first chunk | Open Q&A, up to 5-round ReAct tool calling (`15` built-in + MCP), on-demand deep thinking | Only on fast-router miss or compound multi-step requests |
+| **SenseVoice-small int8** | Local `sherpa-onnx` · `229 MB` · `40–90 ms` · `0` token | Offline ZH/EN/JA/KO/YUE mixed STT + Stage-2 wake-phrase verification (optional BYO `TinyASR`) | Runs immediately after VAD captures a segment |
+| **DeepSeek (`deepseek-flash`)** | Cloud SSE API · `0.6–1.5s` first chunk | Open Q&A, up to 5-round ReAct tool calling (`16` core, up to `20` built-in + MCP), on-demand deep thinking | Only on fast-router miss or compound multi-step requests |
 | **DeepSeek (Polish mode)** | Cloud API · `>= 8` chars | 4-scene filler-removal polishing (`chat` / `notes` / `code` / `general`) with `vocabulary.json` hints | Skips LLM below 8 chars (local vocab rules only) |
-| **Doubao Seed-TTS 3.0** | Cloud WS/HTTP · `24 kHz` int16 PCM | Natural bilingual streaming TTS with menu-bar hot voice switching | Bidirectional WS → HTTP PCM → macOS `say` |
+| **Doubao Seed-TTS 3.0** | Cloud WS/HTTP · `24 kHz` int16 PCM | Natural bilingual streaming TTS with menu-bar hot voice switching | Bidirectional WS → HTTP PCM → optional local `NeuTTS` → macOS `say` |
 | **Fast Router + Vocabulary** | Deterministic rules · `<1 ms` · `0` token | Instant app/URL/folder launch, volume, time, notes, dictation, undo, sleep | Always runs before cloud LLM |
-| **Local Cues & Fallback Chains** | Cached PCM · `<30 ms` / `115 ms` · `0` token | 10 pre-cached short voice cues + `115 ms` synthesized ready chime | Plays synchronously via `audio_io` |
+| **Local Cues & Fallback Chains** | Cached PCM · `<30 ms` / `115 ms` · `0` token | 11 pre-cached short voice cues + `115 ms` synthesized ready chime | Plays synchronously via `audio_io` |
 
 **4-Way Silero VAD Parameters** (shared `models/silero_vad.onnx`, `632 KB`):
 
@@ -41,7 +42,7 @@ Lightweight macOS menu bar full-duplex voice assistant with local Chinese `"你�
 | :--- | :---: | :---: | :--- | :--- |
 | `vad` | `0.55` | `0.60 s` | default / `≤20 s` | Normal conversation & 8s follow-up window |
 | `dictate_vad` | `0.55` | `1.40 s` | default / `≤45 s` | Voice dictation (`⌥ D`) & Obsidian long notes |
-| `barge_vad` | `0.65` | `0.40 s` | `≥0.20 s` (`RMS ≥0.012`) | Direct barge-in after `0.35s` of playback (`0.8s` pre-roll) |
+| `barge_vad` | `0.65` | `0.40 s` | `≥0.20 s` (`RMS ≥0.012`) | Direct barge-in after `0.35s` of playback (`1.2s` pre-roll) |
 | `idle_vad` | `0.50` | `0.45 s` | `≥0.20 s` / `≤3.5 s` | Stage-2 idle Chinese wake-word fallback |
 
 ## Repository Structure
@@ -62,43 +63,30 @@ hey-note/
 ├── README.zh-CN.md         # Chinese README
 ├── Docs/
 │   ├── ARCHITECTURE.md     # Single Source of Truth & cross-platform OS adapter contracts
+│   ├── PERFORMANCE.md      # Opt-in redacted per-turn performance telemetry guide
 │   ├── architecture.html   # Self-contained interactive architecture & model tracer (offline / GitHub Pages)
 │   ├── assets/             # Light/dark SVG architecture diagrams for README
-│   ├── ROADMAP.md          # v0.2 baseline & phased development roadmap
+│   ├── ROADMAP.md          # v0.3 baseline & phased development roadmap
 │   └── knowledge/          # Retrospective & reusable agent-blueprint skill docs
+├── hardware/
+│   └── cores3-walkie/      # Optional ESP32-S3 walkie handset firmware (PlatformIO)
 ├── scripts/
 │   ├── audio_bridge.swift  # Native Swift AVAudioEngine VoiceProcessingIO AEC bridge
+│   ├── authorize_light.py  # Optional Home Assistant OAuth -> macOS Keychain pairing helper
 │   ├── build_app.py        # Builds ad-hoc signed HeyNote.app & HeyNoteAudioBridge
 │   ├── download_models.py  # Downloads WenetSpeech KWS, VAD, SenseVoice & builds keywords
 │   ├── eval_user_agent.py  # 18-scenario live end-to-end User-Agent evaluation suite
-│   ├── generate_voice_cues.py # Pre-generates 10 local Xiaohe 3.0 PCM voice cues
-│   ├── self_test.py        # Offline verification (router, tools, KWS, VAD, STT, AEC, cues)
-│   └── test_tts.py         # Standalone Doubao Seed-TTS 3.0 smoke test
+│   ├── generate_voice_cues.py # Pre-generates 11 local Xiaohe 3.0 PCM voice cues
+│   ├── self_test.py        # Offline verification (use --strict when models/cues/AEC bridge are installed)
+│   ├── test_*.py           # Targeted unit tests (dual-modal, P0/P1, vocab, TinyASR, NeuTTS, walkie)
+│   └── replay_*.py         # Offline replay suites (turns, pauses, barge-in, performance)
 └── src/hey_note/
-    ├── __init__.py
-    ├── agent.py            # Multi-step ReAct planner, deep-think trigger, send guard & confirm gate
-    ├── app.py              # State machine daemon, WS prewarm, hot reload & public UI controls
-    ├── audio_bridge.py     # Hardware AEC subprocess wrapper + watchdog + sounddevice fallback
-    ├── autostart.py        # macOS LaunchAgent login-autostart toggle
-    ├── config.py           # .env loader, Settings, and spoken app aliases
-    ├── extensions.py       # custom_tools.json (shell=False) & MCP server loader
-    ├── hotkeys.py          # Global hotkeys via Quartz CGEventTap (⌥ Space / ⌥ D)
-    ├── hud.py              # Non-activating floating capsule HUD (NSPanel)
-    ├── input_injector.py   # Modifier-safe clipboard-preserving text injection & selection read
-    ├── llm.py              # Streaming DeepSeek client, tool calls & on-demand thinking toggle
-    ├── mcp_client.py       # Pure-stdlib stdio JSON-RPC 2.0 MCP client
-    ├── memory.py           # Local plain-text personal memory (memory.md) loader
-    ├── menubar.py          # Native macOS menu bar controller (PyObjC)
-    ├── obsidian_note.py    # Timestamped Markdown quick-note writer, reader & recent-note search
-    ├── polish.py           # Hex-compatible vocabulary store & 4-scene dictation polisher
-    ├── router.py           # Deterministic + fuzzy local intent router & Chinese wake fallback
-    ├── sounds.py           # Subtle non-blocking macOS system sound cues
-    ├── stt.py              # Local SenseVoice-small STT wrapper
-    ├── system_tools.py     # Local time/weekday, URL validation & single-osascript volume tools
-    ├── tools.py            # Declarative ToolSpec / ToolRegistry (15 core atomic tools)
-    ├── tts.py              # Streaming Doubao Bidi WS + HTTP PCM + macOS say fallback
-    ├── voice_cues.py       # 9 cached local 24kHz PCM voice cue player
-    └── wake_vad.py         # Sherpa-ONNX KWS & Silero VAD wrappers
+    ├── agent.py / llm.py / tools.py / extensions.py / mcp_client.py
+    ├── app.py / interaction.py / turn_playback.py / turn_pause.py / semantic_pause.py
+    ├── quick_panel.py / markdown_render.py / menubar.py / hud.py / hotkeys.py / autostart.py
+    ├── audio_bridge.py / input_injector.py / wake_vad.py / stt.py / tts.py / voice_cues.py / sounds.py
+    ├── router.py / commands.py / reminders.py / obsidian_note.py / polish.py / vocab_learner.py
+    └── config.py / memory.py / system_tools.py / performance.py / device_gateway.py / home_assistant.py / web_tools.py
 ```
 
 ## Quickstart (macOS Apple Silicon)
@@ -135,8 +123,10 @@ hey-note/
 5. **Run verification suites**:
    ```zsh
    uv run python scripts/self_test.py
+   uv run python scripts/self_test.py --strict
    uv run python scripts/eval_user_agent.py
    ```
+   By default `self_test.py` skips checks that depend on optional/unbuilt local assets (`models/`, `assets/voice_cache/`, `HeyNoteAudioBridge`); pass `--strict` once local setup is complete. Targeted offline suites live in `scripts/test_*.py` and `scripts/replay_*.py`.
 6. **Run from terminal** or **build and launch the menu bar app**:
    ```zsh
    uv run hey-note
@@ -189,12 +179,22 @@ Copy `custom_tools.example.json` to `custom_tools.json` (gitignored) to add:
 
 Tools marked `risk_level: "confirm"` pause and require explicit voice confirmation (`"确认"` / `"取消"`, 45s TTL) before running. Use **重载配置（指令表 / 工具 / 记忆）** in the menu bar to hot-reload `commands.yaml`, tools, and `memory.md` without restarting.
 
+## Optional & Experimental Integrations
+
+All integrations below are **disabled by default** and are not required for the core macOS desktop voice + QuickPanel experience:
+
+- **Local pluggable STT (`TinyASR`) & local TTS (`NeuTTS Mini 1`)**: Opt in via `.env` (`STT_PROVIDER=tinyasr`, `TTS_PROVIDER=neutts`). `TinyASR` binaries and models (`libtinyasr.dylib`, `.tzf`, `silero_vad.onnx`) are **user-supplied and not bundled** in this repository (upstream `TinyASR` is `GPL-3.0-or-later`); `NeuTTS` model weights and optional `.mtv` cloned voices are likewise user-supplied.
+- **Home Assistant single-light control**: Optional local `127.0.0.1:8123` OAuth + macOS Keychain integration configured via `HA_LIGHT_ENTITY_ID` and `scripts/authorize_light.py`. Remains disabled when `HA_LIGHT_ENTITY_ID` is empty.
+- **Handheld hardware gateway (`hardware/cores3-walkie` & PaperColor offline WAV sync)**: Optional LAN `UDP 4215` discovery / `WS 8790` HMAC-authenticated bridge (`device_gateway.py`) for an ESP32-S3 walkie handset and offline e-ink WAV upload + daily digest sync. Copy `hardware/cores3-walkie/include/device_config.example.h` to `device_config.h` (gitignored) before flashing.
+- **Web reading & archiving (`AWR` MCP & `W2K` CLI)**: Optional integration with external `agent-web-reader` tools (`AWR_CLI_PATH`, `W2K_CLI_PATH`, `W2K_OUTPUT_DIR`). Disabled unless configured or present locally; web results are tagged `untrusted_content: true` and trigger a session-level write-tool confirmation guard.
+
 ## Documentation & Roadmap
 
 - [Docs/architecture.html](Docs/architecture.html) — Self-contained interactive system architecture & model pipeline viewer (open locally or host via GitHub Pages).
-- [Docs/ARCHITECTURE.md](Docs/ARCHITECTURE.md) — Architecture SSOT, 4-stage funnel, 7-state machine, OS adapter contracts (macOS / Linux target), and 10 battle-tested invariants.
+- [Docs/ARCHITECTURE.md](Docs/ARCHITECTURE.md) — Architecture SSOT, 4-stage funnel, 7-state machine, OS adapter contracts (macOS / Linux target), and 11 battle-tested invariants.
+- [Docs/PERFORMANCE.md](Docs/PERFORMANCE.md) — Opt-in redacted per-turn performance telemetry guide.
 - [Docs/knowledge/README.md](Docs/knowledge/README.md) — Retrospective guide (`building-hey-note.md`) and reusable Agent blueprint (`agent-blueprint/SKILL.md`).
-- [Docs/ROADMAP.md](Docs/ROADMAP.md) — `v0.2` baseline, ecosystem extensions, and stability backlog.
+- [Docs/ROADMAP.md](Docs/ROADMAP.md) — `v0.3` baseline, ecosystem extensions, and stability backlog.
 
 ## License & Commercial Use
 

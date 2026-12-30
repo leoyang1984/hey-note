@@ -162,7 +162,7 @@
 
 ---
 
-## Phase 5：双模态交互扩展与 AWR / W2K 工具集成（已完成，`feature/dual-modal-agent`）
+## Phase 5：双模态交互扩展与 AWR / W2K 工具集成（已完成，`v0.3`）
 
 - [x] 输入/输出解耦（`interaction.py`）：按触发入口决定默认输出，支持全部 4 种 `(input_mode, output_mode)` 组合；文字模式从调用链彻底跳过 TTS、WS 预热、预缓存提示音与 `afplay`（`scripts/test_dual_modal.py` Spy 断言验证）
 - [x] 独立 `panel_brain` / `panel_agent` 会话隔离（30 分钟闲置重置、`⌘N` 新建）+ `chunk_mode="raw"` 保留 Markdown/换行 + 智能 `compact_tool_history`（文字模式保留最近 2 条工具结果供连续追问）
@@ -191,10 +191,10 @@
 - [ ] 动态模型路由与断网快速断路器
 - [ ] 音频稳定性（`preroll` 返回值处理、AEC 临时降级后探测恢复、零电平静音麦检测）
 
-### TinyASR 可插拔引擎评估（暂不接入，记入路线图）
-- **价值**：纯 Rust 轻量（`zh.tzf.gz` 37.2 MB / ~46 MB RAM）、原生流式 `partial` + 神经 End-of-Turn `eou` 概率判停 + `beam=4` 二次精修 `commit` + BPE `set_context` 词表偏置。
-- **暂缓与约束**：① `ONE LANGUAGE PER RECOGNITION` 单语限制（无 `zh-en` 双语包），高频中英混说技术词准确率未经真人样本实测；② `GPL-3.0-or-later` 与本项目 `PolyForm Noncommercial 1.0.0` 协议不兼容，未来若接入仅能作为用户本地自装的外部独立子进程/插件，不得静态链接或随包分发。
-- **后续触发**：完成 P0/P1 后，在独立环境用真人中英混说样本与 `SenseVoice` 对比准确率、首字延迟、`eou` 误判率与内存/CPU，再决定是否作为可选外置引擎并存接入。
+### TinyASR 可插拔引擎（可选 BYO 适配器已实现，默认仍为 SenseVoice）
+- **价值**：纯 Rust 轻量（`zh.tzf.gz` 37.2 MB / ~46 MB RAM）、BPE `set_context` 词表偏置。
+- **实现与协议边界**：已提供可选外部 `ctypes` 适配器（`STT_PROVIDER=tinyasr`），默认引擎仍保持 `SenseVoice`。由于 `TinyASR` 上游为 `GPL-3.0-or-later`（与本项目 `PolyForm Noncommercial 1.0.0` 不兼容）且为单语包，仓库**绝不随附或分发**任何 `libtinyasr.dylib` / `.tzf` / `silero_vad.onnx` 二进制或模型；用户仅能在本地自行准备后按需启用。
+- **后续评估**：继续用真人中英混说样本对比 `TinyASR` 与 `SenseVoice` 的准确率、首字延迟与内存/CPU。
 
 ---
 
@@ -230,9 +230,9 @@ Phase 1–4 主线里程碑已全部完成，后续聚焦按需扩展、稳定�
 - [x] `E 第一步：候选停顿语义建议与标注回放`（仅离线）
 - [ ] `E 真人语料与分模式评估 / G 推测式预处理`
 - [x] `4.1 工具白名单 / MCP` / `4.2 memory.md` / `4.3 按需深度思考`
-- [x] `5 双模态交互扩展与 AWR / W2K 工具集成`（开发分支 `feature/dual-modal-agent`）
-- [x] `架构审计 P0 修复`：音频主循环异常自愈、断网/超时离线兜底播报、插话保留 `[被打断]` 上下文与 `pending_confirmation` 确认态（开发分支）
-- [x] `架构审计 P1 语音手感（第一批）`：语义判停保守延长、一口气连说直连收音、文字窗朗读清洗 Markdown、`open_app` 历史写回（开发分支）
+- [x] `5 双模态交互扩展与 AWR / W2K 工具集成`（`v0.3` 并入 `main`）
+- [x] `架构审计 P0 修复`：音频主循环异常自愈、断网/超时离线兜底播报、插话保留 `[被打断]` 上下文与 `pending_confirmation` 确认态（`v0.3`）
+- [x] `架构审计 P1 语音手感（第一批）`：语义判停保守延长、一口气连说直连收音、文字窗朗读清洗 Markdown、`open_app` 历史写回（`v0.3`）
 - [ ] **架构审计 P1（剩余）**：`THINKING` / 过渡音打断完善、听写休眠词防误吞、语音模式工具结果适度保留
 - [ ] **架构审计 P2**：可观测性补全、动态模型路由与断网断路器、AEC 恢复与静音麦检测
 - [ ] **TinyASR 独立实测评估**：真人中英混说样本 + `eou` 语义判停 vs `SenseVoice` 对比（遵循 GPL-3.0 外置子进程边界）

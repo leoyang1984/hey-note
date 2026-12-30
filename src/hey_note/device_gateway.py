@@ -751,6 +751,7 @@ class DeviceGateway:
         disconnect_reason = ""
         writer_task: asyncio.Task[Any] | None = None
         send_q: asyncio.Queue[tuple[str | bytes, float] | None] | None = None
+        offline_upload: dict[str, Any] | None = None
         try:
             raw_hello = await asyncio.wait_for(ws.recv(), timeout=_HELLO_TIMEOUT_SEC)
             if not isinstance(raw_hello, str):
@@ -774,7 +775,6 @@ class DeviceGateway:
             remote_io = WalkieRemoteAudioIO(self, ws)
             recording_intent: str | None = None
             audio_buf = bytearray()
-            offline_upload: dict[str, Any] | None = None
 
             old_ws = None
             old_q = None

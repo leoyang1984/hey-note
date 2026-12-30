@@ -226,9 +226,9 @@ def _adaptive_user_utterance(
     settings: Settings,
     history: list[dict[str, str]],
 ) -> str:
-    """DeepSeek-powered simulated Mac mini user with natural speech and filler words."""
+    """DeepSeek-powered simulated macOS user with natural speech and filler words."""
     persona = (
-        "你正在模拟一位使用 Mac mini 语音助手 Hey Note 的真实用户。"
+        "你正在模拟一位使用 macOS 语音助手 Hey Note 的真实用户。"
         "你是一名科技专栏作者，说话自然口语，偶尔带一点口癖（呃、那个）或轻微语音识别错字。"
         "你的目标：自然跟助手聊聊一个想法——想用本地语音助手自动把散步灵感整理成 Obsidian 卡片。"
         "第 1 轮先随口聊这个想法，别立刻命令它记；"

@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "hey-note"
-version = "0.1.0"
-description = "Lightweight macOS voice assistant daemon with hey note wake word, SenseVoice STT, OpenRouter brain, and Doubao Seed-TTS 3.0."
+version = "0.3.0"
+description = "Lightweight macOS Apple Silicon full-duplex voice and QuickPanel assistant with local KWS/VAD/STT, deterministic local routing, DeepSeek tool-calling brain, and streaming TTS."
 requires-python = ">=3.12"
 dependencies = [
     "sherpa-onnx>=1.10.0",

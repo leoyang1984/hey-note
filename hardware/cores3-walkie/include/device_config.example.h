@@ -1,8 +1,7 @@
 #pragma once
 
 // Copy to include/device_config.h (gitignored).
-// Leave Wi-Fi strings empty to reuse credentials already saved in CoreS3 NVS
-// ("walkie" namespace, falling back to legacy "codex-terminal" namespace).
+// Leave Wi-Fi strings empty to reuse credentials already saved in CoreS3 NVS ("walkie" namespace).
 #define WALKIE_WIFI_SSID ""
 #define WALKIE_WIFI_PASSWORD ""
 

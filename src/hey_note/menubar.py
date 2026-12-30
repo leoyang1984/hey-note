@@ -160,12 +160,6 @@ class HeyNoteMenuBarController(NSObject):
 
         self.menu = NSMenu.alloc().init()
         self.menu.setDelegate_(self)
-        if self.settings.light_entity_id:
-            label = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                "露西 · 双模态开发版", None, ""
-            )
-            label.setEnabled_(False)
-            self.menu.addItem_(label)
 
         self.state_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
             "状态：正在启动…", None, ""

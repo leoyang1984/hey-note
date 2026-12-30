@@ -129,7 +129,7 @@ def main() -> int:
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleName": "Hey Note",
         "CFBundlePackageType": "APPL",
-        "CFBundleShortVersionString": "0.1.0",
+        "CFBundleShortVersionString": "0.3.0",
         "CFBundleVersion": "1",
         "LSMinimumSystemVersion": "13.0",
         "LSUIElement": True,

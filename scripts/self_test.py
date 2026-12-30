@@ -648,12 +648,15 @@ def test_macos_menubar_symbols() -> None:
     print(f"[PASS] MenuBar/HUD/Hotkeys/Autostart: {len(STATE_SYMBOLS)} SF Symbols & unit checks passed")
 
 
-def test_aec_bridge() -> None:
+def test_aec_bridge(strict: bool = False) -> None:
     import threading
     from hey_note.audio_bridge import AECAudioBridge, find_audio_bridge_binary
 
     from hey_note.config import PROJECT_ROOT as runtime_root
     bridge_bin = find_audio_bridge_binary(runtime_root)
+    if bridge_bin is None and not strict:
+        print("[SKIP] Hardware AEC Bridge: HeyNoteAudioBridge not built yet (run scripts/build_app.py)")
+        return
     assert bridge_bin is not None, "HeyNoteAudioBridge binary missing; run scripts/build_app.py first"
     bridge = AECAudioBridge(bridge_bin)
     try:
@@ -676,7 +679,10 @@ def test_aec_bridge() -> None:
         bridge.close()
 
 
-def test_kws(settings: Settings, tmp_dir: Path) -> None:
+def test_kws(settings: Settings, tmp_dir: Path, strict: bool = False) -> None:
+    if not strict and (not settings.kws_dir.is_dir() or not settings.keywords_file.is_file()):
+        print("[SKIP] KWS: local models not downloaded yet (run scripts/download_models.py)")
+        return
     wav = tmp_dir / "wake_test.wav"
     audio = synthesize_16k_wav("你好露西", "Tingting", wav)
     # Pad with 0.5s leading and 1.2s trailing silence to match streaming chunk flush
@@ -734,7 +740,10 @@ def test_kws(settings: Settings, tmp_dir: Path) -> None:
     print("[PASS] KWS concurrent accept_chunk + reset check passed")
 
 
-def test_vad_and_stt(settings: Settings, tmp_dir: Path) -> None:
+def test_vad_and_stt(settings: Settings, tmp_dir: Path, strict: bool = False) -> None:
+    if not strict and (not settings.vad_path.is_file() or not settings.stt_dir.is_dir()):
+        print("[SKIP] VAD/STT: local models not downloaded yet (run scripts/download_models.py)")
+        return
     wav = tmp_dir / "cmd_test.wav"
     audio = synthesize_16k_wav("帮我打开 Obsidian", "Tingting", wav)
     pad = np.zeros(8000, dtype=np.float32)
@@ -1471,7 +1480,7 @@ def test_reminders(tmp_dir: Path) -> None:
     print("[PASS] Reminders: persistence, stale pruning, pop_due, cancel & fast-path router OK")
 
 
-def test_voice_cues(settings: Settings) -> None:
+def test_voice_cues(settings: Settings, strict: bool = False) -> None:
     from hey_note.voice_cues import VOICE_CUES, VoiceCuePlayer
 
     player = VoiceCuePlayer(
@@ -1480,6 +1489,9 @@ def test_voice_cues(settings: Settings) -> None:
         sample_rate=settings.tts_sample_rate,
     )
     assert len(VOICE_CUES) == 11
+    if not strict and player.cached_count() == 0:
+        print("[SKIP] VoiceCues: no cached PCM cues found (optional; run scripts/generate_voice_cues.py)")
+        return
     for key in VOICE_CUES:
         assert player.has_cue(key), f"Missing cached voice cue: {key} (run scripts/generate_voice_cues.py)"
         assert player.duration_sec(key) > 0.3, f"Cached voice cue too short: {key}"
@@ -1693,6 +1705,15 @@ def test_device_gateway(tmp_dir: Path) -> None:
 
 
 def main() -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Run hey-note offline self-tests.")
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail instead of skipping when local models, voice cues, or HeyNoteAudioBridge are missing.",
+    )
+    args = parser.parse_args()
     settings = Settings.from_env()
     tmp_dir = PROJECT_ROOT / ".tmp_selftest"
     tmp_dir.mkdir(exist_ok=True)
@@ -1708,10 +1729,10 @@ def main() -> int:
         test_device_gateway(tmp_dir)
         test_macos_menubar_symbols()
         test_polish_and_obsidian(tmp_dir)
-        test_voice_cues(settings)
-        test_aec_bridge()
-        test_kws(settings, tmp_dir)
-        test_vad_and_stt(settings, tmp_dir)
+        test_voice_cues(settings, strict=args.strict)
+        test_aec_bridge(strict=args.strict)
+        test_kws(settings, tmp_dir, strict=args.strict)
+        test_vad_and_stt(settings, tmp_dir, strict=args.strict)
     finally:
         import shutil
         shutil.rmtree(tmp_dir, ignore_errors=True)
