@@ -20,7 +20,7 @@ from hey_note.stt import TinyASRSTT, create_stt, join_tinyasr_words
 
 LOCAL_TINYASR_DIR = Path(
     os.environ.get("TINYASR_TEST_DIR", "").strip()
-    or (Path.home() / "Code" / "hey-note" / "models" / "tinyasr")
+    or (ROOT / "models" / "tinyasr")
 )
 MIX_SAMPLE_WAV = Path(os.environ.get("TINYASR_TEST_MIX_WAV", "").strip()) if os.environ.get("TINYASR_TEST_MIX_WAV", "").strip() else Path()
 

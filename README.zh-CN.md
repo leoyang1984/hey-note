@@ -63,6 +63,7 @@ hey-note/
 ├── README.zh-CN.md           # 中文首页说明
 ├── Docs/
 │   ├── ARCHITECTURE.md       # 唯一架构真源与跨端 OS 适配契约
+│   ├── SETUP.md              # 人类与 AI Agent 双用安装配置指南（API Key、TTS/STT 切换、权限）
 │   ├── PERFORMANCE.md        # 默认关闭的脱敏逐轮性能监测说明
 │   ├── architecture.html     # 零外部依赖交互式架构与模型视图（本地 / GitHub Pages）
 │   ├── assets/               # 系统与模型架构 SVG 图
@@ -90,6 +91,8 @@ hey-note/
 ```
 
 ## 快速开始（macOS Apple Silicon）
+
+> **首次配置或交给 AI Agent 自动安装？** 请直接看 [`Docs/SETUP.md`](Docs/SETUP.md)，包含前置依赖、API Key 获取与降级说明、TTS/STT 切换（`Doubao` / `NeuTTS` / `macOS say`、`SenseVoice` / `TinyASR`）及 macOS 权限授权步骤。也可以直接对你的 AI Agent 说：*“请读取 `Docs/SETUP.md`，帮我在这台 Mac 上安装并配置 `hey-note`。”*
 
 1. **安装依赖**：
    ```zsh
@@ -169,6 +172,7 @@ hey-note/
 
 ## 文档与演进路线
 
+- [Docs/SETUP.md](Docs/SETUP.md) — 人类与 AI Agent 双用安装配置指南（API Key、TTS/STT 切换、macOS 权限）。
 - [Docs/architecture.html](Docs/architecture.html) — 零外部依赖交互式系统架构与模型流水线视图（本地打开或 GitHub Pages 托管）。
 - [Docs/ARCHITECTURE.md](Docs/ARCHITECTURE.md) — 唯一架构真源、四级漏斗、七态状态机、跨端 OS 适配契约与 11 条实战不变量。
 - [Docs/PERFORMANCE.md](Docs/PERFORMANCE.md) — 默认关闭的脱敏逐轮性能监测说明。

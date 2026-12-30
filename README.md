@@ -63,6 +63,7 @@ hey-note/
 ├── README.zh-CN.md         # Chinese README
 ├── Docs/
 │   ├── ARCHITECTURE.md     # Single Source of Truth & cross-platform OS adapter contracts
+│   ├── SETUP.md            # Human & AI-agent setup guide (API keys, TTS/STT switching, permissions)
 │   ├── PERFORMANCE.md      # Opt-in redacted per-turn performance telemetry guide
 │   ├── architecture.html   # Self-contained interactive architecture & model tracer (offline / GitHub Pages)
 │   ├── assets/             # Light/dark SVG architecture diagrams for README
@@ -90,6 +91,8 @@ hey-note/
 ```
 
 ## Quickstart (macOS Apple Silicon)
+
+> **First-time setup or using an AI Agent?** See [`Docs/SETUP.md`](Docs/SETUP.md) for prerequisites, API key sources & fallbacks, TTS/STT switching (`Doubao` / `NeuTTS` / `macOS say`, `SenseVoice` / `TinyASR`), and macOS permission steps. You can also ask your coding agent: *"Read `Docs/SETUP.md` and help me install and configure `hey-note` on this Mac."*
 
 1. **Install dependencies**:
    ```zsh
@@ -190,6 +193,7 @@ All integrations below are **disabled by default** and are not required for the 
 
 ## Documentation & Roadmap
 
+- [Docs/SETUP.md](Docs/SETUP.md) — First-time setup guide for humans & AI agents (API keys, TTS/STT switching, macOS permissions).
 - [Docs/architecture.html](Docs/architecture.html) — Self-contained interactive system architecture & model pipeline viewer (open locally or host via GitHub Pages).
 - [Docs/ARCHITECTURE.md](Docs/ARCHITECTURE.md) — Architecture SSOT, 4-stage funnel, 7-state machine, OS adapter contracts (macOS / Linux target), and 11 battle-tested invariants.
 - [Docs/PERFORMANCE.md](Docs/PERFORMANCE.md) — Opt-in redacted per-turn performance telemetry guide.

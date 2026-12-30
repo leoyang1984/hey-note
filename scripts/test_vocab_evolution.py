@@ -23,7 +23,7 @@ from hey_note.vocab_learner import VocabCandidateStore, extract_polish_replaceme
 
 LOCAL_TINYASR_DIR = Path(
     os.environ.get("TINYASR_TEST_DIR", "").strip()
-    or (Path.home() / "Code" / "hey-note" / "models" / "tinyasr")
+    or (ROOT / "models" / "tinyasr")
 )
 
 
