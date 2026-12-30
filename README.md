@@ -205,4 +205,4 @@ This project is released under the [PolyForm Noncommercial License 1.0.0](LICENS
 - **Personal & noncommercial use**: Free for personal study, experimentation, hobby projects, and noncommercial organizations.
 - **Commercial use**: **Prohibited** without a separate written commercial license.
 
-For commercial licensing or enterprise inquiries, please contact: `leo.crystalcg@gmail.com`
+For commercial licensing or enterprise inquiries, please open an issue at [GitHub Issues](https://github.com/leoyang1984/hey-note/issues) or reach out via [GitHub (@leoyang1984)](https://github.com/leoyang1984).

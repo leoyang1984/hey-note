@@ -185,4 +185,4 @@ Copyright © 2026 leoyang1984. All rights reserved.
 - **个人与非商业使用**：个人学习、实验、自用项目及非营利组织均可免费使用与修改。
 - **商业使用**：未经书面授权，**禁止任何形式的商业用途**。
 
-如需商业授权或企业合作，请联系：`leo.crystalcg@gmail.com`
+如需商业授权或企业合作，请通过 [GitHub Issues](https://github.com/leoyang1984/hey-note/issues) 或 [GitHub 主页（@leoyang1984）](https://github.com/leoyang1984) 联系。
