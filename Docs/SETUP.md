@@ -34,7 +34,7 @@ Rules for AI Agents executing setup:
 | Requirement | Purpose | Install / Check |
 | :--- | :--- | :--- |
 | macOS on Apple Silicon (`arm64`) | Required for local ONNX speed and `AVAudioEngine` hardware AEC | `uname -m` → `arm64` |
-| `uv` | Python dependency & virtual environment manager (Python `>=3.12`) | `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
+| `uv` | Python dependency & virtual environment manager (Python `3.12` pinned via `.python-version`, `>=3.12`) | `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
 | Xcode Command Line Tools (`swiftc`) | Compiles `HeyNote.app` launcher and `HeyNoteAudioBridge` | `xcode-select --install` |
 | `ffmpeg` *(optional)* | Only needed for `scripts/self_test.py --strict` KWS/STT audio checks | `brew install ffmpeg` |
 
@@ -50,7 +50,7 @@ uv run python scripts/download_models.py
 cp .env.example .env && chmod 600 .env
 ```
 
-`scripts/download_models.py` downloads local `sherpa-onnx` models into the gitignored `models/` directory:
+`scripts/download_models.py` downloads local `sherpa-onnx` models (~270 MB total from GitHub Releases) into the gitignored `models/` directory (set `HTTPS_PROXY` if GitHub is slow or blocked):
 
 - `sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01` (wake word: `"你好露西"`)
 - `silero_vad.onnx` (voice activity detection & endpointing)
@@ -61,14 +61,14 @@ cp .env.example .env && chmod 600 .env
 
 ## 4. API Keys & Graceful Degradation
 
-Edit `.env` (never commit it). Placeholder values starting with `your_` or `changeme` are treated as unset.
+Edit `.env` (never commit it). Empty values, values starting with `your_`, or exact `changeme` are treated as unset.
 
 | Env Variable | Purpose | Where to Get | Required? | When Omitted / Unset |
 | :--- | :--- | :--- | :---: | :--- |
 | `DEEPSEEK_API_KEY` | Open Q&A, multi-step ReAct tools, QuickPanel AI chat, dictation polishing | [DeepSeek Platform](https://platform.deepseek.com) | Recommended | Local wake word and fast local router (open apps, time, volume, raw dictation, Obsidian quick notes, reminders) still work offline; AI chat/polishing are disabled. |
 | `DEEPSEEK_BASE_URL` | API base URL (default `https://api.deepseek.com`; supports OpenAI-compatible endpoints) | Your LLM provider | Optional | Uses `https://api.deepseek.com`. |
 | `DEEPSEEK_MODEL` | Model name (default `deepseek-flash`) | Your LLM provider | Optional | Uses `deepseek-flash`. |
-| `DOUBAO_SPEECH_API_KEY` | Doubao Seed-TTS 3.0 Bidirectional WS/HTTP streaming playback & `generate_voice_cues.py` | Volcengine Doubao Voice console | Optional | With `TTS_PROVIDER=doubao`, speech automatically falls back to macOS built-in `say` (or local `NeuTTS` if installed). |
+| `DOUBAO_SPEECH_API_KEY` | Doubao Seed-TTS 3.0 Bidirectional WS/HTTP streaming playback & `generate_voice_cues.py` | [Volcengine Doubao Voice console](https://console.volcengine.com/speech/app) | Optional | With `TTS_PROVIDER=doubao`, speech automatically falls back to macOS built-in `say` (or local `NeuTTS` if installed). |
 
 ---
 
@@ -93,7 +93,7 @@ Built-in voice presets (also hot-switchable from the macOS menu bar):
 | 玲玲 3.0 | `multi_female_lingling_v3_uranus_bigtts` |
 | 女声 3.0（jiaochuannv） | `multi_female_jiaochuannv_v3_uranus_bigtts` |
 
-After switching voices, optionally pre-cache the 11 `<30 ms` local PCM voice cues for that voice (stored under `assets/voice_cache/<voice>/`, gitignored):
+After switching voices, optionally pre-cache the 11 `<30 ms` local PCM voice cues for that voice (stored under `assets/voice_cache/<voice>/`, gitignored). **Note:** `scripts/generate_voice_cues.py` requires `DOUBAO_SPEECH_API_KEY` and applies only to Doubao TTS (not needed for `NeuTTS` or macOS `say`):
 
 ```zsh
 uv run python scripts/generate_voice_cues.py
@@ -101,11 +101,13 @@ uv run python scripts/generate_voice_cues.py
 
 ### Option B — NeuTTS Mini 1 (Local on-device streaming)
 
-`neutts` is an **optional** dependency and is not installed by `uv sync`. Install it into the project venv first:
+`neutts` is an **optional extra** and is not installed by plain `uv sync`. Install it using the declared extra so future `uv sync` runs keep it installed:
 
 ```zsh
-uv pip install neutts
+uv sync --extra neutts
 ```
+
+> This installs only the Python package; `neuphonic/neutts-mini-1` model weights download from Hugging Face on first run/warmup (set `HTTPS_PROXY` or `HF_ENDPOINT` if needed). Verify the adapter offline with `uv run python scripts/test_neutts_provider.py`.
 
 Then configure `.env`:
 
@@ -117,9 +119,9 @@ NEUTTS_NEURAL_ENGINE=background
 NEUTTS_SPEAKER=
 ```
 
-- `NEUTTS_NEURAL_ENGINE`: `off`, `background` (default), or `on`.
+- `NEUTTS_NEURAL_ENGINE`: `off` (CPU/GPU only), `background` (default, balanced Apple Neural Engine), or `on` (prefer ANE).
 - `NEUTTS_SPEAKER`: leave empty for the built-in default speaker, set a built-in speaker name, or set a custom cloned voice name.
-- **Custom cloned voices (`.mtv`)**: place `<voice>.mtv` and a matching `<voice>.json` sidecar inside `assets/neutts_voices/` (gitignored):
+- **Custom cloned voices (`.mtv`)**: place `<stem>.mtv` and a same-stem `<stem>.json` sidecar (e.g., `my_voice.mtv` + `my_voice.json`) inside `assets/neutts_voices/` (gitignored). The optional `"name"` field overrides the registered speaker name (otherwise the filename stem is used):
 
 ```json
 {
@@ -173,9 +175,11 @@ If any required file is missing or fails to load, `hey-note` automatically falls
 All personal configuration files are gitignored and hot-reloadable from the menu bar (**重载配置（指令表 / 工具 / 记忆）**):
 
 - **Obsidian quick notes** (`.env`):
-  - `OBSIDIAN_INBOX_PATH`: defaults to `~/Documents/HeyNote-Inbox.md`. Supports `{date}` for daily notes (for example, `~/Documents/ObsidianVault/Daily/{date}.md`).
-  - `OBSIDIAN_NOTE_FORMAT`: `bullet` (default) or `heading`.
+  - `OBSIDIAN_INBOX_PATH`: defaults to `~/Documents/HeyNote-Inbox.md`. Supports `{date}` for daily notes (for example, `~/Documents/ObsidianVault/Daily/{date}.md`); missing parent directories are created automatically.
+  - `OBSIDIAN_NOTE_FORMAT`: `bullet` (default: adds `# YYYY-MM-DD` header on new files and `- HH:MM` items) or `heading` (`## HH:MM:SS` sections without an auto H1 date header).
   - `OBSIDIAN_QUICK_NOTE_POLISH`: `true` (default) or `false`.
+- **Voice endpointing** (`.env`):
+  - `VAD_MIN_SILENCE_SEC`: default `0.60` seconds for normal conversation (`dictate_vad` stays `1.4s`).
 - **QuickPanel hotkey** (`.env`):
   - `PANEL_HOTKEY`: default `option+k` (`⌥ Space` and `⌥ D` remain unchanged).
 - **Optional local text files** (copy templates in repo root):
@@ -212,14 +216,20 @@ Open **System Settings → Privacy & Security** and grant access to `HeyNote.app
 
 ### Verification checklist
 
+Baseline check (recommended for all users, including `NeuTTS` and zero-key setups):
+
 ```zsh
 uv run python scripts/self_test.py
+```
+
+Strict full-assets check (only after local models, Doubao cached voice cues, `HeyNoteAudioBridge`, and `ffmpeg` are all ready):
+
+```zsh
 uv run python scripts/self_test.py --strict
 ```
 
 - `self_test.py` skips missing optional/unbuilt assets (`models/`, `assets/voice_cache/`, `HeyNoteAudioBridge`).
-- `self_test.py --strict` requires all local models, cached voice cues, `HeyNoteAudioBridge`, and `ffmpeg` on `PATH`.
-- Check `~/Library/Logs/hey-note.log` for these startup health markers:
+- `uv run hey-note` logs directly to the terminal; `HeyNote.app` writes to `~/Library/Logs/hey-note.log`. Check for these startup health markers:
   - `aec_enabled=true`
   - `全局快捷键已启用`
   - `status_item visible=True`

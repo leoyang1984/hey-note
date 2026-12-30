@@ -27,7 +27,7 @@ def download_file(url: str, dest: Path) -> None:
         tmp.unlink()
     print(f"Downloading {dest.name}...")
     subprocess.run(
-        ["curl", "-fL", "-sS", "--retry", "3", "-o", str(tmp), url],
+        ["curl", "-fL", "--progress-bar", "--retry", "3", "-o", str(tmp), url],
         check=True,
     )
     tmp.replace(dest)
@@ -104,6 +104,10 @@ def build_keywords_file(kws_dir: Path) -> Path:
 
 
 def main() -> int:
+    print(
+        "Checking local Sherpa-ONNX models (~270 MB total on first download; set HTTPS_PROXY if GitHub is slow)...",
+        flush=True,
+    )
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     kws_dir = ensure_tarball(KWS_URL, KWS_ARCHIVE, KWS_DIR_NAME)
     ensure_vad()
