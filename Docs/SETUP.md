@@ -101,12 +101,14 @@ uv run python scripts/generate_voice_cues.py
 
 ### Option B — NeuTTS Mini 1 (Local on-device streaming)
 
-`neutts` is an **optional extra** and is not installed by plain `uv sync`. Install it using the declared extra so future `uv sync` runs keep it installed:
+`neutts` is an **optional extra** declared in `pyproject.toml` / `uv.lock` for reproducible installs:
 
 ```zsh
 uv sync --extra neutts
 ```
 
+> Plain `uv sync` removes optional extras, so pass `--extra neutts` (or `--inexact`) on future syncs to keep `neutts` installed.
+>
 > This installs only the Python package; `neuphonic/neutts-mini-1` model weights download from Hugging Face on first run/warmup (set `HTTPS_PROXY` or `HF_ENDPOINT` if needed). Verify the adapter offline with `uv run python scripts/test_neutts_provider.py`.
 
 Then configure `.env`:
@@ -182,7 +184,7 @@ All personal configuration files are gitignored and hot-reloadable from the menu
   - `VAD_MIN_SILENCE_SEC`: default `0.60` seconds for normal conversation (`dictate_vad` stays `1.4s`).
 - **QuickPanel hotkey** (`.env`):
   - `PANEL_HOTKEY`: default `option+k` (`⌥ Space` and `⌥ D` remain unchanged).
-- **Optional local text files** (copy templates in repo root):
+- **Optional local text files** (copy templates in repo root; leaving `COMMANDS_PATH` / `MEMORY_PATH` / `VOCABULARY_PATH` / `CUSTOM_TOOLS_PATH` empty automatically loads `./commands.yaml`, `./memory.md`, `./vocabulary.json`, and `./custom_tools.json` when present):
   - `cp commands.example.yaml commands.yaml` — custom app aliases, `http/https` URLs, local folders, and safe system actions.
   - `cp memory.example.md memory.md` — plain-text personal memory (max `1200` chars).
   - `cp vocabulary.example.json vocabulary.json` — Hex v6-compatible vocabulary and `sounds_like` hints.

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import stat
 
 
 SOURCE_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -102,7 +103,16 @@ def set_dotenv_value(key: str, value: str, path: Path = ENV_FILE) -> bool:
     if not replaced:
         new_lines.append(f"{clean_key}={clean_val}")
     tmp_path = path.with_suffix(path.suffix + ".tmp")
-    tmp_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
+    payload = ("\n".join(new_lines) + "\n").encode("utf-8")
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    os.chmod(tmp_path, mode)
     tmp_path.replace(path)
     os.environ[clean_key] = clean_val
     return True
@@ -331,10 +341,7 @@ class Settings:
                 os.environ.get("DEEPSEEK_MODEL", "").strip()
                 or DEFAULT_DEEPSEEK_MODEL
             ),
-            deepseek_disable_thinking=(
-                os.environ.get("DEEPSEEK_DISABLE_THINKING", "true").strip().lower()
-                not in ("0", "false", "no")
-            ),
+            deepseek_disable_thinking=_env_bool("DEEPSEEK_DISABLE_THINKING", True),
             dictation_polish_enabled=_env_bool("DICTATION_POLISH_ENABLED", True),
             dictation_polish_min_chars=max(1, _env_int("DICTATION_POLISH_MIN_CHARS", 8)),
             ready_tone_enabled=_env_bool("READY_TONE_ENABLED", True),

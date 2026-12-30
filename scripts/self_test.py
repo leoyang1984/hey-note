@@ -1374,17 +1374,27 @@ def test_ready_tone() -> None:
 
 
 def test_voice_switching(tmp_dir: Path) -> None:
+    import os
+    import stat
     from hey_note.config import VOICE_PRESETS, discover_voice_options, set_dotenv_value
     from hey_note.tts import DoubaoStreamingTTS
 
     env_file = tmp_dir / ".env"
     env_file.write_text("# comment\nFOO=bar\nDOUBAO_SPEECH_VOICE=old_voice\n", encoding="utf-8")
+    os.chmod(env_file, 0o600)
     assert set_dotenv_value("DOUBAO_SPEECH_VOICE", "new_voice", env_file) is True
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600, "set_dotenv_value() must preserve 0600 mode"
     content = env_file.read_text(encoding="utf-8")
     assert "# comment" in content and "FOO=bar" in content and "DOUBAO_SPEECH_VOICE=new_voice" in content
     assert "old_voice" not in content
     assert set_dotenv_value("EXTRA_KEY", "val", env_file) is True
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
     assert "EXTRA_KEY=val" in env_file.read_text(encoding="utf-8")
+
+    # New .env created via set_dotenv_value() must default to 0600
+    new_env = tmp_dir / ".env.created"
+    assert set_dotenv_value("NEW_KEY", "val", new_env) is True
+    assert stat.S_IMODE(new_env.stat().st_mode) == 0o600
 
     # Cache folder discovery preserves presets + custom cached voice dirs
     extra_dir = tmp_dir / "assets" / "voice_cache" / "custom_voice_v3"
